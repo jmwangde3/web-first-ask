@@ -1892,6 +1892,141 @@ test("D3 send failure: SEND_UNCONFIRMED after the Enter fallback carries submitA
   assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
 });
 
+test("D3 ACK false negative: a click whose submission registers after 5 s is confirmed, no Enter fallback", async () => {
+  // Live 2026-11-26 (REPORT-7ca35df0.md / REPORT-fc684681.md): both
+  // b1e1e4a rounds ended send_unconfirmed at ~23–24 s with the prompt
+  // actually delivered — the submission registered more than 10 s after
+  // the click, past the old 5 s + 5 s ACK windows. The fake clock makes
+  // the late registration observable without a real 12 s wait: the read
+  // state shows no ACK until fake t=12000 ms, then userTurns=1 with the
+  // editor empty. The fix (30 s bound) confirms on the click; pre-fix
+  // code gives up at 5 s, fires Enter, and throws SEND_UNCONFIRMED.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const ackAt = 12000;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched; lands late
+        }
+        if (expression.includes("userTurns")) {
+          const acked = fakeNow >= ackAt;
+          return { result: { value: JSON.stringify({ userTurns: acked ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: acked }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  const res = await submitTurn(mockCdp, "session-1", geminiAdapter, {
+    sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+    now: () => fakeNow,
+    sleep: async (ms) => { fakeNow += ms; },
+  });
+  assert.equal(res.method, "click", "late-registered click confirms without fallback");
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 0, "no Enter fallback once the click ACKs");
+  assert.ok(typeof res.submittedAt === "number");
+});
+
+test("D3 ACK false negative: a visible stop button alone confirms the submission", async () => {
+  // Same live shape (REPORT-fc684681.md round 2): generation had started
+  // (stopVisible=true) while the ACK windows were still running. The
+  // stop button only appears while a generation is in flight, and turns
+  // in one conversation run strictly serially, so it is proof this
+  // prompt landed — even when the user-turn render has not reached the
+  // read yet (userTurns stays 0, editor not empty here). The fake clock
+  // flips stopVisible at t=8000 ms, past the old 5 s bound.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const ackAt = 8000;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } };
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: fakeNow >= ackAt, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  const res = await submitTurn(mockCdp, "session-1", geminiAdapter, {
+    sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+    now: () => fakeNow,
+    sleep: async (ms) => { fakeNow += ms; },
+  });
+  assert.equal(res.method, "click", "stopVisible alone is submission proof");
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 0, "no Enter fallback once generation started");
+  assert.ok(typeof res.submittedAt === "number");
+});
+
+test("D3 ACK false negative: a genuinely unsent prompt still fails closed under the longer bound", async () => {
+  // Guard for the new default: the state never ACKs (no user turn,
+  // editor holds the prompt, no generation), so the longer wait must
+  // still end SEND_UNCONFIRMED with submitAttempts [click,
+  // enter-fallback], exactly one click and one Enter — never a second
+  // submit. The fake clock proves the default bound was actually
+  // exercised (30 s + 30 s of fake time), not a short explicit bound.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      now: () => fakeNow,
+      sleep: async (ms) => { fakeNow += ms; },
+    }),
+    (err) => err.code === "SEND_UNCONFIRMED" &&
+      Array.isArray(err.submitAttempts) &&
+      err.submitAttempts.length === 2 &&
+      err.submitAttempts[0] === "click" &&
+      err.submitAttempts[1] === "enter-fallback"
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+  assert.ok(fakeNow >= 60000, `default ACK bound must be exercised: fake clock at ${fakeNow} ms, expected >= 60000 ms (30 s click wait + 30 s Enter wait)`);
+});
+
 test("isPromptTextMatch: collapses ProseMirror multi-newline expansion while preserving exact line content", () => {
   // 1. Real markdown with innerText expansion (\n\n expanded to \n\n\n\n\n) -> true
   const expectedMd = "# Heading\n\nFirst paragraph...\n\n- item one\n- item two\n\n```js\n  const y = 2;\n```";

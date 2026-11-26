@@ -891,7 +891,18 @@ export async function submitTurn(cdp, sessionId, adapter, {
   // appeared, yet the old code returned success and the engine stamped
   // sendCommittedAt. After a click, poll the same ACK the completion wait
   // uses (editor emptied or a new user turn) for at most this long.
-  submitAckTimeoutMs = 5000,
+  // D3 (2026-11-26, fix round 11, live REPORT-7ca35df0.md /
+  // REPORT-fc684681.md): with an attachment the submission registers
+  // more than 10 s after the click — both b1e1e4a rounds failed at
+  // ~23–24 s with the ACK windows exhausted, yet the prompt had landed
+  // (round 2: userTurns=1, editor empty, stop button visible, generation
+  // already started; round 1: the same tab later produced the completed
+  // conversation). The old 5 s bound was below the observed floor, so a
+  // landed send was reported send_unconfirmed. 30 s matches the
+  // completion wait's own ACK horizon (ackTimeoutMs in waitForCompletion,
+  // below); the worst case for a genuinely dead send is 30 s + Enter +
+  // 30 s inside a 900 s turn budget.
+  submitAckTimeoutMs = 30000,
   submitAckPollIntervalMs = 200,
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -910,9 +921,19 @@ export async function submitTurn(cdp, sessionId, adapter, {
       return null;
     }
   };
+  // D3 (2026-11-26, fix round 11): a visible stop button is also proof
+  // the prompt landed — it only appears while a generation is in flight,
+  // and turns in one conversation run strictly serially, so it cannot be
+  // left over from an earlier turn. The read already carries it
+  // (adapter buildReadStateJs → readTurnState normalises stopVisible);
+  // the ACK just never used it. It covers the window where generation
+  // started but the user-turn render has not landed in the read yet
+  // (REPORT-fc684681.md round 2: stopVisible=true alongside userTurns=1).
   const isAcked = (state, baselineUserTurns) =>
     Boolean(state) &&
-    (state.editorEmpty === true || (state.userTurns ?? 0) > baselineUserTurns);
+    (state.editorEmpty === true ||
+      (state.userTurns ?? 0) > baselineUserTurns ||
+      state.stopVisible === true);
   const waitForAck = async (baselineUserTurns) => {
     const deadline = now() + submitAckTimeoutMs;
     while (now() < deadline) {
@@ -1059,7 +1080,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // distinguish "click only" from "click + Enter, both no-op".
           const err = new WfaError(
             "SEND_UNCONFIRMED",
-            "Send button clicked but no user turn appeared and the editor still holds the prompt; Enter fallback also did not submit; automatic retry forbidden"
+            "Send button clicked but no user turn appeared, the editor still holds the prompt, and no generation started; Enter fallback also did not submit; automatic retry forbidden"
           );
           err.submitAttempts = ["click", "enter-fallback"];
           throw err;

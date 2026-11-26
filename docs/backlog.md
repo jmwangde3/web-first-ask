@@ -118,6 +118,17 @@ Recorded on this branch only (REPORT-5848d1b4.md). Worktree `wt-muse-e7fa375`. E
 | D3 ask (after) | **send + attachment work; completion detection is the remaining failure** | CLI returned `wfa: TIMEOUT` (turn `f72889a1…`, `state=needs_human`, `reason=hard_timeout`, `finishedAt=null`), but the page afterwards showed `userTurns=1`, `model-response=1`, and `cdp read` returned the file's content `D3_TOKEN_MUSE_078_OK` with `status=streaming` (text already complete). **No `send_unconfirmed` this time: attachment + submission both succeeded, the answer is correct.** The only remaining failure is completion determination / timeout: the 180 s hard timeout fired before the answer settled (still marked streaming at read time). This is 1 successful-send sample on `078f7bd`; stability still needs repeats. **Fix (2026-11-26, fix round 10):** the short-answer stale tier was ATTEMPTED and then REVERTED — the full suite proved it false-completes genuine pauses; see the D3 status line for the refutation and the evidence still needed. |
 | Other items | not run this round | No `npm test` run in this report. |
 
+## Live verification — muse @ `b1e1e4a` (2026-11-26 20:58–21:33, Windows / Node v26.13.1 / Chrome 158)
+
+Recorded on this branch only (REPORT-7ca35df0.md round 1/3, REPORT-fc684681.md round 2/3). Worktree `wt-muse-b1e1e4a`. Chrome pid 42540, CDP `127.0.0.1:7564` (`browser.lock.actualDebugPort`; the task book's 4040 had no listener). Broker stopped before each run. The 3rd repeat is still pending at the time of writing.
+
+| Item | Live result | Detail |
+|---|---|---|
+| D3 round 1/3 | **send_unconfirmed — FALSE NEGATIVE** | `cdp ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --json --timeout 900`: CLI `needs_human` / `send_unconfirmed` at 23.4 s, `submitAttempts=["click","enter-fallback"]`, `typedChars=55`, `sendCommittedAt=null`. At that moment the editor still held the full prompt, the chip was complete and rendered, the send button enabled, `user-query=0`, `model-response=0` — read as a send failure in the first report. CORRECTION (21:33, same tab `6A30B0…`): the tab later generated conversation `/app/3d7b028267d5b74e` ("Requesting Exact File Content"); `wfa cdp read --url` returned `completed`, text `D3_TOKEN_MUSE_B1E_R1 \nd3-attachment.txt`; the pending-nodes probe showed `modelResponseCount=1`, `pendingCount=0`, `actionsPresent=true`, `answerActionsVisible=true`. So "prompt not sent" held only inside the 23 s window — the message WAS delivered later and completed. |
+| D3 round 2/3 | **send_unconfirmed — FALSE NEGATIVE, caught in the act** | Same command, new token `D3_TOKEN_MUSE_B1E_R2`: CLI `send_unconfirmed` at 24.4 s, same evidence, `sendCommittedAt=null`. But the pending-nodes probe on the same tab showed the page had actually submitted: `userTurns=1`, `editorEmpty=true`, `stopVisible=true`, `modelResponseCount=0` (generation just started), the chip already consumed into the message. After generation, `read` returned `completed`, text `D3_TOKEN_MUSE_B1E_R2 \nd3-attachment.txt`, `userTurns=1`, `answerTurns=1`, `answerActionsVisible=true`, `pendingCount=0`, `stopVisible=false`. Pending-nodes after completion: `modelResponseCount=1`, 54 chars, `pendingCount=0`, `pendingLikeCount=0`, `actionsPresent=true`, readState completed. No resend; `wfa cdp read --task-id` with the broker stopped correctly returned `BROKER_UNREACHABLE ... submissionState=uncertain, safeToResend=false`. |
+| D3 conclusions | **ACK false negative is the primary blocker; round-9 fix live-confirmed** | `send_unconfirmed` is a false negative in the ACK confirmation, not a send failure: 2/2 rounds delivered and answered correctly. The round-9 change-event fix is thereby live-confirmed (1 success on `078f7bd` + 2 deliveries on `b1e1e4a`). The pending-nodes probe worked as designed (completed case: `pendingCount=0`, `actionsPresent=true`, no stuck pending nodes). The original `078f7bd` TIMEOUT-despite-answer shape remains a separate, rarer case (1 sample) — its completion gate stays open. **Fix (2026-11-26, fix round 11):** see the D3 status line — the ACK bound and signals, not the send itself. |
+| Other items | not run this round | — |
+
 ## How to validate a fix
 
 ```bash
@@ -646,6 +657,81 @@ complete this shape at all and the answer must come from elsewhere
 (e.g. surfacing the frozen answer on timeout). Until that evidence
 lands, do NOT re-attempt a short-answer stale tier at any window.
 
+**Follow-up (2026-11-26, fix round 11, live REPORT-7ca35df0.md /
+REPORT-fc684681.md): `send_unconfirmed` is a FALSE NEGATIVE in the
+ACK confirmation, not a send failure — the fix is in the
+submit-confirmation path, not the send.** Both `b1e1e4a` rounds (1/3
+at 20:58, 2/3 at 21:31, `--timeout 900`) ended `send_unconfirmed`
+at ~23–24 s (`submitAttempts=["click","enter-fallback"]`,
+`typedChars=55`, `sendCommittedAt=null`) yet both delivered and
+answered correctly. Round 2 caught it in the act: the probe showed
+`userTurns=1`, `editorEmpty=true`, `stopVisible=true` (generation
+already started) before the answer completed with the file's exact
+content. Round 1 looked like a genuine unsent draft at 23 s (editor
+still held the prompt, `user-query=0`) but the same tab later
+produced the completed conversation `/app/3d7b028267d5b74e` — the
+landing time was never measured, so the lag has no upper bound from
+round 1.
+
+Adjudication from code (file:line on this branch):
+- (a) The ACK bound was below the observed floor. `submitTurn`
+  (`src/browser/driver.js:894`) polled the post-click ACK for
+  `submitAckTimeoutMs = 5000` ms, then one Enter fallback and a
+  second 5 s wait, then threw. Both rounds show the submission
+  registering more than 10 s after the click with an attachment
+  present (attachment processing delays the user-turn render), so
+  the 5 s + 5 s windows expired before the ACK appeared. Fix: the
+  bound is now 30 s per wait (60 s worst case for a genuinely dead
+  send, inside a 900 s turn budget), matching the completion wait's
+  own ACK horizon (`ackTimeoutMs = 30000`, `driver.js:1247`). A
+  longer click wait also delays the Enter fallback, which is a
+  second submit attempt — it should only fire on a genuinely proven
+  no-op click, and the 5 s "proof" was premature.
+- (b) A signal the code already read but never used as submission
+  evidence: `stopVisible`. `readTurnState` already returns it
+  (`driver.js` normalisation; Gemini `buildReadStateJs`,
+  `gemini.js:612`), and generation starting is proof the prompt
+  landed — the stop button only appears while a generation is in
+  flight, and turns in one conversation run strictly serially, so
+  it cannot be left over from an earlier turn. `isAcked` now
+  accepts `stopVisible === true` alongside editor-empty / new user
+  turn. This covers the window where generation started but the
+  user-turn render has not landed in the read yet.
+- (c) A late re-check after the ACK waits fail was considered and
+  NOT added: the polled wait already re-reads every 200 ms up to
+  the deadline, so a one-shot late read adds nothing once the bound
+  is 30 s.
+- Fail-closed unchanged: a genuinely unsent prompt still ends
+  `SEND_UNCONFIRMED` → `send_unconfirmed` / `needs_human` with
+  `sendCommittedAt=null` and no auto-resend; `sendCommittedAt` is
+  still stamped only from `submitTurn`'s verified return. The
+  `SEND_UNCONFIRMED` message now also records that no generation
+  started. Regression tests in `tests/browser-driver.test.js` (3
+  new, fake-clock: slow-registered click ACK at 12 s confirms with
+  no Enter; stopVisible-only ACK at 8 s confirms; genuinely unsent
+  still fails closed under the default 30 s + 30 s bound; all 3
+  fail on pre-fix code via stash).
+
+Re-verification (Windows, this build — repeat the ask 3×, spaced
+≥30 min apart, `--timeout 900`; the 3rd repeat of the `b1e1e4a`
+evidence capture is still pending and counts as one of the three if
+run on this build):
+
+```powershell
+wfa cdp ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --json --timeout 900
+```
+
+Pass = `completed` with the file's exact content in the answer (and
+`sendCommittedAt` set). The failure mode to watch for is the old
+one: `send_unconfirmed` with a later-delivered answer — if it
+recurs, capture the lag: the turn's `elapsedMs`, the probe's
+`userTurns` / `editorEmpty` / `stopVisible` at failure time, and
+when the conversation first appears, so the ACK bound can be
+calibrated against a measured lag instead of an unbounded one. A
+`send_unconfirmed` where the editor still holds the prompt AND no
+conversation ever appears is still a genuine send failure, not this
+bug — paste the full diagnostics.
+
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered
 "No file is attached".
@@ -980,7 +1066,10 @@ polls the completion wait's own ACK (editor emptied or a new user turn) for up t
 5 s after a click; on a verified no-op click only it tries exactly one Enter
 keyDown/keyUp and re-checks; otherwise it throws `SEND_UNCONFIRMED`.
 `sendCommittedAt` is stamped only from `submitTurn`'s verified return. The 5 s
-placeholder poll and mode-switch code are unchanged. Regression tests in
+placeholder poll and mode-switch code are unchanged. (Fix round 11, 2026-11-26:
+the ACK bound is now 30 s per wait, raised from 5 s — D3 live evidence showed
+attachment submissions registering after 10 s — and a visible stop button now
+also counts as ACK; see the D3 status line.) Regression tests in
 `tests/browser-driver.test.js` (fake Task-mode composer: click no-op, Enter
 submits; both no-op fails closed) and `tests/adapters-f1-f5.test.js` (no
 `sendCommittedAt` on `SEND_UNCONFIRMED`, intent journal kept). Awaiting live
