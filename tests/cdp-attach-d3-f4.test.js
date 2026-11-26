@@ -157,6 +157,70 @@ test("D3 gemini verify JS: filename carried only in aria-label still matches", (
   assert.deepEqual(res.matched, [true]);
 });
 
+// D3 r7 (2026-11-26, live REPORT-c7ec2e6f.md): the real Gemini chip text
+// for d3-attachment.txt is "TXT\nd3-attachment TXTd3-attachment close
+// d3-attachment" — the filename WITHOUT its extension, plus a TXT type
+// badge. The old `text.includes(fullBasename)` matcher said matched=[false]
+// for a chip that really held the file. The matcher now accepts stem +
+// extension label in the same chip text.
+test("D3 r7 gemini verify JS: live chip text (name without extension + TXT badge) -> present, matched", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "TXT\nd3-attachment TXTd3-attachment close d3-attachment" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+  assert.equal(res.chipCount, 1);
+});
+
+test("D3 r7 gemini verify JS: same stem but a different extension label -> no match (stem alone is not enough)", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "MD\nd3-attachment close d3-attachment" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false]);
+});
+
+test("D3 r7 gemini verify JS: chip carrying the full basename still matches", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "d3-attachment.txt" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+});
+
+test("D3 r7 gemini verify JS: extensionless filename matches by name", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/LICENSE"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "LICENSE" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+});
+
+test("D3 r7 gemini post-submit verify JS: user turn renders the name without its extension -> matched", () => {
+  const js = geminiAdapter.buildAttachmentPostSubmitVerifyJs(["/tmp/d3-attachment.txt"]);
+  const res = runPageJs(js, makePostSubmitDocument({
+    userTurns: [makeElement({ text: "read the attached file\nTXT\nd3-attachment close d3-attachment" })],
+  }));
+  assert.deepEqual(res.matched, [true]);
+  assert.equal(res.userTurns, 1);
+});
+
+test("D3 r7 gemini post-submit verify JS: user turn with a different file -> not matched", () => {
+  const js = geminiAdapter.buildAttachmentPostSubmitVerifyJs(["/tmp/d3-attachment.txt"]);
+  const res = runPageJs(js, makePostSubmitDocument({
+    userTurns: [makeElement({ text: "read the attached file\nTXT\nother-file close other-file" })],
+  }));
+  assert.deepEqual(res.matched, [false]);
+});
+
 test("D3 gemini attachmentChipSelector no longer matches the attach button", () => {
   assert.ok(!geminiAdapter.attachmentChipSelector.includes('[data-testid*="attachment"]'),
     "the [data-testid*=attachment] arm could match the attach button itself");
@@ -321,6 +385,96 @@ test("D3 driver.attachFiles: empty setter read-back does not fail an upload whos
     now: () => 0,
   });
   assert.deepEqual(res.attached, [testFile]);
+});
+
+// D3 r7 (2026-11-26, live REPORT-c7ec2e6f.md): the live failure carried
+// setterInputFiles=null, which the old diagnostics could not explain —
+// null conflated "the input is gone from the DOM" with "the evaluate
+// itself failed". The failure message now also carries setterInputFound:
+// true = read back an array (input present, files may be empty),
+// false = the evaluate ran but the input was already gone (React consumed
+// the file and unmounted the transient input), null = the read-back itself
+// failed and is unreliable. The read-back stays diagnostic-only.
+function makeReadbackMock({ readbackResult, readbackThrows = false }) {
+  const testFile = path.resolve("package.json");
+  let fakeNow = 1000;
+  const mockCdp = {
+    send: async (method, params = {}) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "Runtime.evaluate") {
+        const expression = String(params?.expression || "");
+        if (expression.includes("chipCount")) {
+          return { result: { value: {
+            present: false, matched: [false], sendReady: true, chipCount: 1,
+            chipTexts: ["TXT\nd3-attachment TXTd3-attachment close d3-attachment"], inputFiles: [],
+          } } };
+        }
+        if (expression.includes("Upload & tools")) return { result: { value: { success: true } } };
+        if (expression.includes("input.files")) {
+          if (readbackThrows) throw new Error("evaluate exploded");
+          return { result: readbackResult };
+        }
+        return { result: { value: {} } };
+      }
+      return {};
+    },
+  };
+  return {
+    testFile,
+    run: () => attachFiles(mockCdp, "sess-d3-readback-r7", geminiAdapter, [testFile], {
+      sleep: async () => { fakeNow += 200; },
+      now: () => fakeNow,
+      attachmentVerifyTimeoutMs: 1000,
+    }),
+  };
+}
+
+test("D3 r7 driver.attachFiles: read-back null means the input is gone (setterInputFound false)", async () => {
+  const { run } = makeReadbackMock({ readbackResult: { value: null } });
+  await assert.rejects(
+    () => run(),
+    (err) => {
+      assert.equal(err?.code, "ATTACH_UPLOAD_FAILED");
+      assert.match(err.message, /"setterInputFiles":null/);
+      assert.match(err.message, /"setterInputFound":false/);
+      return true;
+    },
+  );
+});
+
+test("D3 r7 driver.attachFiles: read-back empty array means the input is present but empty (setterInputFound true)", async () => {
+  const { run } = makeReadbackMock({ readbackResult: { value: [] } });
+  await assert.rejects(
+    () => run(),
+    (err) => {
+      assert.equal(err?.code, "ATTACH_UPLOAD_FAILED");
+      assert.match(err.message, /"setterInputFiles":\[\]/);
+      assert.match(err.message, /"setterInputFound":true/);
+      return true;
+    },
+  );
+});
+
+test("D3 r7 driver.attachFiles: a failing read-back evaluate is reported as unreliable (setterInputFound null)", async () => {
+  const { run } = makeReadbackMock({ readbackResult: { exceptionDetails: { text: "boom" } } });
+  await assert.rejects(
+    () => run(),
+    (err) => {
+      assert.equal(err?.code, "ATTACH_UPLOAD_FAILED");
+      assert.match(err.message, /"setterInputFound":null/);
+      return true;
+    },
+  );
+  const { run: runThrow } = makeReadbackMock({ readbackResult: null, readbackThrows: true });
+  await assert.rejects(
+    () => runThrow(),
+    (err) => {
+      assert.equal(err?.code, "ATTACH_UPLOAD_FAILED");
+      assert.match(err.message, /"setterInputFound":null/);
+      return true;
+    },
+  );
 });
 
 test("D3 driver.attachFiles: a failing setter read-back never masks the verify outcome", async () => {

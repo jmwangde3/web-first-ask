@@ -665,16 +665,41 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // “React 已消费”。因此在 setter 刚返回时立即读一次 input.files，只作
   // 诊断记录，绝不参与成功判定（React 可能在毫秒内清空，空读数不是失败
   // 证据）。读数失败（求值异常 / 非数组）时记 null，不掩盖 verify 结果。
+  // D3（2026-11-26，r7，真机 REPORT-c7ec2e6f.md）：真机读回是 null 而不是
+  // []。按本段表达式的语义，null 只在一种情况下出现——求值时
+  // `document.querySelector` 已找不到 input 元素（找到时即使 files 为空
+  // 也返回 `[]`，求值异常则走下面的 catch）。setter 与读回用的是同一个
+  // 选择器（`adapter.fileInputSelector`），setter 本身在协议层成功且 chip
+  // 随后出现并带有文件名，证明文件已进 React state；所以 null 的含义是
+  // React 在 setter 返回后的毫秒内消费了文件并卸载了这个瞬态 input，而
+  // 不是 setter 失败。对 Gemini 来说这个读回永远只能证明“input 还在不在”，
+  // 不能证明“文件落没落下”——chip 才是成功信号。为让诊断说清这一点，
+  // 这里同时记录 `setterInputFound`：true = 读到数组（input 在，files
+  // 可能是空）；false = 表达式跑完但 input 已不在 DOM；null = 求值本身
+  // 失败（异常 / 无结果），读回不可信。
   let setterInputFiles = null;
+  let setterInputFound = null;
   try {
     const inputSelector = adapter.fileInputSelector || 'input[type="file"]';
     const readRes = await cdp.send("Runtime.evaluate", {
       expression: `(() => { const input = document.querySelector(${JSON.stringify(inputSelector)}); return input && input.files ? [...input.files].map((f) => f.name) : null; })()`,
       returnByValue: true,
     }, sessionId);
-    const names = readRes?.result?.value;
-    setterInputFiles = Array.isArray(names) ? names : null;
-  } catch {}
+    const result = readRes?.result;
+    if (result && !result.exceptionDetails && "value" in result) {
+      const names = result.value;
+      if (Array.isArray(names)) {
+        setterInputFiles = names;
+        setterInputFound = true;
+      } else if (names === null) {
+        setterInputFound = false;
+      }
+      // 其他非数组、非 null 的值同样不可信，setterInputFound 保持 null。
+    }
+    // 有 exceptionDetails 或根本没有 result 时读回不可信，setterInputFound 保持 null。
+  } catch {
+    setterInputFound = null;
+  }
 
   if (signal?.aborted) {
     const err = new Error("Operation cancelled");
@@ -707,6 +732,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           chipTexts: diag?.chipTexts ?? null,
           sendReady: diag?.sendReady ?? null,
           setterInputFiles,
+          setterInputFound,
         })}`
     );
   }

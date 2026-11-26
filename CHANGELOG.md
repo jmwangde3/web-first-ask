@@ -56,6 +56,36 @@ re-run of the flake file):
   `npm test`: 743 tests, 741 pass, 1 fail (pre-existing Linux-only
   `cdp-stage.test.js:107`), 1 skipped.
 
+Fix round 7 (D3 chip-match predicate + setter read-back, 2026-11-26 — live
+REPORT-c7ec2e6f.md established the root cause; code-done, awaiting Windows
+re-verification of D3 via either path):
+
+- D3: Gemini renders the attachment chip name WITHOUT its extension (live
+  chip text `"TXT\nd3-attachment TXTd3-attachment close d3-attachment"`
+  for `d3-attachment.txt`), so the old `text.includes(fullBasename)`
+  matcher always said `matched=[false]`. `buildAttachmentVerifyJs` and
+  `buildAttachmentPostSubmitVerifyJs` (`src/browser/adapters/gemini.js`,
+  shared `attachmentNameMatchJs`) now match the full basename first, else
+  the stem together with the extension label in the same chip text
+  (case-insensitive), so a same-stem different-extension file cannot
+  impersonate. Fail-closed unchanged.
+- D3 diagnostics: `setterInputFiles=null` in the live run means React had
+  already consumed the file and unmounted the transient input by read-back
+  time — not a setter failure (same selector, protocol-level success, chip
+  then appeared with the filename). The failure diagnostics now also carry
+  `setterInputFound` (`src/browser/driver.js`): true = array read back,
+  false = evaluate ran but the input was gone, null = the evaluate itself
+  failed. The read-back stays diagnostic-only. 9 new tests in
+  `tests/cdp-attach-d3-f4.test.js` (exact live chip text, same-stem
+  different-extension guard, full-basename and extensionless regressions,
+  post-submit stem matching, read-back true/false/null); 5 fail on pre-fix
+  code, 4 are guards that also pass pre-fix.
+- Live results recorded (REPORT-c7ec2e6f.md, `muse` @ `613c099`): F1 Task
+  send PASS (fully done); D5 (a) PASS, (b) pause events recorded for the
+  first time but no completed pause pair yet; D4 PASS; flake file 5/5 PASS;
+  D10 closed loop PASS (fully done). Not run: F5 (no Claude login), F8, D7,
+  D1, D6.
+
 Fix round 6 (`wfa broker ask --file`, 2026-11-26 — closes the gap flagged in
 round 2; code-done, awaiting Windows re-verification of D3 via broker ask):
 

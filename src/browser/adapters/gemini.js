@@ -281,6 +281,33 @@ export function buildUploadJs() {
 }
 
 
+// 附件名匹配（D3，2026-11-26，真机 REPORT-c7ec2e6f.md）：Gemini 的 chip
+// 渲染文件名时不带扩展名，文件类型另以徽章显示。真机 chip 文本：
+// "TXT\nd3-attachment TXTd3-attachment close d3-attachment"，对应文件
+// d3-attachment.txt。旧的 `text.includes(全名)` 恒为 false（matched=[false]），
+// 附件明明已上传却被判失败。匹配规则：全名出现即中；否则去掉扩展名后的
+// stem 出现、且同一文本里另有扩展名标签（不区分大小写）才算中——
+// 否则同 stem 不同扩展名的文件（foo.md 与 foo.txt）会互相冒充。无扩展名
+// 的文件只走全名分支。两处校验（上传前 chip、提交后 user turn）共用此段，
+// 各自以字符串内联进返回的 JS（页面内无共享作用域）。
+const attachmentNameMatchJs = `
+  const stemOf = (b) => {
+    const i = b.lastIndexOf(".");
+    return i > 0 ? b.slice(0, i) : b;
+  };
+  const extOf = (b) => {
+    const i = b.lastIndexOf(".");
+    return i > 0 ? b.slice(i + 1) : "";
+  };
+  const nameMatches = (t, b) => {
+    if (t.includes(b)) return true;
+    const stem = stemOf(b);
+    const ext = extOf(b);
+    if (!stem || stem === b || !t.includes(stem)) return false;
+    return !ext || t.toLowerCase().includes(ext.toLowerCase());
+  };
+`;
+
 // 附件成功判据（D3，2026-11-26）：按文件名逐个验证。
 // 旧实现有两个缺陷：(1) `sendReady` 与 `bases` 在页面作用域内未定义，
 // 求值恒抛 ReferenceError，driver 永远拿不到返回值、超时后一律报
@@ -290,6 +317,10 @@ export function buildUploadJs() {
 // 文件名常在子结构/异步加载中），且发送按钮可用；缺失任一文件名即判失败。
 // input.files 仅诊断，不作判据。
 // 注意：旧选择器 `[data-testid*="attachment"]` 会命中 attach 按钮本身，已移除。
+// D3（2026-11-26，fix round 7，真机 REPORT-c7ec2e6f.md）：chip 文本含文件名
+// 但不含扩展名（"TXT\nd3-attachment TXTd3-attachment close d3-attachment"），
+// 所以 `text.includes("d3-attachment.txt")` 恒为 false、matched=[false]。
+// 见 `attachmentNameMatchJs`：全名不中时退到 stem + 扩展名标签。
 export const attachmentChipSelector = '.attachment-preview-wrapper, [class*="attachment-preview"], gem-attachment-chip, [class*="file-chip"]';
 export function buildAttachmentVerifyJs(fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
@@ -312,7 +343,8 @@ export function buildAttachmentVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const texts = chips.map((el) => String(chipText(el) || "").trim());
-  const matched = bases.map((b) => texts.some((t) => t.includes(b)));
+${attachmentNameMatchJs}
+  const matched = bases.map((b) => texts.some((t) => nameMatches(t, b)));
   const input = document.querySelector(${JSON.stringify(fileInputSelector)});
   const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
   const isVisible = (el) => {
@@ -356,7 +388,8 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
-  const matched = bases.map((b) => text.includes(b));
+${attachmentNameMatchJs}
+  const matched = bases.map((b) => nameMatches(text, b));
   return { userTurns: turns.length, matched, fileNames: bases };
 })()`;
 }

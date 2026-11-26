@@ -66,6 +66,24 @@ without `--restore-last-session`.
 | D4 / D7 / F5 / F8 / F9 | not re-run this round | no code change. |
 | D3 / D5 | not re-run this round | D3 only gained diagnostics in round 3 (live probe still pending); D5 not re-run. |
 
+## Live verification — muse @ `613c099` (2026-11-26 18:56–19:12, Windows / Node v26.13.1 / Chrome 158)
+
+Recorded on this branch only (REPORT-c7ec2e6f.md). Worktree `wt-muse-e7fa375`; new broker (pid 19920/31052) took over Chrome. Evidence: `reverdict/live-tests/20261126-1910-muse-613c099/`.
+
+`npm test` = **749 total / 748 pass / 1 fail** (isolated `WFA_HOME`, serial). The 1 fail is `turn-lock-scope.test.js` "actual subprocesses recover a dead owner and never overlap" (`EPERM` rename; isolated reruns 2 pass / 1 fail) — a Windows environment flake unrelated to `613c099`. `npm run check` pass.
+
+| Item | Live result | Detail |
+|---|---|---|
+| F1 | **pass** | Task send: `status=completed`, `text="TASKMODE_OK_2026"`, `geminiMode.applied=true`, `placeholderVerified=true`, `sendCommittedAt=1795687047485`, `userTurns=1`, 23.1 s. The round-4 send fix is live-verified; F1 is now fully done. |
+| D3 | **fail (fail-closed, root cause now established)** | Both paths fail-closed with `ATTACH_UPLOAD_FAILED`, no submission: `inputFiles=[]`, `chipCount=1`, `matched=[false]`, `chipTexts=["TXT\nd3-attachment TXTd3-attachment close d3-attachment"]`, `sendReady=true`, `setterInputFiles=null` — reproducible 2/2 (CDP + broker `--file`; broker `files` reached the turn, so the CLI is exonerated). The chip IS present and its text contains the filename — but WITHOUT the extension, plus a `TXT` type badge — while the matcher required the full basename `d3-attachment.txt`. **Fix (2026-11-26, fix round 7):** stem-aware matching in `buildAttachmentVerifyJs` and `buildAttachmentPostSubmitVerifyJs` (`src/browser/adapters/gemini.js`, `attachmentNameMatchJs`): full basename still matches first; otherwise the stem must appear in the same chip text together with the extension label (case-insensitive), so a same-stem different-extension file cannot impersonate. Fail-closed unchanged. Awaiting re-verification — see the D3 status line. |
+| D5 | **pass (a) / partially verified (b)** | (a) `completed_stale_pending`, `lastProgressAgoMs=420296`, `pendingCount=474`, `modelTextChars=17271`. (b) Pause events ARE now recorded for the first time: `d5-pauses/2876e26b….jsonl` exists (457 B). But `pauseSummary={pauseCount:1, completedPauses:0, openPauses:1}` — a completed pause pair (start+end) has still not been observed live; D5 (b) is only partially verified. |
+| D4 | **pass** | Same session read: 18,141 chars, `partial=false`, body matches the page. |
+| Flake | **pass** | `tests/broker-turn-fields-f1-f4.test.js` 5/5 on `613c099`, plus 10/10 on `dcb0f3b` — the round-5 persistence fix is live-verified on Windows. |
+| D10 | **pass (closed loop)** | wfa itself launched Chrome; two logins 10 s apart both returned `logged in as bantams.reddy2h@icloud.com`, no manual login. D10 is now fully closed. |
+| F5 / F8 / D7 / D1 / D6 | not run | F5: no Claude login (0 cookies on `claude.ai`). D7: no challenge triggered. D6: not reproduced. F8, D1: time/conditions insufficient. |
+
+Side observation (record, do not fix): the new broker found 49 historical `running` orphan turns triggering the D1 guard (`process_query_failed`, `hasUncollectedWork=true`); `wfa broker clear-orphan` cleared 39, 10 returned `NOT_FOUND`, then ask worked normally.
+
 ## How to validate a fix
 
 ```bash
@@ -285,6 +303,57 @@ blindly; each step's output decides the next):
    `changeEvents=[]` with files present → React never heard about the
    upload; a chip `outerHTML` with no filename → empty-shell selector match.
 
+**Follow-up (2026-11-26, fix round 7, live REPORT-c7ec2e6f.md): root cause
+established — the chip-match predicate, not the setter or the upload.**
+Both paths (CDP and broker `--file`) fail-closed 2/2 with the same
+diagnostics: `inputFiles=[]`, `chipCount=1`, `matched=[false]`,
+`chipTexts=["TXT\nd3-attachment TXTd3-attachment close d3-attachment"]`,
+`sendReady=true`, `setterInputFiles=null`. The chip IS present and its text
+contains the filename `d3-attachment` — twice, plus a `close` label — but
+the matcher (`src/browser/adapters/gemini.js` `buildAttachmentVerifyJs`)
+required the full basename `d3-attachment.txt`, and Gemini renders the
+chip name WITHOUT its extension (the type shows as a separate `TXT`
+badge). Fix (`attachmentNameMatchJs`, shared by the pre-submit verify and
+the post-submit user-turn verify): full basename still matches first;
+otherwise the stem must appear in the same chip text together with the
+extension label (case-insensitive), so `foo.md` cannot impersonate
+`foo.txt`. The post-submit side uses the same matcher because the
+conversation renders the same chip — that half is inferred from the chip
+rendering, not directly observed live, and the re-run below confirms it.
+Fail-closed unchanged. Regression tests in `tests/cdp-attach-d3-f4.test.js`
+(9 new, incl. the exact live chip text; 5 fail on pre-fix code via stash,
+4 are guards that also pass pre-fix).
+
+Second finding, same diagnostics: `setterInputFiles=null` is NOT a setter
+failure. By the read-back expression's own semantics, `null` means
+`document.querySelector` found no input element at read-back time (an
+input found with empty files returns `[]`; the setter used the same
+selector and succeeded at the protocol level, and the chip then appeared
+with the filename, proving the file reached React state). So React
+consumed the file and unmounted the transient input within milliseconds
+of the setter — for Gemini this read-back can only ever prove whether
+the input is still present, never whether the file landed; the chip is
+the success signal. The failure diagnostics now also carry
+`setterInputFound` (`src/browser/driver.js`): true = read back an array
+(input present, files may be empty); false = evaluate ran but the input
+was already gone; null = the evaluate itself failed (exception / no
+result) and the read-back is unreliable. The read-back stays diagnostic
+only and never affects pass/fail.
+
+Re-verification (Windows, either path — both use the shared verify layer):
+
+```powershell
+wfa cdp ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --json --timeout 180
+wfa broker ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --wait --json --timeout 180
+```
+
+Expect `completed` with the file's content in the answer (the post-submit
+confirmation must also pass — a `SUBMITTED_WITH_UNVERIFIED_ATTACHMENT`
+ending would mean the user-turn rendering differs from the chip and needs
+its own look). Fail-closed `ATTACH_UPLOAD_FAILED` with no submission
+remains the acceptable failure outcome; paste the full diagnostics if it
+still fails.
+
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered
 "No file is attached".
@@ -416,6 +485,14 @@ broker itself with `WFA_PAUSE_EVENTS_DIR` set, e.g.
 exceeds 600 s and any timed-out pause appears as a paired `pause_end` with
 `reason: "pause_timeout"`. (b) remains unit-test-only until that run.
 
+**Status (2026-11-26, live result REPORT-c7ec2e6f.md): (b) partially
+verified.** Pause events are now recorded for the first time
+(`d5-pauses/2876e26b….jsonl`, 457 B; `completed_stale_pending`,
+`lastProgressAgoMs=420296`, `pendingCount=474`, `modelTextChars=17271`),
+but `pauseSummary={pauseCount:1, completedPauses:0, openPauses:1}` — a
+completed pause pair (start+end) has still not been observed live. D5 (b)
+stays open until a run records a completed pair.
+
 **Measured 2026-11-25.** With the window hidden (`visibility=hidden`):
 
 - `.pending` stayed at 378 for more than five minutes with no text change;
@@ -541,6 +618,10 @@ Real carriers: ChatGPT `__Secure-next-auth.session-token.0/.1` (persistent, exp 
 was NOT run in REPORT-5b3e91ee.md — code + runtime (`buildChromeArgs` `has_restore=false`) + these manual
 restarts verify the mechanism; the wfa-launched closed loop is still pending.
 
+**Status (2026-11-26, live result REPORT-c7ec2e6f.md): closed loop PASS, D10
+fully done.** wfa itself launched Chrome; two logins 10 s apart both returned
+`logged in as bantams.reddy2h@icloud.com`, no manual login.
+
 **Symptom.** Every Chrome launch passes `--restore-last-session` (`src/browser/launch.js:66`) so ChatGPT's
 non-persistent `oai-asli` cookie survives a restart. On this machine one launch restored **19 tabs, 9 of them
 Gemini**, all loading concurrently. Immediately afterwards every new Gemini navigation — the landing page and a
@@ -625,6 +706,12 @@ instance (count `rich-textarea` / `[contenteditable="true"]` elements); the Task
 composer's submit control if any with a different label; editor `innerText`,
 `user-query` count, and whether a real Enter keypress in the focused editor
 submits.
+
+**Fix round 7 (2026-11-26): live-verified PASS, F1 fully done.** Live run on
+`muse` @ `613c099` (REPORT-c7ec2e6f.md §6.1): `status=completed`,
+`text="TASKMODE_OK_2026"`, `geminiMode.applied=true`,
+`placeholderVerified=true`, `sendCommittedAt=1795687047485`, `userTurns=1`,
+23.1 s. The round-4 send fix works live; no further F1 work is open.
 
 The Gemini web UI has a Task mode that runs code in a sandbox with Node.js and `git apply --check`. The CDP path
 only ever reaches Chat mode, so the CLI cannot use that capability. The old `gemini-mode` command has been
