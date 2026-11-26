@@ -1847,6 +1847,51 @@ test("F1 Task mode: click no-op and Enter no-op fails closed with SEND_UNCONFIRM
   assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
 });
 
+test("D3 send failure: SEND_UNCONFIRMED after the Enter fallback carries submitAttempts [click, enter-fallback]", async () => {
+  // Live 2026-11-26 (REPORT-568eea8e.md): D3 failed 3/3 with
+  // send_unconfirmed and the terminal evidence hardcoded method "click",
+  // so the report could not tell whether the Enter fallback ran at all.
+  // The error thrown after the fallback must name both attempts, so the
+  // next live report distinguishes "click only" from "click + Enter".
+  // Same fake as the test above: click dispatches but is a no-op, Enter
+  // is a no-op, nothing ever ACKs.
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      submitAckTimeoutMs: 300, submitAckPollIntervalMs: 50,
+    }),
+    (err) => err.code === "SEND_UNCONFIRMED" &&
+      Array.isArray(err.submitAttempts) &&
+      err.submitAttempts.length === 2 &&
+      err.submitAttempts[0] === "click" &&
+      err.submitAttempts[1] === "enter-fallback"
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+});
+
 test("isPromptTextMatch: collapses ProseMirror multi-newline expansion while preserving exact line content", () => {
   // 1. Real markdown with innerText expansion (\n\n expanded to \n\n\n\n\n) -> true
   const expectedMd = "# Heading\n\nFirst paragraph...\n\n- item one\n- item two\n\n```js\n  const y = 2;\n```";

@@ -84,6 +84,19 @@ Recorded on this branch only (REPORT-c7ec2e6f.md). Worktree `wt-muse-e7fa375`; n
 
 Side observation (record, do not fix): the new broker found 49 historical `running` orphan turns triggering the D1 guard (`process_query_failed`, `hasUncollectedWork=true`); `wfa broker clear-orphan` cleared 39, 10 returned `NOT_FOUND`, then ask worked normally.
 
+## Live verification — muse @ `0afc6e0` (2026-11-26 19:33–19:38, Windows / Node v26.13.1 / Chrome 158)
+
+Recorded on this branch only (REPORT-568eea8e.md). Worktree `wt-muse-e7fa375`. Evidence: `reverdict/live-tests/20261126-1935-muse-0afc6e0/`.
+
+`npm test` = **758 total / 757 pass / 1 fail** (isolated `WFA_HOME`, serial). The 1 fail is `broker.test.js` "8 concurrent different turns complete without cross-talk" → `INVALID_ARGUMENT`; that file alone reruns 1 fail / 1 pass — a NEW broker flake (the `613c099` Windows run failed on `turn-lock-scope.test.js` instead). See the watch item below; it is not attributed to round 7 (which touched only the gemini adapter, driver, tests, and docs). `npm run check` pass.
+
+| Item | Live result | Detail |
+|---|---|---|
+| D3 | **chip-match fix confirmed; send fails 3/3 with attachment** | The failure point moved from `ATTACH_UPLOAD_FAILED` (attachment verification) to `send_unconfirmed` (send confirmation) on all three paths (CDP #1, CDP #2 after discarding the unsent draft, broker `--file`): `needs_human` / `send_unconfirmed`, `sendOutcome=unknown`, `method=click`, `typedChars=55`, `elapsedMs≈22168` / `22148`. Page state at failure (CDP #1 and broker, identical): editor still holds the full prompt, `user-query = 0`, `model-response = 0`, send button present and `disabled=false`, `sendCommittedAt=null`. No resend attempted; unsent draft tabs closed. **Investigation (2026-11-26, fix round 8):** root cause NOT established from code + this report — see the D3 status line for the (a)–(e) adjudication and the exact live probe (`scripts/d3-send-probe.mjs` + two manual steps). Instrumentation only: the post-fallback `SEND_UNCONFIRMED` error now carries `submitAttempts: ["click", "enter-fallback"]`, surfaced in the terminal evidence (`method: "click"` was hardcoded and proved nothing). D3 closed loop still blocked. |
+| Other items | not run this round | — |
+
+Watch item — broker concurrent-turn flake (not chased this round): `tests/broker.test.js` "8 concurrent different turns complete without cross-talk" failed once on Windows (`INVALID_ARGUMENT`) and passed once on isolated rerun. Checked on Linux: the file passes 5/5 (24/24 each). No code path in POST `/turns` can produce a non-deterministic 400 for these 8 valid, distinct specs — `createTurn` validation (`src/broker/turns.js`) is a pure function of the payload, `persistTurnSnapshot` and `requestStore.recordRequest` swallow their own errors, and `parseBody` is deterministic per request — and rounds 5/6/7 did not touch the server create path (round 5 changed `close()` ordering, round 6 only the broker-ask CLI parsing, round 7 only the gemini adapter / driver / tests / docs). If it recurs on Windows, capture the full failure output (which assertion, response status/body) before investigating further.
+
 ## How to validate a fix
 
 ```bash
@@ -353,6 +366,115 @@ ending would mean the user-turn rendering differs from the chip and needs
 its own look). Fail-closed `ATTACH_UPLOAD_FAILED` with no submission
 remains the acceptable failure outcome; paste the full diagnostics if it
 still fails.
+
+**Follow-up (2026-11-26, fix round 8, live REPORT-568eea8e.md): the
+chip-match fix works — the failure moved, and the send itself now fails
+WITH an attachment, 3/3 on all paths (CDP #1, CDP #2 after discarding the
+unsent draft, broker `--file`).** `needs_human` / `send_unconfirmed`,
+`sendOutcome=unknown`, `method=click`, `typedChars=55`,
+`elapsedMs≈22168` / `22148`. Page state at failure (probed on CDP #1 and
+broker, identical): editor still holds the full prompt, `user-query = 0`,
+`model-response = 0`, send button present and `disabled=false`,
+`sendCommittedAt=null`. No resend attempted; unsent draft tabs closed.
+Contrast: WITHOUT an attachment the same Task-mode send PASSED live at
+`613c099` (23.1 s, `completed`, `TASKMODE_OK_2026`, `userTurns=1`), and
+Chat-mode sends without attachment passed in the D4/D5 runs — so the
+attachment's presence is the variable, not the send path itself.
+
+Adjudication from code + this report (file:line on this branch):
+- (a) A different send control with an attachment — RULED OUT in its
+  strong form. `submitTurn` (`src/browser/driver.js:848+`) clicks only
+  when exactly ONE enabled button matches `sendSelector`
+  (`button[aria-label="Send message"], button[aria-label="发送消息"]`,
+  `gemini.js:19`); two matches throw `SEND_BUTTON_AMBIGUOUS`, zero throw
+  `SEND_BUTTON_DISABLED`/`SEND_BUTTON_MISSING`. The observed outcome is
+  `SEND_UNCONFIRMED`, which only occurs on the `clicked === true` path —
+  so exactly one enabled button matched and was clicked. NOT ruled out:
+  the one matched button may not be the real submit control when a chip
+  is present (selector checks only the aria-label) — needs the live
+  sweep below.
+- (b) The ACK check confounded by the attachment — RULED OUT. The ACK is
+  `editorEmpty === true || userTurns > baseline`
+  (`driver.js`, `isAcked`). At failure time the editor genuinely still
+  holds the prompt and `user-query = 0`, so both readings are correct,
+  not misreads. Also, `typePrompt` read the editor back and matched the
+  55-char prompt exactly (`driver.js` `isPromptTextMatch`) — if the chip
+  text lived inside the contenteditable, that read-back would have
+  failed. The chip is outside the editable; the ACK works and the send
+  genuinely did not happen.
+- (c) The Enter fallback — attempted and ALSO failed. The code runs one
+  Enter keyDown/keyUp only after a verified no-op click (`clicked:true`
+  + first 5 s ACK wait fails, `driver.js` ~1000–1016), then a second 5 s
+  ACK wait, then throws. `elapsedMs≈22 s` is consistent with that full
+  path (click + 5 s + Enter + 5 s, plus attach / 4–6 s batch pace /
+  typing / reverify before it); a throw from the click-evaluation-error
+  paths, which skip Enter, would land near 10–12 s. Why Enter failed is
+  NOT determinable from code: `Input.dispatchKeyEvent` goes to the
+  FOCUSED element, and nothing after `typePrompt` (which focuses the
+  editor) moves focus — but that is a code reading, not an observation.
+  Separately, `method=click` in the report is HARDCODED
+  (`src/engines/cdp-engine.js:1261`) and records nothing about what was
+  tried — it says "click" even when Enter ran. Fixed as instrumentation
+  this round (not a send fix): the post-fallback `SEND_UNCONFIRMED`
+  error now carries `submitAttempts: ["click", "enter-fallback"]`
+  (`driver.js`), surfaced in the terminal evidence as `submitAttempts`
+  (`cdp-engine.js`); `method` is left unchanged. Regression test in
+  `tests/browser-driver.test.js` (fails on pre-fix code via stash).
+- (d) A missing attachment-ready wait — REAL GAP, cause NOT
+  established. Nothing in the code waits for upload/processing
+  completion: `verifyAttachments` (`driver.js:755+`) only checks chip
+  text match + `sendReady` (button visible and not disabled), and there
+  is no spinner / `aria-busy` / uploading / processing check anywhere
+  in `gemini.js`, `driver.js` or `cdp-engine.js` (grep: zero hits). So a
+  click during processing may be silently ignored even with
+  `disabled=false`. But the timeline argues against it being the whole
+  story: attach → 4–6 s batch pace → casual pace → composer-ready →
+  typing → casual pace → reverify (≤2 s) → submit is ~10 s after the
+  setter for a tiny `.txt` file. Whether processing was still pending
+  at click time cannot be established from code or from this report
+  (the probe did not capture any processing indicator) — the probe
+  below must capture it.
+- (e) Chip overlay covering the button — RULED OUT. The click is a JS
+  `.click()` on a freshly re-queried node, not coordinate-based, so
+  hit-testing / overlay coverage cannot affect it.
+
+No fix was invented: the root cause is NOT established from code +
+this report. Live probe (script + manual steps), in order:
+1. Reproduce the failure once with the current build (either D3
+   command above), leaving the unsent draft in the tab. Stop the
+   broker. Run the read-only probe against that tab (port from
+   `browser.lock` `actualDebugPort`; it never types, clicks or
+   submits):
+   ```powershell
+   node scripts/d3-send-probe.mjs --port 4040 --file <EV>\d3-attachment.txt
+   ```
+   It dumps one JSON object: `activeElement` (and whether it is the
+   editor), every button matching `sendSelector` (label / disabled /
+   rect / visibility), a sweep of all buttons mentioning
+   Send/发送/Submit/提交, every matched chip's `outerHTML`, any
+   processing indicator inside the composer (spinner / progress /
+   `aria-busy` / "上传中" / "处理中"), the editor's `innerHTML` and
+   whether the chip sits inside it, plus the adapter's own
+   `readState` and the attachment verify diag. Read it as:
+   `activeIsEditor=false` → focus moved after typing; Enter had no
+   target. A second send-like button, or a matched button whose label
+   / rect differs from the real send control → the selector is wrong.
+   A processing indicator present → the composer was still processing
+   at click time; the fix is a processing-ready wait before submit.
+   Chip inside the editor → the ACK read is corrupt (contradicts the
+   code reading above; report it verbatim).
+2. In the same tab, the OPERATOR does two manual steps, reporting
+   each outcome separately: (i) press Enter on the physical keyboard —
+   if the prompt submits, the CDP-dispatched Enter was the problem
+   (focus or event path); (ii) if Enter does nothing, click the send
+   button with the mouse — if that submits, the JS `.click()` was the
+   problem; if it also does nothing, the composer itself is refusing
+   with an attachment present. The draft was never sent, so either
+   manual step is a first submit, not a resend. If either step
+   submits, let the answer run and do not re-run wfa against the same
+   draft afterwards.
+3. Paste the probe JSON + the two manual outcomes. No further code
+   change until that evidence lands.
 
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered

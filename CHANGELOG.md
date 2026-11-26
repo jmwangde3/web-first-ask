@@ -86,6 +86,53 @@ re-verification of D3 via either path):
   D10 closed loop PASS (fully done). Not run: F5 (no Claude login), F8, D7,
   D1, D6.
 
+Fix round 8 (D3 send failure investigation, 2026-11-26 — live
+REPORT-568eea8e.md; no send fix invented, probe shipped, awaiting the
+live probe evidence):
+
+- D3: the round-7 chip-match fix works live — the failure moved from
+  `ATTACH_UPLOAD_FAILED` to `send_unconfirmed`, and the send itself now
+  fails WITH an attachment, 3/3 on CDP and broker paths
+  (`elapsedMs≈22 s`, editor still holds the prompt, `user-query = 0`,
+  send button present and `disabled=false`). Adjudication from code +
+  report (see the D3 status line): a different send control is ruled
+  out in its strong form (exactly one enabled button matched, else the
+  error would be `SEND_BUTTON_AMBIGUOUS`/`DISABLED`/`MISSING`); the ACK
+  check is ruled out as confounded (the editor genuinely still holds
+  the prompt, and `typePrompt`'s read-back matched the 55-char prompt,
+  proving the chip is outside the contenteditable); the Enter fallback
+  was attempted and also failed (the ~22 s elapsed is consistent with
+  click + 5 s ACK + Enter + 5 s ACK, plus the preceding attach/pace/
+  type steps); a missing attachment-ready wait is a real gap (no
+  spinner / `aria-busy` / processing check anywhere) but not an
+  established cause (about 10 s pass between the setter and the click
+  for a tiny `.txt`); a chip overlay cannot matter (JS `.click()` is
+  not coordinate-based). Root cause NOT established — no guessed fix.
+- New read-only probe `scripts/d3-send-probe.mjs` (broker stopped, run
+  against the tab holding the unsent draft): dumps `activeElement` and
+  whether it is the editor, every send-selector button, a sweep of all
+  Send/发送/Submit/提交 buttons, every matched chip's `outerHTML`, any
+  processing indicator in the composer, the editor structure and
+  whether the chip sits inside it, plus the adapter's own read state
+  and the attachment verify diag. The backlog D3 status line gives the
+  two manual steps that follow (physical Enter, then a mouse click on
+  the send button) and how to read the probe output.
+- Instrumentation only: the `SEND_UNCONFIRMED` error thrown after the
+  Enter fallback now carries `submitAttempts: ["click",
+  "enter-fallback"]` (`src/browser/driver.js`), surfaced in the
+  terminal evidence (`src/engines/cdp-engine.js`) — the old hardcoded
+  `method: "click"` proved nothing about what was tried. 1 new test in
+  `tests/browser-driver.test.js` (fails on pre-fix code via stash).
+- Watch item: `tests/broker.test.js` "8 concurrent different turns
+  complete without cross-talk" failed once on Windows
+  (`INVALID_ARGUMENT`, 1 fail / 1 pass isolated) and passes 5/5 on
+  Linux (24/24 each). No code path in POST `/turns` can produce a
+  non-deterministic 400 for valid distinct specs, and rounds 5/6/7 did
+  not touch the server create path — recorded, not chased.
+- Live results recorded (REPORT-568eea8e.md, `muse` @ `0afc6e0`): D3
+  send failure 3/3 as above; no other items run this round.
+  `npm test`: 759 tests (see below).
+
 Fix round 6 (`wfa broker ask --file`, 2026-11-26 — closes the gap flagged in
 round 2; code-done, awaiting Windows re-verification of D3 via broker ask):
 

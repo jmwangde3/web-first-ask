@@ -1015,10 +1015,17 @@ export async function submitTurn(cdp, sessionId, adapter, {
           if (await waitForAck(baselineUserTurns)) {
             return { submittedAt: now(), method: "enter-fallback" };
           }
-          throw new WfaError(
+          // D3 (2026-11-26, live REPORT-568eea8e.md): the terminal
+          // evidence hardcodes method "click" (cdp-engine.js), so a live
+          // report cannot tell whether the Enter fallback ran at all.
+          // Record the attempts on the error so the next live round can
+          // distinguish "click only" from "click + Enter, both no-op".
+          const err = new WfaError(
             "SEND_UNCONFIRMED",
             "Send button clicked but no user turn appeared and the editor still holds the prompt; Enter fallback also did not submit; automatic retry forbidden"
           );
+          err.submitAttempts = ["click", "enter-fallback"];
+          throw err;
         }
 
         if (outcome?.clicked === false) {

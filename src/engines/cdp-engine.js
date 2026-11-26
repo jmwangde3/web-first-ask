@@ -1260,6 +1260,14 @@ export async function runCdpTurn({
           evidence: {
             sendOutcome: "unknown",
             method: "click",
+            // D3 (2026-11-26, live REPORT-568eea8e.md): method above is
+            // the historical field and does not say whether the Enter
+            // fallback ran. submitTurn attaches submitAttempts to the
+            // error it throws after the fallback, so surface it when
+            // present; absent means the throw came from a path that did
+            // not reach the fallback (click evaluation error, invalid
+            // result, or the no-sendSelector path).
+            ...(Array.isArray(error?.submitAttempts) ? { submitAttempts: error.submitAttempts } : {}),
             ...(typeRes ? { typedChars: typeRes.typedChars, replacedChars: typeRes.replacedChars } : {}),
           },
           conversationUrl,
