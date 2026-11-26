@@ -56,6 +56,22 @@ re-run of the flake file):
   `npm test`: 743 tests, 741 pass, 1 fail (pre-existing Linux-only
   `cdp-stage.test.js:107`), 1 skipped.
 
+Fix round 6 (`wfa broker ask --file`, 2026-11-26 — closes the gap flagged in
+round 2; code-done, awaiting Windows re-verification of D3 via broker ask):
+
+- `wfa broker ask` now accepts repeatable `--file <path>`: registered as a
+  value flag in `src/broker/cli.js`, expanded with the same
+  `expandAttachmentInputs` as `wfa cdp ask --file` (relative paths resolve
+  against the cwd, directories and globs expand), and forwarded into the
+  `POST /turns` `files` field. `createTurn` validation (absolute paths, at
+  most 20) and the 400 `INVALID_ARGUMENT` / 409 `REQUEST_ID_CONFLICT` errors
+  apply unchanged server-side; a missing path fails before `createTurn` with
+  `ATTACHMENT_NOT_FOUND`. Help text documents `--file`. 6 new tests in
+  `tests/broker-cli.test.js` (single file, repeatable + order, relative-path
+  resolution, missing path, 21 files surfacing the broker 400, help text);
+  all 6 fail on pre-fix code. No change to `wfa cdp ask --file`, the
+  upload/verify logic, or any other production code.
+
 Fix round 4 (live re-verification REPORT-5b3e91ee.md, 2026-11-26 — all code-done,
 awaiting Windows re-verification):
 

@@ -194,6 +194,25 @@ muse already forwarded `files` through `POST /turns` (`src/broker/server.js:353`
 still replay). `wfa broker ask` still has no `--file` support (follow-up, not
 covered by neon either).
 
+**Follow-up (2026-11-26, fix round 6, muse only):** `wfa broker ask --file`
+is now supported — the gap flagged in round 2 is closed. `src/broker/cli.js`
+registers `"file"` as a value flag (repeatable, accumulated like `wfa cdp ask
+--file`), expands the inputs with the same `expandAttachmentInputs` (relative
+paths resolve against the cwd, directories and globs expand), and forwards the
+expanded absolute list into the `POST /turns` `files` field; `createTurn`
+validation (absolute, at most 20) and the 400 `INVALID_ARGUMENT` / 409
+`REQUEST_ID_CONFLICT` errors apply unchanged server-side. D3 verification can
+now also go through the broker:
+
+```powershell
+wfa broker ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --wait --json --timeout 180
+```
+
+Expect the turn to carry `files: [<absolute path>]` and the same two
+acceptable D3 outcomes as the CDP path (completed with the file's content, or
+fail-closed `ATTACH_UPLOAD_FAILED` with no submission). No change to
+`wfa cdp ask --file`, the upload/verify logic, or any other production code.
+
 **Follow-up (2026-11-26, branch `fix/d3-upload-investigate`, live report
 REPORT-8ead8b4b.md §5):** `wfa cdp ask --provider gemini --file d3-attachment.txt`
 still fails with `ATTACH_UPLOAD_FAILED`, `diagnostics={"inputFiles":[],"chipCount":1}`

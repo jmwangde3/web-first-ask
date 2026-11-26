@@ -21,8 +21,9 @@ import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
 import { normalizeGeminiMode } from "../engines/cdp-engine.js";
+import { expandAttachmentInputs } from "../attachments.js";
 
-const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "download-dir"]);
+const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "download-dir", "file"]);
 
 // Side finding (2026-11-26 branch acceptance): `wfa broker status --json
 // | head -4` crashed with EPIPE because stdout.write to a closed pipe has
@@ -71,7 +72,14 @@ function parseArgs(argv) {
     } else {
       value = true;
     }
-    options[name] = value;
+    // --file is repeatable, like `wfa cdp ask --file`: accumulate, don't overwrite.
+    if (name === "file") {
+      if (!options.file) options.file = [value];
+      else if (Array.isArray(options.file)) options.file.push(value);
+      else options.file = [options.file, value];
+    } else {
+      options[name] = value;
+    }
   }
   return { positional, options };
 }
@@ -88,12 +96,13 @@ Commands:
   wfa broker wait <id> [--timeout <s>] [--json]
   wfa broker ask --provider <chatgpt|gemini> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
-                 [--gemini-mode <chat|task>] [--download-dir <dir>]
+                 [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...]
 
 Options:
   --mode <mode>           Runner browser mode: background (default), visible, or headless
   --gemini-mode <mode>    Gemini page mode: chat (default) or task; task only applies to --provider gemini
   --download-dir <dir>    Directory for provider-produced downloads, captured after a completed turn
+  --file <path>           File to attach to the turn (repeatable; same expansion as wfa cdp ask --file: relative paths resolve against the cwd, directories and globs expand; the broker turn carries at most 20 files, all absolute)
   --detach                Run broker in the background
   --json                  Output machine-readable JSON
   --state <state>         Filter turns by state
@@ -632,6 +641,24 @@ async function handleBrokerAsk(argv, deps) {
     downloadDir = path.resolve(raw);
   }
 
+  // D3: `wfa broker ask --file` mirrors `wfa cdp ask --file` (repeatable,
+  // same expansion: relative paths resolve against the cwd, directories and
+  // globs expand). The expanded list is absolute, so `createTurn`'s own
+  // validation (absolute paths, at most 20) applies server-side and a
+  // violation surfaces as the existing 400 INVALID_ARGUMENT / 409
+  // REQUEST_ID_CONFLICT broker error, not a new CLI error.
+  let files = [];
+  if (options.file !== undefined) {
+    const rawFiles = Array.isArray(options.file) ? options.file : [options.file];
+    try {
+      const expanded = await expandAttachmentInputs({ files: rawFiles, cwd: process.cwd() });
+      files = expanded.files || [];
+    } catch (err) {
+      stderr.write(`wfa: ${err?.code || "INVALID_ARGUMENT"}: ${err?.message || String(err)}\n`);
+      return { code: 2 };
+    }
+  }
+
   let requestId;
   if (options["request-id"] !== undefined) {
     requestId = String(options["request-id"]).trim();
@@ -690,6 +717,9 @@ async function handleBrokerAsk(argv, deps) {
       // to runCdpTurn; same shape as `wfa cdp ask`.
       ...(geminiMode !== "chat" ? { geminiMode } : {}),
       ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
+      // D3: attachments, forwarded only when given; the broker validates
+      // them (absolute, at most 20) and the 400/409 path below surfaces it.
+      ...(files.length ? { files } : {}),
     });
   } catch (err) {
     stderr.write(`wfa: ${err?.code || "BROKER_UNREACHABLE"}: ${err?.message || String(err)}\n`);

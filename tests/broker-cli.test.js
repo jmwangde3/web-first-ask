@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runBrokerCommand, installPipeGuard } from "../src/broker/cli.js";
@@ -612,4 +612,165 @@ test("EPIPE: runBrokerCommand wires the guard, so `broker status --json | head` 
   // Simulate the downstream `head` closing the pipe after the first lines.
   stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
   assert.equal(exitCode, 0, "closed pipe must exit 0, not throw");
+});
+
+test("D3 (fix round 6): broker ask --file forwards the attachment to createTurn", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-file-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const absFile = path.join(dir, "probe.zip");
+  await writeFile(absFile, "fake-zip");
+
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  let createdPayload = null;
+
+  const res = await runBrokerCommand(
+    ["ask", "--provider", "gemini", "--prompt", "read attachment", "--file", absFile],
+    {
+      stdout,
+      stderr,
+      ensureBroker: async () => mockRecord,
+      createTurn: async (rec, payload) => {
+        createdPayload = payload;
+        return { status: 202, json: { id: "turn-file-1", state: "accepted" } };
+      },
+    },
+  );
+
+  assert.equal(res.code, 0);
+  assert.deepEqual(createdPayload.files, [absFile]);
+});
+
+test("D3 (fix round 6): broker ask --file is repeatable and keeps order", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-file-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const first = path.join(dir, "a.txt");
+  const second = path.join(dir, "b.txt");
+  await writeFile(first, "a");
+  await writeFile(second, "b");
+
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  let createdPayload = null;
+
+  const res = await runBrokerCommand(
+    ["ask", "--provider", "chatgpt", "--prompt", "read both", "--file", first, "--file", second],
+    {
+      stdout,
+      stderr,
+      ensureBroker: async () => mockRecord,
+      createTurn: async (rec, payload) => {
+        createdPayload = payload;
+        return { status: 202, json: { id: "turn-file-2", state: "accepted" } };
+      },
+    },
+  );
+
+  assert.equal(res.code, 0);
+  assert.deepEqual(createdPayload.files, [first, second]);
+});
+
+test("D3 (fix round 6): broker ask --file resolves a relative path against the cwd, like cdp ask", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-file-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const absFile = path.join(dir, "rel.txt");
+  await writeFile(absFile, "rel");
+  const relative = path.relative(process.cwd(), absFile);
+
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  let createdPayload = null;
+
+  const res = await runBrokerCommand(
+    ["ask", "--provider", "chatgpt", "--prompt", "read it", "--file", relative],
+    {
+      stdout,
+      stderr,
+      ensureBroker: async () => mockRecord,
+      createTurn: async (rec, payload) => {
+        createdPayload = payload;
+        return { status: 202, json: { id: "turn-file-3", state: "accepted" } };
+      },
+    },
+  );
+
+  assert.equal(res.code, 0);
+  assert.deepEqual(createdPayload.files, [absFile]);
+});
+
+test("D3 (fix round 6): broker ask --file with a missing path fails before createTurn", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-file-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const missing = path.join(dir, "does-not-exist.zip");
+
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  let createTurnCalled = false;
+
+  const res = await runBrokerCommand(
+    ["ask", "--provider", "gemini", "--prompt", "read it", "--file", missing],
+    {
+      stdout,
+      stderr,
+      ensureBroker: async () => mockRecord,
+      createTurn: async () => {
+        createTurnCalled = true;
+        return { status: 202, json: { id: "turn-file-4", state: "accepted" } };
+      },
+    },
+  );
+
+  assert.equal(res.code, 2);
+  assert.match(stderr.output, /ATTACHMENT_NOT_FOUND/);
+  assert.equal(createTurnCalled, false);
+});
+
+test("D3 (fix round 6): broker ask --file forwards 21 files and the broker 400 surfaces unchanged", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-file-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const files = [];
+  for (let i = 0; i < 21; i += 1) {
+    const file = path.join(dir, `f${i}.txt`);
+    await writeFile(file, `f${i}`);
+    files.push(file);
+  }
+
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  let createdPayload = null;
+
+  const res = await runBrokerCommand(
+    ["ask", "--provider", "gemini", "--prompt", "read them", ...files.flatMap((f) => ["--file", f])],
+    {
+      stdout,
+      stderr,
+      ensureBroker: async () => mockRecord,
+      // The real server rejects >20 files with 400 INVALID_ARGUMENT
+      // (createTurn validation, covered in tests/hotfix-neon-align.test.js);
+      // the CLI must not cap client-side and must surface that 400 as-is.
+      createTurn: async (rec, payload) => {
+        createdPayload = payload;
+        return { status: 400, json: { error: "INVALID_ARGUMENT", code: "INVALID_ARGUMENT" } };
+      },
+    },
+  );
+
+  assert.equal(res.code, 1);
+  assert.match(stderr.output, /INVALID_ARGUMENT/);
+  assert.equal(createdPayload.files.length, 21);
+});
+
+test("D3 (fix round 6): broker ask --help documents --file", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+
+  const res = await runBrokerCommand(["ask", "--help"], { stdout, stderr });
+
+  assert.equal(res.code, 0);
+  assert.match(stdout.output, /--file <path>/);
 });
