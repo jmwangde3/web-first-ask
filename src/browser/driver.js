@@ -707,6 +707,42 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     throw err;
   }
 
+  // D3（2026-11-26，r9，真机 REPORT-28118e56.md）：setter 之后 wfa 从未派发
+  // 过任何 DOM 事件。真实用户选文件时，浏览器会在 input 上按 `input` →
+  // `change` 的顺序各派发一个冒泡事件；而框架的 change 处理函数正是把文件
+  // 登记进应用内上传状态、打开提交门禁的那一步。真机签名与之完全吻合：
+  // chip 渲染且匹配（有另一条路径读到了 input.files）、按钮可用、无处理
+  // 中指示，但受信 Enter 与受信鼠标点击都被页面静默忽略——应用从未听说
+  // 这次上传。所以在这里补派发，与真实选文件的事件序列一致；与
+  // typePrompt 的 value 分支（原生 setter + 合成 `input` 事件）同理。
+  // 目标用通用选择器而不是 adapter 选择器：真机读回已证明 setter 之后
+  // adapter 选择器找不到 input（setterInputFiles=null），可能是瞬态 input
+  // 被卸载，也可能是 class/accept 变了导致选择器失效；只对当前持有文件
+  // 的 file input 派发，两者都覆盖得到。仅作诊断记录
+  //（changeEventDispatched：true = 已派发；false = 求值跑完但没有持有
+  // 文件的 input；null = 求值本身失败），绝不参与成功判定、不抛错、不
+  // 改变无附件路径（本函数只在 filePaths 非空时走到这里）。
+  // 诚实说明：本次提交无法在无浏览器的虚拟机上验证 CDP 的 setter 本身
+  // 是否已派发过事件；若它已派发，本次派发就是一次重复（同一文件、同一
+  // 处理函数），由真机复验的 chipCount 与提交结果裁决。下轮真机若报
+  // changeEventDispatched=false，说明派发没落上（input 已不在），届时
+  // 再看 d3-live-probe 的 changeEvents 判定 change 是否根本没触发过。
+  let changeEventDispatched = null;
+  try {
+    const dispatchRes = await cdp.send("Runtime.evaluate", {
+      expression: `(() => { const inputs = [...document.querySelectorAll('input[type="file"]')].filter((el) => el.files && el.files.length > 0); if (!inputs.length) return { dispatched: 0, files: [] }; const names = []; for (const el of inputs) { names.push(...[...el.files].map((f) => f.name)); el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); } return { dispatched: inputs.length, files: names }; })()`,
+      returnByValue: true,
+    }, sessionId);
+    const dResult = dispatchRes?.result;
+    if (dResult && !dResult.exceptionDetails && "value" in dResult) {
+      const v = dResult.value;
+      if (v && Number.isInteger(v.dispatched)) changeEventDispatched = v.dispatched > 0;
+    }
+    // 无 value / 异常 / 形状不对时 changeEventDispatched 保持 null（不可信）。
+  } catch {
+    changeEventDispatched = null;
+  }
+
   // 4. 等待并验证附件 chip 出现（2026-11-24 真机证据）：
   // React 读文件进 state 后清空 input.files，chip 才是真实成功标志；
   // 它出现前就提交 prompt 会导致 "I don't see an attached file"。
@@ -733,6 +769,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           sendReady: diag?.sendReady ?? null,
           setterInputFiles,
           setterInputFound,
+          changeEventDispatched,
         })}`
     );
   }

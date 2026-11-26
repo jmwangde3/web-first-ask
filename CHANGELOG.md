@@ -133,6 +133,49 @@ live probe evidence):
   send failure 3/3 as above; no other items run this round.
   `npm test`: 759 tests (see below).
 
+Fix round 9 (D3 change-event dispatch + attempt-1 TIMEOUT analysis,
+2026-11-26 — live REPORT-28118e56.md; code-done, awaiting Windows
+re-verification with the probe first, then the ask):
+
+- D3 probe is decisive: the composer itself refuses submission with
+  an attachment present — exactly one enabled send button, focus in
+  the editor, chip matched, no processing indicator, and genuine
+  trusted Enter AND genuine trusted mouse click both silently ignored.
+  Selector, focus, second-control, processing-indicator, and
+  JS-vs-real-event leads are all ruled out; the remaining cause is
+  the page's internal state.
+- Fix (`src/browser/driver.js` `attachFiles`): after
+  `DOM.setFileInputFiles` wfa dispatched no DOM event, while a real
+  file pick fires bubbling `input` then `change` on the input — and
+  the framework's change handler is the step that registers the file
+  in the app's internal upload state and arms the submit gate. The
+  dispatch is now done right after the setter read-back and before
+  the verify poll, on every `input[type="file"]` currently holding
+  files (generic selector, because the live read-back proved the
+  adapter selector finds no input after the setter). Diagnostic only:
+  the failure message now also carries `changeEventDispatched`
+  (true / false / null); it never throws and never changes pass/fail,
+  and the no-attachment path is untouched. 3 new tests in
+  `tests/cdp-attach-d3-f4.test.js` (all fail on pre-fix code via
+  stash). Caveat recorded in the backlog: this VM cannot verify
+  whether CDP's setter already fires these events — if it does, this
+  dispatch is a duplicate, decided by the live run.
+- Secondary thread: attempt 1 reported `TIMEOUT` at 180 s although
+  the prompt was delivered and answered (`D3_TOKEN_MUSE_F8E_OK`).
+  Gate analysis in the backlog (`waitForCompletion`): `belongs` and
+  the stop gate hold, so the failing gate is `settled` (needs 4 s
+  with no change in text/pending/page full text) or `actionsDone`
+  (`false` when no `message-actions` exists and `pendingCount > 0`);
+  the stale-pending rescue cannot help a 21-char answer (its floor
+  is 1000 chars, its window 420 s). No code cause established, no
+  fix — the next TIMEOUT-despite-answer must capture the turn's
+  final `evidence` object or a 5 s-interval read-state series.
+- Live results recorded (REPORT-28118e56.md, `muse` @ `f8e713a`):
+  attempt-1 TIMEOUT with delivery; attempt-2 clean `send_unconfirmed`;
+  probe + both manual steps with no response. `npm test`: 762 tests,
+  760 pass, 1 fail (pre-existing Linux-only
+  `cdp-stage.test.js:107`), 1 skipped.
+
 Fix round 6 (`wfa broker ask --file`, 2026-11-26 — closes the gap flagged in
 round 2; code-done, awaiting Windows re-verification of D3 via broker ask):
 

@@ -477,6 +477,109 @@ test("D3 r7 driver.attachFiles: a failing read-back evaluate is reported as unre
   );
 });
 
+// D3 r9 (2026-11-26, live REPORT-28118e56.md): the setter alone never
+// tells the page about the upload — wfa dispatched no DOM event after
+// DOM.setFileInputFiles, while a real file pick fires bubbling `input`
+// then `change` on the input. The live signature matches a framework
+// that never heard about the upload: chip renders and matches, button
+// enabled, no processing indicator, yet trusted Enter and trusted mouse
+// click are both silently ignored. attachFiles now dispatches that pair
+// on every file input currently holding files, right after the setter
+// read-back and before the verify poll. The dispatch is diagnostic-only
+// (changeEventDispatched in the failure message) and must never change
+// the pass/fail decision.
+function makeDispatchMock({ dispatchResult, dispatchThrows = false, verifyPresent }) {
+  const testFile = path.resolve("package.json");
+  let fakeNow = 1000;
+  const calls = [];
+  const mockCdp = {
+    send: async (method, params = {}) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "DOM.setFileInputFiles") {
+        calls.push({ kind: "setter" });
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params?.expression || "");
+        if (expression.includes("chipCount")) {
+          calls.push({ kind: "verify" });
+          return { result: { value: {
+            present: verifyPresent, matched: [verifyPresent], sendReady: true, chipCount: 1,
+            chipTexts: ["package.json"], inputFiles: [],
+          } } };
+        }
+        if (expression.includes("Upload & tools")) return { result: { value: { success: true } } };
+        if (expression.includes("dispatchEvent")) {
+          calls.push({ kind: "dispatch", expression });
+          if (dispatchThrows) throw new Error("evaluate exploded");
+          return { result: { value: dispatchResult } };
+        }
+        if (expression.includes("input.files")) return { result: { value: [] } };
+        return { result: { value: {} } };
+      }
+      return {};
+    },
+  };
+  return {
+    testFile,
+    calls,
+    run: () => attachFiles(mockCdp, "sess-d3-dispatch-r9", geminiAdapter, [testFile], {
+      sleep: async () => { fakeNow += 200; },
+      now: () => fakeNow,
+      attachmentVerifyTimeoutMs: 1000,
+    }),
+  };
+}
+
+test("D3 r9 driver.attachFiles: dispatches input+change after the setter and before verify", async () => {
+  const { testFile, calls, run } = makeDispatchMock({
+    dispatchResult: { dispatched: 1, files: ["package.json"] },
+    verifyPresent: true,
+  });
+  const res = await run();
+  assert.deepEqual(res.attached, [testFile]);
+  const kinds = calls.map((c) => c.kind);
+  const setterIdx = kinds.indexOf("setter");
+  const dispatchIdx = kinds.indexOf("dispatch");
+  const verifyIdx = kinds.indexOf("verify");
+  assert.ok(setterIdx >= 0 && dispatchIdx > setterIdx, "dispatch runs after the setter");
+  assert.ok(verifyIdx > dispatchIdx, "dispatch runs before the verify poll");
+  const dispatchExpr = calls[dispatchIdx].expression;
+  assert.match(dispatchExpr, /dispatchEvent\(new Event\("input"/);
+  assert.match(dispatchExpr, /dispatchEvent\(new Event\("change"/);
+});
+
+test("D3 r9 driver.attachFiles: dispatch finds no file-holding input -> failure message carries changeEventDispatched false", async () => {
+  const { run } = makeDispatchMock({
+    dispatchResult: { dispatched: 0, files: [] },
+    verifyPresent: false,
+  });
+  await assert.rejects(
+    () => run(),
+    (err) => {
+      assert.equal(err?.code, "ATTACH_UPLOAD_FAILED");
+      assert.match(err.message, /"changeEventDispatched":false/);
+      return true;
+    },
+  );
+});
+
+test("D3 r9 driver.attachFiles: a throwing dispatch evaluate never masks the verify outcome", async () => {
+  const ok = makeDispatchMock({ dispatchResult: null, dispatchThrows: true, verifyPresent: true });
+  const res = await ok.run();
+  assert.deepEqual(res.attached, [ok.testFile]);
+  const bad = makeDispatchMock({ dispatchResult: null, dispatchThrows: true, verifyPresent: false });
+  await assert.rejects(
+    () => bad.run(),
+    (err) => {
+      assert.equal(err?.code, "ATTACH_UPLOAD_FAILED");
+      assert.match(err.message, /"changeEventDispatched":null/);
+      return true;
+    },
+  );
+});
+
 test("D3 driver.attachFiles: a failing setter read-back never masks the verify outcome", async () => {
   const testFile = path.resolve("package.json");
   const mockCdp = {

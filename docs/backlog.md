@@ -97,6 +97,17 @@ Recorded on this branch only (REPORT-568eea8e.md). Worktree `wt-muse-e7fa375`. E
 
 Watch item — broker concurrent-turn flake (not chased this round): `tests/broker.test.js` "8 concurrent different turns complete without cross-talk" failed once on Windows (`INVALID_ARGUMENT`) and passed once on isolated rerun. Checked on Linux: the file passes 5/5 (24/24 each). No code path in POST `/turns` can produce a non-deterministic 400 for these 8 valid, distinct specs — `createTurn` validation (`src/broker/turns.js`) is a pure function of the payload, `persistTurnSnapshot` and `requestStore.recordRequest` swallow their own errors, and `parseBody` is deterministic per request — and rounds 5/6/7 did not touch the server create path (round 5 changed `close()` ordering, round 6 only the broker-ask CLI parsing, round 7 only the gemini adapter / driver / tests / docs). If it recurs on Windows, capture the full failure output (which assertion, response status/body) before investigating further.
 
+## Live verification — muse @ `f8e713a` (2026-11-26 19:54–20:03, Windows / Node v26.13.1 / Chrome 158)
+
+Recorded on this branch only (REPORT-28118e56.md). Worktree `wt-muse-e7fa375`. Evidence: `reverdict/live-tests/20261126-1955-muse-f8e713a/`.
+
+| Item | Live result | Detail |
+|---|---|---|
+| D3 attempt 1 | **TIMEOUT with delivery** | `cdp ask --file d3-attachment.txt` reported `TIMEOUT` at 180 s, but the tab afterwards showed `userTurns=1` and the answer `D3_TOKEN_MUSE_F8E_OK` (the file's content) — the prompt WAS delivered and answered, but the CLI timed out. Do NOT use it as an unsent sample. See the secondary thread below — no code cause established; the exact evidence to capture next time is recorded in the D3 status line. |
+| D3 attempt 2 | **send fails, clean reproduction** | New file `d3-attachment-b.txt`: `send_unconfirmed`, `submitAttempts=["click","enter-fallback"]`, `typedChars=55`, `elapsedMs=22171`, draft retained unsent. Broker stopped afterwards; Chrome 42540 alive, `browser.lock.actualDebugPort=7564`, draft tab `6C86CEBDC3F4B232D545362EB822D59E` still holds the unsent draft. |
+| D3 send probe | **composer itself refuses** | Probe on the draft tab: `activeIsEditor=true` (focus in the editor, ariaLabel "Enter a prompt for Gemini", text is the prompt); exactly ONE send button (`aria-label="Send message"`, `disabled=false`, `aria-disabled="false"`, visible, rect x=1146,y=662,w=32,h=32); `sendLikeButtons` count 1 (no second submit control); chip `chipCount=1`, `matched=[true]`, text `"TXT\nd3-attachment-b TXTd3-attachment-b close d3-attachment-b"`; `processingIndicators=[]` (no spinner/uploading); `readState`: `userTurns=0`, `editorEmpty=false`, `signedIn=true`, `hasChallenge=false`. Manual (i) CDP `Input.dispatchKeyEvent` Enter: NO response (4 s later users=0, prompt retained, button enabled). Manual (ii) CDP `Input.dispatchMouseEvent` mousePressed/mouseReleased left at the button centre (1162,678): STILL NO response. So: not a missing control, not focus, not a second hidden control, not an unfinished upload — genuine trusted Enter AND genuine trusted mouse click are both silently ignored by the page; the composer itself refuses submission with this attachment present. The remaining cause must be in the page's internal state. **Fix (2026-11-26, fix round 9):** the change-event lead — see the D3 status line. |
+| Other items | not run this round | — |
+
 ## How to validate a fix
 
 ```bash
@@ -475,6 +486,111 @@ this report. Live probe (script + manual steps), in order:
    draft afterwards.
 3. Paste the probe JSON + the two manual outcomes. No further code
    change until that evidence lands.
+
+**Follow-up (2026-11-26, fix round 9, live REPORT-28118e56.md): the
+probe is decisive — the composer itself refuses, and the change-event
+lead is the remaining code-side cause.** Attempt 1 (`cdp ask --file`,
+d3-attachment.txt) reported `TIMEOUT` at 180 s but the prompt WAS
+delivered and answered (`userTurns=1`, answer `D3_TOKEN_MUSE_F8E_OK`)
+— see the secondary thread below. Attempt 2 (new file
+d3-attachment-b.txt) is a clean reproduction: `send_unconfirmed`,
+`submitAttempts=["click","enter-fallback"]`, `typedChars=55`,
+`elapsedMs=22171`, draft retained. Probe on the draft tab:
+`activeIsEditor=true`; exactly ONE send button (enabled, visible,
+rect 1146,662,32,32); `sendLikeButtons` count 1; chip matched;
+`processingIndicators=[]`; `readState` `userTurns=0`,
+`editorEmpty=false`, `signedIn=true`, `hasChallenge=false`. Manual
+(i) CDP `Input.dispatchKeyEvent` Enter: no response. Manual (ii) CDP
+`Input.dispatchMouseEvent` at the button centre (1162,678): still no
+response. Round 8's (a)–(e) adjudication now extends: the selector,
+focus, second-control, processing-indicator, and JS-vs-real-event
+leads are ALL ruled out — the remaining cause is the page's internal
+state (framework / upload state / event interception).
+
+Fix (`src/browser/driver.js` `attachFiles`): after
+`DOM.setFileInputFiles` wfa dispatched NO DOM event, while a real
+file pick fires bubbling `input` then `change` on the input — and the
+framework's change handler is the step that registers the file in the
+app's internal upload state and arms the submit gate. The chip renders
+anyway (a different path reads `input.files`), the button looks
+enabled, yet trusted input is silently ignored: exactly the signature
+of an app that never heard about the upload. `attachFiles` now
+dispatches that pair immediately after the setter read-back and
+before the verify poll, on every `input[type="file"]` currently
+holding files — the generic selector, not the adapter one, because
+the live read-back proved the adapter selector finds no input after
+the setter (`setterInputFiles=null`: transient input unmounted, or
+class/accept drifted so the selector no longer matches). Same pattern
+as `typePrompt`'s value branch (native setter + synthetic `input`
+event, `driver.js:522`). Diagnostic only: the failure message now
+also carries `changeEventDispatched` (true = dispatched on ≥1 input;
+false = the evaluate ran but no input held files; null = the evaluate
+itself failed); it never throws and never changes pass/fail, and the
+no-attachment path is untouched. Honest caveat, recorded not hidden:
+this VM has no browser, so it cannot be verified here whether CDP's
+setter already fires these events — if it does, this dispatch is a
+duplicate (same files, same handlers), and the live run's chipCount +
+submit outcome will decide it. If the next live run reports
+`changeEventDispatched=false`, the dispatch never landed (input
+already gone) and the next step is `scripts/d3-live-probe.mjs`,
+which installs change listeners BEFORE the setter and reports
+`changeEvents` — that settles whether a change event fires at all.
+Regression tests in `tests/cdp-attach-d3-f4.test.js` (3 new: dispatch
+issued after the setter and before verify; no file-holding input →
+`changeEventDispatched:false` in the message; a throwing dispatch
+never masks the verify outcome; all 3 fail on pre-fix code via stash).
+
+Secondary thread — attempt-1 TIMEOUT with delivery (investigated,
+NO code cause established, no fix): the send landed and the answer
+was produced, yet `waitForCompletion` never returned `completed`
+within the 180 s hard timeout. Gate analysis (`driver.js`
+`waitForCompletion`, Gemini does NOT declare
+`requiresCompletionActions`, so `requiresActions=false`): completion
+needs `belongs && hasAnswer && settled && stopGateSatisfied &&
+actionsDone`. `belongs` holds (answerTurns 1 > baseline 0, text
+non-empty). `stopGateSatisfied` holds after the stop button goes or
+60 s of `stopDegraded`. The two gates that can stay false for 180 s
+are `settled` (needs 4 s with no change in answer text, pendingCount,
+or page full text — a mutating model-response, e.g. an attachment
+upload indicator that never resolves, would refresh it forever) and
+`actionsDone` (`isActionsDone`, `driver.js:27-36`: `false` when no
+`message-actions` element exists AND `pendingCount > 0` inside the
+last `model-response`). The stale-pending rescue cannot help a SHORT
+answer: it requires `modelTextChars >= stalePendingMinChars` (1000),
+and a 21-char answer is far below it — and its window defaults to
+420 s, past this run's 180 s timeout anyway. Which gate actually
+failed cannot be established from code or from this report (no
+readState samples from attempt 1 were included). Do NOT guess: the
+next live run that hits a TIMEOUT-despite-answer must capture (a) the
+final `evidence` object from the turn's JSON output (it carries
+`answerChars`, `stopVisible`, `lastProgressAgoMs` — the existing
+`d3-ask.json` in `reverdict/live-tests/20261126-1955-muse-f8e713a/`
+already has it, paste that section), or (b) a 5 s-interval
+`buildReadStateJs` sample series over the turn (`pendingCount`,
+`answerActionsVisible`, `modelTextChars`, `stopVisible`,
+`answerTurns`), so the failing gate can be read off directly.
+
+Re-verification (Windows, with this build — run the probe FIRST,
+then the ask; the probe settles the change-event question before the
+ask result can be misread):
+
+```powershell
+node scripts/d3-live-probe.mjs --port 4040 --file <EV>\d3-attachment.txt
+wfa cdp ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --json --timeout 180
+```
+
+The probe installs change listeners BEFORE the setter and reports
+`changeEvents`: non-empty means a change event fired (by the setter
+or by this fix's dispatch — either way the app heard it); empty with
+files present means React never heard about the upload even with the
+dispatch, and the dispatch did not land. For the ask, expect
+`completed` with the file's content in the answer; if it still ends
+`send_unconfirmed`, paste the FULL diagnostics (now including
+`changeEventDispatched`) — `true` + still failing means the
+change-event lead is dead and the cause is deeper page state;
+`false` means the dispatch never landed. If it ends `TIMEOUT`
+despite a visible answer, capture the evidence in (a)/(b) above
+instead of re-running blindly.
 
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered
