@@ -270,6 +270,49 @@ test("D5 driver: a genuine thinking pause with a small frozen text does NOT comp
   assert.equal(result.evidence.stallDecision?.type, "stall_continued_wait_exhausted");
 });
 
+// D3 round 10 (2026-11-26, REPORT-5848d1b4): pins the finding that the
+// stale-pending rescue must NOT be extended to short answers. The live
+// D3 shape — a genuinely complete 20-char reply (the attached file's
+// content) with a small stuck pending count, no stop button, no actions
+// bar, frozen — is indistinguishable from the pinned shapes above on
+// every signal the wait loop sees (the G3 R2 test pins the same outcome
+// for a 21-char stream with pendingCount 12, and the D5 (a) test proves
+// a genuine 25-char pause can last 600 s and then resume). Any
+// short-answer stale tier, at any window, would complete this shape —
+// so this test must stay stalled. A future fix needs a REAL
+// discriminator (e.g. what the stuck pending nodes actually are —
+// the pending-node structure from the next live run), not a window.
+test("D3 driver: a completed-looking short answer with a small stuck pendingCount still does NOT complete as stale-pending", async () => {
+  const clock = virtualClock();
+  const result = await waitForCompletion(
+    stateCdp(() => run1State({
+      answerText: "D3_TOKEN_MUSE_078_OK",
+      answerTextFull: "D3_TOKEN_MUSE_078_OK",
+      modelTextChars: 20,
+      pendingCount: 3,
+    })),
+    "session-1",
+    geminiAdapter,
+    {
+      baselineUserTurns: 0,
+      baselineAnswerTurns: 0,
+      settleMs: 4000,
+      // Mirrors the G3 R2 timing: the 420 s boundary starts a 600 s
+      // continued wait (420000 + 600000 = 1020000); the hard timeout is
+      // raised past that so the run ends on the stall path.
+      hardTimeoutMs: 1500000,
+      pollIntervalMs: 1000,
+      now: clock.now,
+      sleep: clock.sleep,
+    },
+  );
+  assert.equal(result.status, "stalled");
+  assert.equal(result.reason, "no_progress");
+  assert.equal(result.elapsedMs, 1020000);
+  assert.equal(result.evidence.stallDecision?.type, "stall_continued_wait_exhausted");
+  assert.equal(result.evidence.stallDecision?.pendingCount, 3);
+});
+
 test("D5 driver: a stale-pending page with the stop button still visible does NOT complete", async () => {
   const clock = virtualClock();
   const result = await waitForCompletion(

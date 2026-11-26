@@ -108,6 +108,16 @@ Recorded on this branch only (REPORT-28118e56.md). Worktree `wt-muse-e7fa375`. E
 | D3 send probe | **composer itself refuses** | Probe on the draft tab: `activeIsEditor=true` (focus in the editor, ariaLabel "Enter a prompt for Gemini", text is the prompt); exactly ONE send button (`aria-label="Send message"`, `disabled=false`, `aria-disabled="false"`, visible, rect x=1146,y=662,w=32,h=32); `sendLikeButtons` count 1 (no second submit control); chip `chipCount=1`, `matched=[true]`, text `"TXT\nd3-attachment-b TXTd3-attachment-b close d3-attachment-b"`; `processingIndicators=[]` (no spinner/uploading); `readState`: `userTurns=0`, `editorEmpty=false`, `signedIn=true`, `hasChallenge=false`. Manual (i) CDP `Input.dispatchKeyEvent` Enter: NO response (4 s later users=0, prompt retained, button enabled). Manual (ii) CDP `Input.dispatchMouseEvent` mousePressed/mouseReleased left at the button centre (1162,678): STILL NO response. So: not a missing control, not focus, not a second hidden control, not an unfinished upload — genuine trusted Enter AND genuine trusted mouse click are both silently ignored by the page; the composer itself refuses submission with this attachment present. The remaining cause must be in the page's internal state. **Fix (2026-11-26, fix round 9):** the change-event lead — see the D3 status line. |
 | Other items | not run this round | — |
 
+## Live verification — muse @ `078f7bd` (2026-11-26 20:18–20:25, Windows / Node v26.13.1 / Chrome 158)
+
+Recorded on this branch only (REPORT-5848d1b4.md). Worktree `wt-muse-e7fa375`. Evidence: `reverdict/live-tests/20261126-2025-muse-078f7bd/`. The old draft tab was closed before the run; the run used a fresh clean tab; no resend of any delivered prompt.
+
+| Item | Live result | Detail |
+|---|---|---|
+| D3 probe (first) | **change-event line works** | `setter.ok=true` (`nodePath=nodeId`); `immediate.inputs=[]` (input consumed + unmounted by React); chips were an empty shell first, full chip after 2 s; **`changeEvents=[{ files: ["d3-attachment.txt"] }]` — non-empty**, so React heard the change event; `verifyAfter2s`: `matched=[true]`, chip text `"TXT\nd3-attachment TXTd3-attachment close d3-attachment"`. The round-9 change-event fix is live-confirmed. |
+| D3 ask (after) | **send + attachment work; completion detection is the remaining failure** | CLI returned `wfa: TIMEOUT` (turn `f72889a1…`, `state=needs_human`, `reason=hard_timeout`, `finishedAt=null`), but the page afterwards showed `userTurns=1`, `model-response=1`, and `cdp read` returned the file's content `D3_TOKEN_MUSE_078_OK` with `status=streaming` (text already complete). **No `send_unconfirmed` this time: attachment + submission both succeeded, the answer is correct.** The only remaining failure is completion determination / timeout: the 180 s hard timeout fired before the answer settled (still marked streaming at read time). This is 1 successful-send sample on `078f7bd`; stability still needs repeats. **Fix (2026-11-26, fix round 10):** the short-answer stale tier was ATTEMPTED and then REVERTED — the full suite proved it false-completes genuine pauses; see the D3 status line for the refutation and the evidence still needed. |
+| Other items | not run this round | No `npm test` run in this report. |
+
 ## How to validate a fix
 
 ```bash
@@ -570,6 +580,8 @@ already has it, paste that section), or (b) a 5 s-interval
 `answerActionsVisible`, `modelTextChars`, `stopVisible`,
 `answerTurns`), so the failing gate can be read off directly.
 
+Correction (2026-11-26, user): Gemini web CAN unzip `.zip` files — the earlier "T2" claim that it only shows the filename list is wrong. The D3 zip test design (upload a zip, ask Gemini to read the repo inside) stands; a `REPO_UNREADABLE` answer means the upload itself failed, not that Gemini cannot read zip contents.
+
 Re-verification (Windows, with this build — run the probe FIRST,
 then the ask; the probe settles the change-event question before the
 ask result can be misread):
@@ -591,6 +603,48 @@ change-event lead is dead and the cause is deeper page state;
 `false` means the dispatch never landed. If it ends `TIMEOUT`
 despite a visible answer, capture the evidence in (a)/(b) above
 instead of re-running blindly.
+
+Round 10 (2026-11-26, fix round 10 — NO completion fix shipped; the
+attempted one was reverted): the send problem is fixed live
+(REPORT-5848d1b4: probe changeEvents non-empty, ask delivered with the
+correct answer, no `send_unconfirmed`), but completion detection for
+short attached answers is still open, and the obvious fix does NOT
+work. What was tried: a short-answer tier of the stale-pending rescue
+(same stability conditions as the D5 tier — belongs, answer present,
+stop gone, no positive signal, pending frozen above zero, full text
+frozen, one fresh-read confirmation — minus the 1000-char floor, with
+its own 420 s window and reason `completed_stale_pending_short`).
+What the full suite proved: that tier false-completes genuine pauses
+and was reverted the same day. The existing tests pin the property in
+executable form — `tests/stall-alive-d5.test.js` "D5 driver (a)": a
+genuine pause at 25 chars, pending 500, frozen until 600 s, then
+resuming to 8,000 chars (the tier completed it at 420 s);
+`tests/d4-completion-signal.test.js` "G3 R2": a forever-frozen 21-char
+stream with pendingCount 12 must exit `stalled` at 1,020,000 ms (any
+finite window would complete it — and 12 is small, so pending-count
+magnitude does not separate the D3 shape either); three more D4 tests
+pin 23-char frozen answers with pending 198–201 as must-stall. The
+failing gate for the 078f7bd run is therefore still NOT established
+(`settled` vs `actionsDone` — no readState samples were included),
+and the stale path cannot be extended to short answers: the D3 live
+shape is indistinguishable from those pinned shapes on every signal
+the wait loop sees. A guard test pins the D3 shape itself
+(`tests/stall-d5-completion.test.js`: 20-char live token, pending 3,
+frozen, long run → must stall). What is still needed — the exact live
+evidence that could justify a real discriminator (do NOT re-run the
+ask blindly): during or just after a D3 ask that ends TIMEOUT despite
+a visible answer, capture (a) the turn's final `evidence` object from
+the JSON output (`answerChars`, `pendingCount`, `stopVisible`,
+`lastProgressAgoMs`), and (b) the pending nodes' structure in the last
+`model-response`: the count AND the outerHTML/text of each
+`span.pending` / `p.pending` node (are they ordinary streaming
+placeholders, or a file-related marker carrying the filename / an
+upload state?). Only if the stuck nodes turn out to be file-related
+markers does a completion path for attached short answers become
+justifiable; if they are ordinary placeholders, the wait loop cannot
+complete this shape at all and the answer must come from elsewhere
+(e.g. surfacing the frozen answer on timeout). Until that evidence
+lands, do NOT re-attempt a short-answer stale tier at any window.
 
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered

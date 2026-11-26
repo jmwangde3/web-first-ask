@@ -176,6 +176,49 @@ re-verification with the probe first, then the ask):
   760 pass, 1 fail (pre-existing Linux-only
   `cdp-stage.test.js:107`), 1 skipped.
 
+Fix round 10 (D3 short-answer completion — attempted and REVERTED,
+2026-11-26 — live REPORT-5848d1b4.md; no completion fix shipped):
+
+- Live result that motivated it (`muse` @ `078f7bd`): probe first —
+  `changeEvents` non-empty, so React heard the change event and the
+  round-9 fix is live-confirmed; ask after — CLI `TIMEOUT` at 180 s,
+  but the page afterwards showed `userTurns=1`, `model-response=1`,
+  and `cdp read` returned the file's content `D3_TOKEN_MUSE_078_OK`
+  with `status=streaming` (text already complete). No
+  `send_unconfirmed`: attachment + submission both succeeded; only
+  completion detection failed. 1 successful-send sample; stability
+  still needs repeats.
+- What was tried and why it was reverted: a short-answer tier of the
+  stale-pending rescue (same stability conditions as the D5 tier
+  minus the 1000-char floor, own 420 s window, reason
+  `completed_stale_pending_short`). The full suite refuted it the
+  same day — 5 existing tests fail with the tier, because they pin
+  the exact property it violates: `tests/stall-alive-d5.test.js`
+  "D5 driver (a)" proves a genuine 25-char pause can last 600 s and
+  then resume to 8,000 chars (the tier completed it at 420 s);
+  `tests/d4-completion-signal.test.js` "G3 R2" pins a forever-frozen
+  21-char stream with pendingCount 12 as must-stall (any finite
+  window would complete it); three more D4 tests pin 23-char frozen
+  answers with pending 198–201 as must-stall. The D3 live shape is
+  indistinguishable from those pinned shapes on every signal the
+  wait loop sees, so the stale path cannot be extended to short
+  answers — the window is not the discriminator. The tier (option,
+  validation, candidate, confirm changes) was reverted in full; the
+  failing gate for the 078f7bd run remains unestablished (`settled`
+  vs `actionsDone`, no readState samples).
+- What round 10 does ship: one guard test in
+  `tests/stall-d5-completion.test.js` pinning the D3 shape itself
+  (20-char live token, pending 3, frozen, long run → must stall),
+  so a future short-answer tier cannot be re-added silently; and
+  the exact live evidence still needed, recorded in the backlog D3
+  status line — the turn's final `evidence` object plus the pending
+  nodes' structure in the last `model-response` (count and
+  outerHTML/text of each `span.pending` / `p.pending` node: ordinary
+  streaming placeholders, or a file-related marker?). Only a
+  file-related marker would justify a completion path for attached
+  short answers. `npm test`: 763 tests, 761 pass, 1 fail
+  (pre-existing Linux-only `cdp-stage.test.js:107`), 1 skipped.
+
 Fix round 6 (`wfa broker ask --file`, 2026-11-26 — closes the gap flagged in
 round 2; code-done, awaiting Windows re-verification of D3 via broker ask):
 
