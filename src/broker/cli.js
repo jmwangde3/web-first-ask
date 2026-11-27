@@ -101,7 +101,7 @@ Commands:
 
 Options:
   --mode <mode>           Runner browser mode: background (default), visible, or headless
-  --gemini-mode <mode>    Gemini page mode: chat (default) or task; task only applies to --provider gemini
+  --gemini-mode <mode>    Gemini page mode: task (default) or chat; task only applies to --provider gemini
   --download-dir <dir>    Directory for provider-produced downloads, captured after a completed turn
   --file <path>           File to attach to the turn (repeatable; same expansion as wfa cdp ask --file: relative paths resolve against the cwd, directories and globs expand; the broker turn carries at most 20 files, all absolute)
   --detach                Run broker in the background
@@ -628,13 +628,18 @@ async function handleBrokerAsk(argv, deps) {
   // could never reach the broker even after the server allowlist fix.
   // Validation mirrors `wfa cdp ask` (same messages): task only for gemini,
   // download-dir a non-empty path resolved like the CDP path does.
-  let geminiMode = "chat";
+  // Item 10 (§一.3): new Gemini sessions default to Task mode;
+  // --gemini-mode chat is the opt-out.
+  let geminiMode = "task";
   if (options["gemini-mode"] !== undefined) {
     geminiMode = normalizeGeminiMode(options["gemini-mode"]);
     if (geminiMode === null) {
       stderr.write(`wfa: INVALID_ARGUMENT: Invalid --gemini-mode: ${options["gemini-mode"]}. Must be chat or task.\n`);
       return { code: 2 };
     }
+    // Only an explicitly requested task mode is rejected for a
+    // non-Gemini provider: the Task default must not break ChatGPT
+    // runs (those simply never forward the mode).
     if (geminiMode === "task" && provider !== "gemini") {
       stderr.write("wfa: INVALID_ARGUMENT: --gemini-mode task only applies to --provider gemini.\n");
       return { code: 2 };
@@ -760,8 +765,10 @@ async function handleBrokerAsk(argv, deps) {
       requestId,
       ...(mode ? { mode } : {}),
       // F1/F4: forwarded (only when set) so the broker turn carries them
-      // to runCdpTurn; same shape as `wfa cdp ask`.
-      ...(geminiMode !== "chat" ? { geminiMode } : {}),
+      // to runCdpTurn; same shape as `wfa cdp ask`. Item 10: geminiMode
+      // is always forwarded for Gemini (Task is the default); never for
+      // other providers (task would fail in runCdpTurn's resolveGeminiMode).
+      ...(provider === "gemini" ? { geminiMode } : {}),
       ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
       // D3: attachments, forwarded only when given; the broker validates
       // them (absolute, at most 20) and the 400/409 path below surfaces it.

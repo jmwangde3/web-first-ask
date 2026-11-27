@@ -235,14 +235,15 @@ test("F1+F4: `wfa broker ask` forwards --gemini-mode/--download-dir and validate
   assert.equal(captured.downloadDir, downloadDir);
   assert.equal(captured.requestId, "req-cli-1");
 
-  // Without the flags the payload omits both fields (defaults unchanged).
+  // Without the flags the payload omits downloadDir; geminiMode now
+  // defaults to task (item 10, §一.3) and is forwarded for Gemini turns.
   captured = null;
   const resPlain = await runBrokerCommand(
     ["ask", "--provider", "gemini", "--prompt", "plain", "--json"],
     { ...deps, requestId: "req-cli-2" },
   );
   assert.equal(resPlain.code, 0);
-  assert.equal(Object.hasOwn(captured, "geminiMode"), false);
+  assert.equal(captured.geminiMode, "task");
   assert.equal(Object.hasOwn(captured, "downloadDir"), false);
 
   // --gemini-mode task is rejected for a non-Gemini provider, and an

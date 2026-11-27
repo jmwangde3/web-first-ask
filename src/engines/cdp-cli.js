@@ -175,7 +175,7 @@ Options:
                              local agent to apply, check and test. Not for
                              fan-out runs; requires a Git working tree.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
-  --gemini-mode <chat|task>   F1, Gemini only: Chat (default) or Task mode (sandboxed code runs).
+  --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
                              non-Gemini providers and for fan-out runs.
   --conversation-id <id>     Optional conversation ID to serialize same-session turns
@@ -880,12 +880,21 @@ async function handleAsk(argv, deps) {
   // forward it yet) and for task mode on a non-Gemini provider. The
   // value is forwarded in the broker turn payload for the broker to
   // pass to runCdpTurn.
-  let geminiMode = "chat";
+  // Item 10 (§一.3): new Gemini sessions default to Task mode, matching
+  // the config default (src/config.js) and the spec; --gemini-mode chat
+  // is the opt-out. The mode is forwarded for Gemini turns only — a
+  // task value on a non-Gemini turn would fail in runCdpTurn
+  // (resolveGeminiMode rejects task for non-Gemini providers).
+  let geminiMode = "task";
   if (options["gemini-mode"] !== undefined) {
     geminiMode = normalizeGeminiMode(options["gemini-mode"]);
     if (geminiMode === null) {
       throw new WfaError("INVALID_ARGUMENT", `Invalid --gemini-mode: ${options["gemini-mode"]}. Must be chat or task.`);
     }
+    // Only an explicitly requested task mode is rejected here: the
+    // Task default must not break fan-out or non-Gemini runs (those
+    // simply never forward the mode — fan-out stays Chat, non-Gemini
+    // turns carry no geminiMode at all).
     if (geminiMode === "task" && (options.providers !== undefined || options["retry-provider"] !== undefined)) {
       throw new WfaError("INVALID_ARGUMENT", "--gemini-mode task is not supported for fan-out runs yet.");
     }
@@ -1043,7 +1052,9 @@ async function handleAsk(argv, deps) {
     ...(options["chrome-path"] ? { chromePath: options["chrome-path"] } : {}),
     // F1: forwarded for the broker to pass to runCdpTurn (broker accepts
     // geminiMode since the coordinator wiring; previously dropped).
-    ...(geminiMode !== "chat" ? { geminiMode } : {}),
+    // Item 10: always forwarded for Gemini (Task is the default);
+    // never for other providers.
+    ...(provider === "gemini" ? { geminiMode } : {}),
     // F4: download directory for provider-produced attachments.
     ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
   });

@@ -497,3 +497,118 @@ test("Item 9: broker ask --code-task attaches the archive and records the handof
     assert.equal(res.codeTask.verification, "provider");
   });
 });
+
+// --- Item 10: new Gemini sessions default to Task mode ---
+
+const GEMINI_COMPLETED_TURN = {
+  ...COMPLETED_ONE_OFF_TURN,
+  provider: "gemini",
+  conversationUrl: "https://gemini.google.com/app/abc123",
+};
+
+test("Item 10: cdp ask on Gemini without --gemini-mode forwards task (new default)", async () => {
+  await withHome(async (home) => {
+    const deps = mockCdpAskCodeTask({ turn: GEMINI_COMPLETED_TURN });
+    const res = await runCdpCommand(
+      ["ask", "--provider", "gemini", "--prompt", "hi", "--json"],
+      { home, stdout: createMockStream(), stderr: createMockStream(), ...deps },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(deps.captured().geminiMode, "task");
+  });
+});
+
+test("Item 10: cdp ask --gemini-mode chat is the opt-out", async () => {
+  await withHome(async (home) => {
+    const deps = mockCdpAskCodeTask({ turn: GEMINI_COMPLETED_TURN });
+    const res = await runCdpCommand(
+      ["ask", "--provider", "gemini", "--prompt", "hi", "--gemini-mode", "chat", "--json"],
+      { home, stdout: createMockStream(), stderr: createMockStream(), ...deps },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(deps.captured().geminiMode, "chat");
+  });
+});
+
+test("Item 10: the Task default never breaks ChatGPT runs (no geminiMode forwarded)", async () => {
+  await withHome(async (home) => {
+    const deps = mockCdpAskCodeTask({ turn: COMPLETED_ONE_OFF_TURN });
+    const res = await runCdpCommand(
+      ["ask", "--provider", "chatgpt", "--prompt", "hi", "--json"],
+      { home, stdout: createMockStream(), stderr: createMockStream(), ...deps },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(Object.hasOwn(deps.captured(), "geminiMode"), false);
+  });
+});
+
+test("Item 10: the Task default never breaks fan-out runs (task stays unsupported there)", async () => {
+  await withHome(async (home) => {
+    const stdout = createMockStream();
+    const res = await runCdpCommand(
+      ["ask", "--providers", "chatgpt,gemini", "--prompt", "hi", "--json"],
+      {
+        home,
+        stdout,
+        stderr: createMockStream(),
+        runCdpFanout: async () => ({
+          runId: "fan-1", runDir: "/tmp/fan-1", state: "completed", promptSha256: "x", results: [],
+        }),
+        requestId: "req-r12-10-fanout",
+      },
+    );
+    assert.equal(res.code, 0);
+  });
+});
+
+test("Item 10: broker ask on Gemini without --gemini-mode forwards task; ChatGPT forwards none", async () => {
+  await withHome(async (home) => {
+    const record = { instanceId: "test", pid: 1, port: 1 };
+    let captured = null;
+    const base = {
+      stdout: createMockStream(),
+      stderr: createMockStream(),
+      ensureBroker: async () => record,
+      createTurn: async (_record, payload) => {
+        captured = payload;
+        return { status: 202, json: { id: "turn-1", state: "queued" } };
+      },
+    };
+    const gemini = await runBrokerCommand(
+      ["ask", "--provider", "gemini", "--prompt", "hi", "--json"],
+      { ...base, requestId: "req-r12-10-g" },
+    );
+    assert.equal(gemini.code, 0);
+    assert.equal(captured.geminiMode, "task");
+
+    captured = null;
+    const chatgpt = await runBrokerCommand(
+      ["ask", "--provider", "chatgpt", "--prompt", "hi", "--json"],
+      { ...base, stdout: createMockStream(), stderr: createMockStream(), requestId: "req-r12-10-c" },
+    );
+    assert.equal(chatgpt.code, 0);
+    assert.equal(Object.hasOwn(captured, "geminiMode"), false);
+
+    captured = null;
+    const chatOptOut = await runBrokerCommand(
+      ["ask", "--provider", "gemini", "--prompt", "hi", "--gemini-mode", "chat", "--json"],
+      { ...base, stdout: createMockStream(), stderr: createMockStream(), requestId: "req-r12-10-o" },
+    );
+    assert.equal(chatOptOut.code, 0);
+    assert.equal(captured.geminiMode, "chat");
+  });
+});
+
+test("Item 10: --code-task on Gemini without --gemini-mode uses the Task instructions", async () => {
+  await withHome(async (home) => {
+    const deps = mockCdpAskCodeTask({ turn: GEMINI_COMPLETED_TURN });
+    const res = await runCdpCommand(
+      ["ask", "--provider", "gemini", "--prompt", "fix the bug", "--code-task", "--json"],
+      { home, stdout: createMockStream(), stderr: createMockStream(), ...deps },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(res.result.codeTask.geminiMode, "task");
+    assert.match(deps.captured().prompt, /Node 18\.20\.4/);
+    assert.match(deps.captured().prompt, /diff -u/);
+  });
+});
