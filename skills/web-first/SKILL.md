@@ -28,5 +28,6 @@ A `--wait` timeout only ends the current observation window. It never means the 
 - Only `completed` is a final answer. Never treat partial, `stalled`, or `unconfirmed` text as complete.
 - Preserve the provider's answer faithfully. Separate any requested independent analysis from the provider's original answer.
 - Never write provider-generated code into the repository yourself.
+- If `wfa` itself fails or misbehaves, only record how to reproduce it (`wfa debug repro --task-id <id> --step "..."`). Never modify or fix `wfa` itself.
 
 Full command reference: `README.md`; `wfa cdp --help`.
