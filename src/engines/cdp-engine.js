@@ -483,8 +483,26 @@ export async function runCdpTurn({
       terminalHasAnswer = result.status === "completed" &&
         typeof result.text === "string" && result.text.trim().length > 0;
     }
+    // Round 13, item 4 (REPORT-98994776 §4.5): the turn's Gemini mode
+    // used to be recorded only on the completion path (and the
+    // post-submit attachment path), so a turn that failed after the
+    // mode step — R1 ended send_unconfirmed with the page verifiably
+    // in Task mode — came back with no geminiMode at all. Every
+    // terminal result now carries it: the observed mode when the mode
+    // step ran (including step "already", i.e. the page was already in
+    // the target mode, applied:false), else the requested resolved
+    // mode, exactly as the completion path already reported it.
+    // Recording only — the mode switch itself is untouched.
+    const evidence = result.evidence;
     return {
       ...result,
+      ...(result.geminiMode == null
+        ? { geminiMode: geminiModeResult?.mode ?? resolvedGeminiMode }
+        : {}),
+      ...(evidence && typeof evidence === "object" &&
+          geminiModeResult && evidence.geminiMode == null
+        ? { evidence: { ...evidence, geminiMode: geminiModeResult } }
+        : {}),
       ...(targetId ? { targetId } : {}),
       ...(result.conversationUrl || conversationUrl
         ? { conversationUrl: result.conversationUrl || conversationUrl }
