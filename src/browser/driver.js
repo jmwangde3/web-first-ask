@@ -911,7 +911,8 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
 
       const resVal = evalRes?.result?.value;
       if (resVal && resVal.success === false) {
-        throw new WfaError("ATTACH_UPLOAD_FAILED", `Failed to prepare upload UI: ${resVal.reason || "unknown"}`);
+        throw new WfaError("ATTACH_UPLOAD_FAILED", `Failed to prepare upload UI: ${resVal.reason || "unknown"}` +
+          (resVal.diagnostics ? ` diagnostics=${JSON.stringify(resVal.diagnostics)}` : ""));
       }
     }
   }

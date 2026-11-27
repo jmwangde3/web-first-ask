@@ -8,7 +8,14 @@ import { attachFiles } from "../src/browser/driver.js";
 test("adapter upload contract exposes valid selectors and buildUploadJs", () => {
   // ChatGPT contract verification
   assert.equal(chatgptAdapter.fileInputSelector, 'input[type="file"][aria-label="附加文件"]');
-  assert.equal(chatgptAdapter.buildUploadJs(), null);
+  // R19 item 1: ChatGPT now needs the attach pre-action (click the trigger,
+  // wait for the file input to become enabled); buildUploadJs no longer null.
+  assert.equal(chatgptAdapter.uploadTriggerSelector, 'button[aria-label="添加文件等内容"], button[aria-label="Add files"]');
+  const chatgptJs = chatgptAdapter.buildUploadJs();
+  assert.equal(typeof chatgptJs, "string");
+  assert.ok(chatgptJs.includes("添加文件等内容"));
+  assert.ok(chatgptJs.includes("Add files"));
+  assert.ok(chatgptJs.includes("附加文件"));
 
   // Gemini contract verification
   // F12 (2026-11-27): upload trigger is bilingual (EN "Upload & tools" +

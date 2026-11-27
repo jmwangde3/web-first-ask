@@ -13,10 +13,105 @@ export const sendSelector = 'form:has([contenteditable="true"], textarea) button
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证/i;
 export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
 
-// 批次 D 附件上传契约：ChatGPT 真机 DOM 存在直接可用的文档通用入口 input，无需展开菜单
+// 批次 D 附件上传契约（R19 item 1，2026-11-28 改写）：
+// 旧前提“ChatGPT 真机 DOM 存在直接可用的文档通用入口 input，无需展开菜单”
+// 已被第 18 轮真机证据推翻（目标 786bb5b）：目标 input 在 setter 时是
+// disabled:true 且 visible:false（rect 0x0，filesCount 0），事后才变可用；
+// React 不监听这个静态 input，直到用户点击附件触发器激活上传 UI。
+// 因此 attach 前必须先执行 buildUploadJs 前置动作：点触发器，等 input
+// 变可用；仍禁用时再点菜单里的「附加文件」项兜底。
 export const fileInputSelector = 'input[type="file"][aria-label="附加文件"]';
+// 附件触发器（R19 item 1）：中文 aria-label「添加文件等内容」由第 18 轮
+// 真机 DOM 探针确认；英文 "Add files" 未在真机核实，仅作候选——若错了，
+// 找不到触发器时回退到静态 input（trigger_not_found），不破坏其他 UI 形态。
+export const uploadTriggerSelector = 'button[aria-label="添加文件等内容"], button[aria-label="Add files"]';
 export function buildUploadJs() {
-  return null;
+  return `(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitFor = async (fn, timeoutMs, intervalMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try { const v = fn(); if (v) return v; } catch (e) {}
+      await sleep(intervalMs || 150);
+    }
+    return null;
+  };
+  const describeInput = () => {
+    const input = document.querySelector(${JSON.stringify(fileInputSelector)});
+    const all = [...document.querySelectorAll('input[type="file"]')];
+    if (!input) return { input: null, totalFileInputs: all.length };
+    let rect = null;
+    let visible = false;
+    try {
+      const r = input.getBoundingClientRect();
+      rect = { width: r.width, height: r.height };
+      visible = r.width > 0 && r.height > 0;
+    } catch (e) {}
+    return {
+      input: {
+        disabled: Boolean(input.disabled),
+        visible,
+        rect,
+        filesCount: input.files ? input.files.length : 0,
+      },
+      totalFileInputs: all.length,
+    };
+  };
+  const inputEnabled = () => {
+    const input = document.querySelector(${JSON.stringify(fileInputSelector)});
+    return input && input.disabled === false ? input : null;
+  };
+  const trigger = await waitFor(() => {
+    const el = document.querySelector(${JSON.stringify(uploadTriggerSelector)});
+    return isVisible(el) ? el : null;
+  }, 2000);
+  if (!trigger) {
+    return { success: true, step: "trigger_not_found" };
+  }
+  trigger.click();
+  let menuItemClicked = false;
+  const enabledAfterTrigger = await waitFor(inputEnabled, 2000);
+  if (enabledAfterTrigger) {
+    return { success: true, step: "trigger_enabled_input" };
+  }
+  const labelOf = (el) => [
+    el.innerText,
+    el.textContent,
+    typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null,
+  ].filter(Boolean).join(" ");
+  const menuItem = [...document.querySelectorAll('[role="menuitem"], [role="button"], button')]
+    .filter(isVisible)
+    .find((el) => {
+      const t = labelOf(el);
+      return t.includes("附加文件") || t.includes("上传文件") || t.includes("Upload");
+    }) || null;
+  if (menuItem) {
+    menuItem.click();
+    menuItemClicked = true;
+    const enabledAfterMenu = await waitFor(inputEnabled, 4000);
+    if (enabledAfterMenu) {
+      return { success: true, step: "menu_enabled_input" };
+    }
+  }
+  const desc = describeInput();
+  return {
+    success: false,
+    reason: "file_input_still_disabled",
+    diagnostics: {
+      input: desc.input,
+      totalFileInputs: desc.totalFileInputs,
+      triggerClicked: true,
+      menuItemClicked,
+    },
+  };
+})()`;
 }
 
 
@@ -357,6 +452,69 @@ export function buildDeleteConversationJs(targetUrl) {
   };
   const label = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
   const firstLine = (el) => label(el).split(String.fromCharCode(10))[0].trim();
+  // r19 item 2 — click the menu button with the full sequence of a real
+  // mouse click instead of a bare .click(). R18 live (target 786bb5b):
+  // the button was found and clicked (diagnostics carry BUTTON /
+  // aria-label "聊天操作") yet no menu appeared within 5 s
+  // (delete_menu_not_opened) — so the menu never opened at all; the
+  // problem is the click, not the menu-item lookup. A bare .click()
+  // dispatches a single click event; a Radix menu trigger opens on the
+  // pointer sequence (pointerdown/mousedown), and the sidebar "…"
+  // button only interacts on hover/active, so a lone click event is
+  // not enough to open it. This replays the whole sequence on the
+  // button itself: hover first (mouseover/mouseenter — r16 hovered the
+  // link, and the button need not have been hovered when found), then
+  // focus, then pointerover → pointerdown → mousedown → pointerup →
+  // mouseup, with the button's rect centre as the coordinates, and the
+  // click itself via btn.click().
+  // The click is delivered with btn.click() rather than a second
+  // synthetic dispatch: in a real browser btn.click() dispatches a
+  // click event (the same observable effect, so no second click event
+  // reaches the toggle trigger), and the r14–r18 fake-DOM harnesses
+  // route the menu-open handler through .click() only (r14's harness
+  // has no dispatchEvent at all) — a synthetic click dispatch alone
+  // would never open the menu there. The pointer events still carry
+  // the rect centre, which is what Radix reads when it opens on
+  // pointerdown.
+  // Synthetic events are untrusted (isTrusted:false), but React/Radix
+  // dispatch on event type, not isTrusted, so this is the closest
+  // JS-side reproduction of a real click. If live verification still
+  // reports delete_menu_not_opened, the next step is a driver-side
+  // trusted CDP mouse click (dispatchTrustedClick) — that needs the
+  // delete flow split into several CDP steps and is NOT this round.
+  const clickButton = (btn) => {
+    try {
+      let cx = 0;
+      let cy = 0;
+      try {
+        const rect = typeof btn.getBoundingClientRect === "function" ? btn.getBoundingClientRect() : null;
+        if (rect) {
+          cx = (rect.left || 0) + (rect.width || 0) / 2;
+          cy = (rect.top || 0) + (rect.height || 0) / 2;
+        }
+      } catch (e) {}
+      const MouseCtor = (window && window.MouseEvent) || null;
+      const PointerCtor = (window && window.PointerEvent) || MouseCtor;
+      const dispatch = (Ctor, type, bubbles) => {
+        try {
+          if (Ctor && typeof btn.dispatchEvent === "function") {
+            btn.dispatchEvent(new Ctor(type, { bubbles, cancelable: true, view: window, clientX: cx, clientY: cy }));
+          }
+        } catch (e) {}
+      };
+      dispatch(MouseCtor, "mouseover", true);
+      dispatch(MouseCtor, "mouseenter", false);
+      try { if (typeof btn.focus === "function") btn.focus(); } catch (e) {}
+      dispatch(PointerCtor, "pointerover", true);
+      dispatch(PointerCtor, "pointerdown", true);
+      dispatch(MouseCtor, "mousedown", true);
+      dispatch(PointerCtor, "pointerup", true);
+      dispatch(MouseCtor, "mouseup", true);
+      try { btn.click(); } catch (e) {}
+    } catch (e) {
+      try { btn.click(); } catch (e2) {}
+    }
+  };
   try {
     const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
     if (location.pathname.indexOf(expectedPath) !== 0) {
@@ -517,7 +675,9 @@ export function buildDeleteConversationJs(targetUrl) {
     const preVisibleMenus = new Set(
       [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible)
     );
-    menuBtn.click();
+    // r19 item 2: full pointer sequence (see clickButton above) instead
+    // of the bare menuBtn.click() that never opened the menu live.
+    clickButton(menuBtn);
     // r18 item 1 — Radix menus render asynchronously: the menu (and its
     // items) may not exist yet when menuBtn.click() returns, so the old
     // one-shot lookup raced the render and reported
