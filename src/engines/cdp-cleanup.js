@@ -4,6 +4,10 @@ import { sleep as defaultSleep } from "../util.js";
 import { recoverBrowser } from "../browser/recovery.js";
 import { connectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
+// R20 item 2: pure geometry helpers for the trusted-click point (same as
+// the submit path); the CDP effect itself goes through the injected
+// driver.dispatchTrustedClick, never a direct import here.
+import { randomApproachStart, randomPointInRect } from "../browser/humanize.js";
 import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
@@ -60,10 +64,19 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
 
   const del = async ({ provider, conversationUrl }) => {
     const adapter = adapters?.[provider];
-    const script = typeof adapter?.buildDeleteConversationJs === "function"
+    // R20 item 2 — two-phase delete (ChatGPT only): the adapter exposes
+    // the two-phase functions ONLY when it implements both; Gemini/Claude
+    // keep only buildDeleteConversationJs and always take the legacy path
+    // below. The legacy single evaluate is also the fallback when the
+    // trusted click itself throws (or the phase-1 evaluate fails before
+    // any click), so one failed click never makes the whole delete
+    // unusable — and the fallback is exactly the pre-R20 behaviour.
+    const hasTwoPhase = typeof adapter?.buildDeleteMenuButtonJs === "function"
+      && typeof adapter?.buildDeleteMenuPollJs === "function";
+    const legacyScript = typeof adapter?.buildDeleteConversationJs === "function"
       ? adapter.buildDeleteConversationJs(conversationUrl)
       : null;
-    if (!script) return { success: false, reason: "adapter_delete_not_supported" };
+    if (!legacyScript && !hasTwoPhase) return { success: false, reason: "adapter_delete_not_supported" };
     // Randomized 4–6 s spacing between deletes, never before the first.
     if (stats.deletes > 0) {
       await sleep(4000 + random() * 2000);
@@ -86,19 +99,91 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         tabProvider = provider;
         stats.tabsOpened += 1;
       }
-      const evalResult = await cdp.send("Runtime.evaluate", {
-        expression: script,
-        awaitPromise: true,
-        returnByValue: true,
-      }, tab.sessionId);
-      const value = evalResult?.result?.value;
-      stats.deletes += 1;
-      return value?.success
-        ? { success: true }
+      const evalJs = async (script) => {
+        const evalResult = await cdp.send("Runtime.evaluate", {
+          expression: script,
+          awaitPromise: true,
+          returnByValue: true,
+        }, tab.sessionId);
+        return evalResult?.result?.value;
+      };
+      const failResult = (value) => ({
+        success: false,
+        reason: value?.reason || "delete_eval_failed",
         // Round 18, item 1: the adapter's delete diagnostics (button info,
         // visible menu item texts) pass through so the failure is locatable
         // from the cleanup output instead of only the reason code.
-        : { success: false, reason: value?.reason || "delete_eval_failed", ...(value?.diagnostics ? { diagnostics: value.diagnostics } : {}) };
+        ...(value?.diagnostics ? { diagnostics: value.diagnostics } : {}),
+      });
+      const runLegacy = async () => {
+        if (!legacyScript) return { success: false, reason: "adapter_delete_not_supported" };
+        const value = await evalJs(legacyScript);
+        stats.deletes += 1;
+        return value?.success ? { success: true } : failResult(value);
+      };
+      if (hasTwoPhase && typeof driver?.dispatchTrustedClick === "function") {
+        // Phase 1: find the menu button (same lookup as the legacy path)
+        // and stamp the menus visible before the click; it never clicks.
+        // An evaluate failure here means no click was dispatched, so the
+        // legacy path below is still safe to try.
+        let phase1 = null;
+        try {
+          phase1 = await evalJs(adapter.buildDeleteMenuButtonJs(conversationUrl));
+        } catch {
+          phase1 = null;
+        }
+        if (phase1 && phase1.success === false) {
+          // The button/link lookup failed with a reason: the legacy path
+          // runs the same lookup and would fail identically, so return
+          // the reason directly instead of re-running the lookup.
+          stats.deletes += 1;
+          return failResult(phase1);
+        }
+        if (phase1?.success) {
+          // R19 live proved synthetic events (even the full pointer/mouse
+          // sequence) cannot open the Radix menu; the trusted CDP mouse
+          // click is the only verified interaction. Point and trajectory
+          // follow the submit path exactly: a randomised point inside the
+          // button rect (randomPointInRect) with a curved Bezier approach
+          // (randomApproachStart), same WFA_MOUSE_TRAJECTORY kill-switch.
+          const point = randomPointInRect(phase1.rect, random);
+          if (point) {
+            const trajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier";
+            try {
+              await driver.dispatchTrustedClick(cdp, tab.sessionId, point, {
+                from: trajectory === "bezier" ? randomApproachStart(point, random) : null,
+                trajectory,
+                random,
+                sleep,
+              });
+            } catch {
+              // The trusted click itself threw: fall back to the legacy
+              // single evaluate (synthetic click sequence).
+              return runLegacy();
+            }
+            // Phase 2: poll the menu the trusted click opened, click the
+            // delete item, confirm, verify. A phase-2 evaluate failure is
+            // NOT retried through the legacy path: the click already
+            // landed, so re-running the legacy flow would click the menu
+            // toggle a second time (possibly closing the just-opened menu)
+            // with an unknowable outcome — report the error instead.
+            let phase2;
+            try {
+              phase2 = await evalJs(adapter.buildDeleteMenuPollJs(conversationUrl, phase1.preClickMenuToken, phase1.menuButton));
+            } catch (error) {
+              stats.deletes += 1;
+              return { success: false, reason: error?.message || String(error) };
+            }
+            stats.deletes += 1;
+            return phase2?.success ? { success: true } : failResult(phase2);
+          }
+          // Degenerate rect (no point): no click dispatched — same as the
+          // submit path, fall through to the legacy single evaluate.
+        }
+        // Phase-1 evaluate threw or returned nothing usable: fall through
+        // to the legacy single evaluate below.
+      }
+      return runLegacy();
     } catch (error) {
       return { success: false, reason: error?.message || String(error) };
     }

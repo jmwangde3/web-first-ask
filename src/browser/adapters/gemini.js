@@ -51,9 +51,15 @@ export const taskModeLabelSelector = "gem-segmented-button button";
 export const taskModeActionSelector = "button.gem-segmented-button-action";
 export const taskModeLabels = Object.freeze(["Task", "任务"]);
 // Placeholder the composer shows once Task mode is active. Quill renders
-// it as data-placeholder on the editor; the toggle verifies it after the
-// aria-pressed flip so a turn never claims Task mode on the button state
-// alone. Chinese UI shows the localized equivalent.
+// it as data-placeholder on the editor. Round 20: the placeholder is
+// SECONDARY evidence only — the aria-pressed flip is the primary proof of
+// the mode. Round-19 live evidence (task_mode_placeholder_not_confirmed):
+// the toggle had flipped aria-pressed to Task, but the composer never
+// rendered a placeholder at all (data-placeholder null, background/hidden
+// tab), so demanding the placeholder text failed a turn that was already
+// in Task mode. A success with placeholderVerified:false therefore means
+// "mode switched, placeholder unseen", strictly distinct from "mode not
+// switched" (success:false). Chinese UI shows the localized equivalent.
 export const taskModePlaceholderTexts = Object.freeze(["Describe a task", "描述任务"]);
 // Bounded poll for the late-rendering Task control (3–5 s per the live
 // report's fix direction) and for the placeholder flip after the click.
@@ -67,7 +73,11 @@ export const taskModePlaceholderTexts = Object.freeze(["Describe a task", "描�
 // placeholder bound failed 3/3 with task_mode_placeholder_not_confirmed.
 // The bound is now 5 s. The intermediate text is generic connector UI,
 // not mode evidence, and is deliberately NOT accepted as proof of Task
-// mode — only the two target texts in taskModePlaceholderTexts count.
+// mode — only the two target texts in taskModePlaceholderTexts count
+// for placeholderVerified:true. Round 20: the placeholder poll still
+// runs the full bound (no shortening — a late-settling placeholder must
+// still be caught), but a timeout no longer fails the toggle when
+// aria-pressed is correct; the caller falls back to the flip.
 export const taskModeControlTimeoutMs = 5000;
 export const taskModeControlPollIntervalMs = 100;
 export const taskModePlaceholderTimeoutMs = 5000;
@@ -145,7 +155,12 @@ export function buildTaskModeJs(mode, options = {}) {
     // intermediate "Type @ for connectors, skills and more" shown right
     // after the click is generic connector UI, not mode evidence, so it
     // never satisfies isTaskPlaceholder — the poll keeps waiting for the
-    // real Task prompt until the deadline, then fails closed.
+    // real Task prompt until the deadline, then returns whatever was
+    // last seen. Round 20: the caller treats that timeout as "placeholder
+    // unseen", not as a failure — it falls back to the aria-pressed flip
+    // as the primary evidence, so a placeholder the page never renders
+    // (data-placeholder null in a background/hidden tab) no longer fails
+    // a toggle that already flipped the mode.
     const deadline = Date.now() + ${JSON.stringify(placeholderTimeoutMs)};
     let placeholder = readPlaceholder();
     while (!isTaskPlaceholder(placeholder) && Date.now() < deadline) {
@@ -173,10 +188,20 @@ export function buildTaskModeJs(mode, options = {}) {
   if (current === wantPressed) {
     if (${JSON.stringify(wanted)} === "task") {
       const placeholder = await confirmTaskPlaceholder();
-      if (!isTaskPlaceholder(placeholder)) {
-        return { success: false, reason: "task_mode_placeholder_not_confirmed", mode: "unknown", typedBeforeClick, placeholder: placeholder || null };
+      if (isTaskPlaceholder(placeholder)) {
+        return { success: true, step: "already", mode: "task", typedBeforeClick, placeholderVerified: true, placeholder };
       }
-      return { success: true, step: "already", mode: "task", typedBeforeClick, placeholderVerified: true, placeholder };
+      // Round 20: placeholder is secondary evidence. The page may never
+      // render one (data-placeholder null in a background/hidden tab),
+      // so a timeout here does not overturn the aria-pressed state just
+      // observed. Re-check the flip: still on Task means "mode switched,
+      // placeholder unseen" (success, placeholderVerified false); flipped
+      // away means the mode really did not hold.
+      const stillPressed = pressedOf(findButton() || button);
+      if (stillPressed === wantPressed) {
+        return { success: true, step: "already", mode: "task", typedBeforeClick, placeholderVerified: false, placeholder: placeholder || null };
+      }
+      return { success: false, reason: "task_mode_not_confirmed", mode: "unknown", typedBeforeClick };
     }
     return { success: true, step: "already", mode: ${JSON.stringify(wanted)}, typedBeforeClick };
   }
@@ -189,10 +214,17 @@ export function buildTaskModeJs(mode, options = {}) {
         return { success: true, step: "clicked", mode: "chat", typedBeforeClick };
       }
       const placeholder = await confirmTaskPlaceholder();
-      if (!isTaskPlaceholder(placeholder)) {
-        return { success: false, reason: "task_mode_placeholder_not_confirmed", mode: "unknown", typedBeforeClick, placeholder: placeholder || null };
+      if (isTaskPlaceholder(placeholder)) {
+        return { success: true, step: "clicked", mode: ${JSON.stringify(wanted)}, typedBeforeClick, placeholderVerified: true, placeholder };
       }
-      return { success: true, step: "clicked", mode: ${JSON.stringify(wanted)}, typedBeforeClick, placeholderVerified: true, placeholder };
+      // Round 20: placeholder is secondary evidence — see the "already"
+      // branch above. Accept the observed aria-pressed flip when it still
+      // holds; only a flip that did not hold fails the toggle.
+      const stillPressed = pressedOf(findButton() || button);
+      if (stillPressed === wantPressed) {
+        return { success: true, step: "clicked", mode: ${JSON.stringify(wanted)}, typedBeforeClick, placeholderVerified: false, placeholder: placeholder || null };
+      }
+      return { success: false, reason: "task_mode_not_confirmed", mode: "unknown", typedBeforeClick };
     }
     await sleep(100);
   }

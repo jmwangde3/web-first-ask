@@ -290,9 +290,11 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
 // did not confirm. `chat` is a no-op confirmation, not a click, when the
 // page is already on Chat. The adapter JS itself polls (bounded 5 s) for
 // the Task control, which renders later than waitForEditor, and for task
-// mode verifies aria-pressed plus the composer placeholder ("Describe a
-// task") before reporting success; this function only relays that
-// outcome and re-checks the mode.
+// mode the aria-pressed flip is the primary evidence; the composer
+// placeholder ("Describe a task") is secondary (R20: placeholder
+// unconfirmed with aria-pressed correct still reports success, with
+// placeholderVerified false) — this function only relays that outcome
+// and re-checks the mode.
 export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
   if (mode !== "task" && mode !== "chat") {
     throw new WfaError("INVALID_ARGUMENT", `Invalid gemini mode: ${mode}. Must be chat or task.`);

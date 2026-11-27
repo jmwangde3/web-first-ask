@@ -172,15 +172,20 @@ test("F1 gemini mode toggle: already on Task -> no click, step already", async (
   assert.equal(res.placeholder, "Describe a task");
 });
 
-test("F1 gemini mode toggle: already-pressed Task without the Task placeholder fails closed", async () => {
+test("F1 gemini mode toggle: already-pressed Task without the Task placeholder succeeds on the aria-pressed flip (R20)", async () => {
   const button = makeTaskButton(true);
   const res = await runPageJs(
     geminiAdapter.buildTaskModeJs("task", { placeholderTimeoutMs: 200 }),
     makeGeminiModeDocument({ segmentButton: button, placeholder: "Ask Gemini" }),
   );
-  assert.equal(res.success, false);
-  assert.equal(res.reason, "task_mode_placeholder_not_confirmed");
-  assert.equal(res.mode, "unknown");
+  // Round 20: the placeholder is secondary evidence. The aria-pressed
+  // flip already proves Task mode, so a missing/wrong placeholder no
+  // longer fails the toggle — it is recorded as placeholderVerified:false
+  // ("mode switched, placeholder unseen"), not as a failure.
+  assert.equal(res.success, true);
+  assert.equal(res.step, "already");
+  assert.equal(res.mode, "task");
+  assert.equal(res.placeholderVerified, false);
   assert.equal(res.placeholder, "Ask Gemini");
   assert.equal(button.clicked, false);
 });
@@ -207,15 +212,19 @@ test("F1 gemini mode toggle: no segment control -> fails closed with a distinct 
   assert.equal(res.mode, "unknown");
 });
 
-test("F1 gemini mode toggle: Task pressed but the placeholder never becomes the Task prompt fails closed", async () => {
+test("F1 gemini mode toggle: Task pressed but the placeholder never becomes the Task prompt succeeds on the flip (R20)", async () => {
   const button = makeTaskButton(false);
   const res = await runPageJs(
     geminiAdapter.buildTaskModeJs("task", { placeholderTimeoutMs: 200 }),
     makeGeminiModeDocument({ segmentButton: button, placeholder: "Ask Gemini" }),
   );
-  assert.equal(res.success, false);
-  assert.equal(res.reason, "task_mode_placeholder_not_confirmed");
-  assert.equal(res.mode, "unknown");
+  // Round 20: placeholder timeout no longer fails the toggle when
+  // aria-pressed flipped to Task; the observed placeholder is recorded
+  // with placeholderVerified:false.
+  assert.equal(res.success, true);
+  assert.equal(res.step, "clicked");
+  assert.equal(res.mode, "task");
+  assert.equal(res.placeholderVerified, false);
   assert.equal(res.placeholder, "Ask Gemini");
   assert.equal(button.clicked, true);
 });
@@ -274,7 +283,7 @@ test("F1 gemini mode toggle: placeholder settling late (~3.5 s, past the old 2 s
   assert.ok(elapsedMs >= 3000, `expected >= 3000 ms wait, got ${elapsedMs} ms`);
 });
 
-test("F1 gemini mode toggle: placeholder never settling fails closed on the production bound", async () => {
+test("F1 gemini mode toggle: placeholder never settling succeeds on the aria-pressed flip on the production bound (R20)", async () => {
   const button = makeTaskButton(false);
   const startedAt = Date.now();
   const res = await runPageJs(
@@ -282,26 +291,34 @@ test("F1 gemini mode toggle: placeholder never settling fails closed on the prod
     makeSettlingPlaceholderDocument({ segmentButton: button, settleAtMs: null, stuckText: "Ask Gemini" }),
   );
   const elapsedMs = Date.now() - startedAt;
-  assert.equal(res.success, false);
-  assert.equal(res.reason, "task_mode_placeholder_not_confirmed");
-  assert.equal(res.mode, "unknown");
+  // Round 20: the toggle still spends the full production bound waiting
+  // for the placeholder (no shortening), but the timeout now falls back
+  // to the aria-pressed flip instead of failing closed.
+  assert.equal(res.success, true);
+  assert.equal(res.step, "clicked");
+  assert.equal(res.mode, "task");
+  assert.equal(res.placeholderVerified, false);
   assert.equal(res.placeholder, "Ask Gemini");
   assert.equal(button.clicked, true);
   // The full production bound was spent waiting, not a short test override.
   assert.ok(elapsedMs >= 4500, `expected ~5000 ms wait, got ${elapsedMs} ms`);
 });
 
-test("F1 gemini mode toggle: intermediate connector text alone for the whole bound is never accepted as Task mode", async () => {
+test("F1 gemini mode toggle: intermediate connector text alone for the whole bound is never accepted as placeholder proof (R20)", async () => {
   const button = makeTaskButton(false);
   const res = await runPageJs(
     geminiAdapter.buildTaskModeJs("task", { placeholderTimeoutMs: 500 }),
     makeSettlingPlaceholderDocument({ segmentButton: button, settleAtMs: null, stuckText: "Type @ for connectors, skills and more" }),
   );
-  assert.equal(res.success, false);
-  assert.equal(res.reason, "task_mode_placeholder_not_confirmed");
-  assert.equal(res.mode, "unknown");
-  // The failure reports the intermediate text it observed — proof the
-  // text was seen the whole time and still rejected, not missed.
+  // Round 20: the intermediate text still never counts as placeholder
+  // proof (placeholderVerified:false), but it no longer fails the toggle
+  // either — the aria-pressed flip is the primary evidence.
+  assert.equal(res.success, true);
+  assert.equal(res.step, "clicked");
+  assert.equal(res.mode, "task");
+  assert.equal(res.placeholderVerified, false);
+  // The result reports the intermediate text it observed — proof the
+  // text was seen the whole time and still not accepted as Task proof.
   assert.equal(res.placeholder, "Type @ for connectors, skills and more");
   assert.equal(button.clicked, true);
 });

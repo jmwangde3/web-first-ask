@@ -115,6 +115,58 @@ export function buildUploadJs() {
 }
 
 
+// 附件名匹配（D3/R13，与 gemini.js 的 `attachmentNameMatchJs` 同语义，
+// 两处保持一致——改一处时另一处同步改）：全名出现即中；否则 stem 出现
+// 且同一文本里另有扩展名标签（不区分大小写）才算中；长文件名另有中间
+// 省略分支（R13 item 3）：「前缀...后缀」须前后缀同时命中 stem 的头尾、
+// 且扩展名标签仍在同一文本里。ChatGPT 提交前 chip 校验与提交后 user
+// turn 确认共用此段（R20 item 1）：第 19 轮验证（目标 a5fb416）里附件
+// chip 已出现、prompt 已提交，但提交后确认用裸 `text.includes(全名)`
+// 匹配渲染后被中间省略的文件名（`wt-m-3be9809993d360a.txt`，24 字符，
+// 与第 13 轮 chip 省略同一类问题）恒为 false，报了
+// SUBMITTED_WITH_UNVERIFIED_ATTACHMENT 假阴性。各自以字符串内联进返回
+// 的 JS（页面内无共享作用域），不要各写一份会漂移的副本。
+const attachmentNameMatchJs = `
+  const stemOf = (b) => {
+    const i = b.lastIndexOf(".");
+    return i > 0 ? b.slice(0, i) : b;
+  };
+  const extOf = (b) => {
+    const i = b.lastIndexOf(".");
+    return i > 0 ? b.slice(i + 1) : "";
+  };
+  const nameMatches = (t, b) => {
+    if (t.includes(b)) return true;
+    const stem = stemOf(b);
+    const ext = extOf(b);
+    if (!stem || stem === b) return false;
+    if (t.includes(stem)) {
+      return !ext || t.toLowerCase().includes(ext.toLowerCase());
+    }
+    // 中间省略（R13 item 3，2026-11-27，REPORT-98994776 §3 R2）：长文件名
+    // 被截成「前缀...后缀」，如 d3-attachment-chat-r2.txt →
+    // d3-attachm...nt-chat-r2。含 "..."（或单字省略号 "…"）的 token 里，前后缀
+    // 同时命中 stem 的头尾、且中间确实省掉一段，才算中；扩展名标签仍须在同
+    // 一文本里，同 stem 不同扩展不能冒充。短文件名走上面两条分支，不变。
+    if (!t.toLowerCase().includes(ext.toLowerCase())) return false;
+    const tokens = String(t).split(/\\s+/);
+    for (const raw of tokens) {
+      const token = raw.split("…").join("...");
+      const dots = token.indexOf("...");
+      if (dots < 0) continue;
+      const pre = token.slice(0, dots);
+      let post = token.slice(dots + 3);
+      if (post.toLowerCase().endsWith("." + ext.toLowerCase())) {
+        post = post.slice(0, post.length - ext.length - 1);
+      }
+      if (pre.length < 3 || post.length < 3) continue;
+      if (pre.length + post.length >= stem.length) continue;
+      if (stem.startsWith(pre) && stem.endsWith(post)) return true;
+    }
+    return false;
+  };
+`;
+
 // 附件成功判据（2026-11-24 真机）：setFileInputFiles 后 React 读文件进 state 并清空
 // input.files；composer 出现 class 含 composer-attachment 的 chip，innerText 含文件名。
 // 用 chip 判成功，input.files 仅诊断（清空后恒为 0，不可作判据）。
@@ -126,7 +178,8 @@ export function buildAttachmentVerifyJs(fileNames) {
   const bases = ${JSON.stringify(bases)};
   const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
   const texts = chips.map((el) => String((el && (el.innerText || el.textContent)) || "").trim());
-  const matched = bases.map((b) => texts.some((t) => t.includes(b)));
+${attachmentNameMatchJs}
+  const matched = bases.map((b) => texts.some((t) => nameMatches(t, b)));
   const input = document.querySelector(${JSON.stringify(fileInputSelector)});
   const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
   const isVisible = (el) => {
@@ -150,6 +203,13 @@ export function buildAttachmentVerifyJs(fileNames) {
 // 消失，文件名必须在最新一条 user turn（article[data-message-author-role="user"]）
 // 里复核。提交前 verify 通过、提交后附件被丢的形态，在 ChatGPT 历史上同样
 // 出现过（"No file is attached"），因此同一确认也适用于 ChatGPT。
+// R20 item 1：匹配改用与提交前 chip 校验共用的 `nameMatches`
+// （`attachmentNameMatchJs`，省略容忍）——裸 `text.includes(全名)` 在渲染后
+// 的 user turn 里对中间省略的长文件名恒为 false，是第 19 轮
+// SUBMITTED_WITH_UNVERIFIED_ATTACHMENT 假阴性的直接原因。返回里加
+// `turnTextPreview`（最新 user turn 文本前 300 字符）：driver
+// confirmAttachmentsPostSubmit 把它透传进 attachmentPostSubmit 证据，
+// 下轮验证能区分“截断”、“超时未渲染”与“真的丢了”。
 export function buildAttachmentPostSubmitVerifyJs(fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
   return `(() => {
@@ -168,8 +228,9 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
-  const matched = bases.map((b) => text.includes(b));
-  return { userTurns: turns.length, matched, fileNames: bases };
+${attachmentNameMatchJs}
+  const matched = bases.map((b) => nameMatches(text, b));
+  return { userTurns: turns.length, matched, fileNames: bases, turnTextPreview: text.slice(0, 300) };
 })()`;
 }
 
@@ -422,6 +483,415 @@ ${ANSWER_BODY_READER_JS}
 })()`;
 }
 
+// ---------------------------------------------------------------------------
+// R20 item 2 — ChatGPT 删除: 两阶段拆分, 让 driver 派发可信 CDP 鼠标点击.
+//
+// 第 19 轮真机 (目标 a5fb416) 证伪了合成事件: 第 19 轮的全序列合成事件
+// (hover + focus + pointerover → pointerdown → mousedown → pointerup →
+// mouseup + btn.click()) 仍然没有打开菜单 (delete_menu_not_opened, 单
+// provider 与 fan-out 同) — 合成事件, 哪怕全套 pointer/mouse 序列, 触发
+// 不了 Radix 菜单. 可信点击 (Input.dispatchMouseEvent, isTrusted) 是唯一
+// 已验证能打开 Radix 菜单的交互方式, 与提交路径同理 (第 15 轮
+// focus-emulation + dispatchTrustedClick). 因此删除流拆成两阶段, 中间由
+// driver 派发可信点击:
+//   阶段一 buildDeleteMenuButtonJs: 只找菜单按钮 (与旧单次 evaluate 完全
+//   同一套查找: 容器、标签、hover 兜底、fail-closed 护栏), 返回其 rect 与
+//   按钮信息, 绝不在这里点按钮; 同时给点击前已可见的菜单打上当轮 token.
+//   阶段二 buildDeleteMenuPollJs: 从“轮询可见菜单”开始的旧逻辑原样保留
+//   (r18 的 5 秒轮询、错误区分、delete_menu_item_not_found 附项列表、点删
+//   除项、确认框、验证), 只去掉找按钮与点按钮的部分; 菜单内项目与确认按钮
+//   的点击仍用 JS .click() (第 19 轮已证明菜单打开后这条路有效).
+//   阶段二按 token 排除点击前已可见的菜单 (旧的 preVisibleMenus Set 跨不
+//   了两次 evaluate, 见 deletePreClickMenuStampJs 注释).
+// 旧的单次 evaluate (buildDeleteConversationJs) 保留原样作为回退: Gemini /
+// Claude 没有两阶段函数时走它; 可信点击派发抛错时 cdp-cleanup del 也回退
+// 到它. 下面四个片段函数是三处 (阶段一、阶段二、旧单次) 共用的同一份 JS
+// 文本——不要各写一份会漂移的副本; 页面内两次 evaluate 之间没有共享作用
+// 域, 所以每段以字符串内联进返回的 JS. 各片段假定调用方已定义 sleep /
+// isVisible / waitFor (/ label / firstLine), 且位于 async IIFE 的 try 内
+// (片段里的早期 return 即整个 evaluate 的返回).
+// ---------------------------------------------------------------------------
+
+// 目标绑定 + beforePath/beforeTitle + 侧边栏链接查找 (旧单次 evaluate 的
+// try 开头, 一字不动). 阶段二也用它做目标绑定与删除验证.
+function deleteMenuButtonLookupHeadJs(targetUrl) {
+  return `    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
+    }
+    const beforePath = location.pathname;
+    const beforeTitle = document.title;
+    const findSidebarLink = () => {
+      const links = [...document.querySelectorAll('a[href^="/c/"]')];
+      return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
+    };
+`;
+}
+
+// 侧边栏链接等待 + 菜单按钮查找 (r14 容器 + r16 兜底标签 + hover 揭示,
+// 一字不动). 找不到时在片段内直接返回现有的 reason.
+function deleteMenuButtonLookupBodyJs() {
+  return `    const link = await waitFor(() => {
+      const active = [...document.querySelectorAll('a[aria-current="page"][href^="/c/"]')].filter(isVisible);
+      if (active.length === 1) return active[0];
+      return findSidebarLink();
+    }, 10000);
+    if (!link) return { success: false, reason: "current_session_link_not_found" };
+    let hoverTried = false;
+    const menuBtn = await waitFor(() => {
+      // Item-scoped lookup (r14 item 2): the old walk swept the whole subtree
+      // of each ancestor, so once it climbed past the current item's wrapper
+      // into a date-group / list container it could return a lone *visible*
+      // button belonging to another item (stale hover, active item, or a
+      // section-level menu) — btns.length === 1 gave it full confidence.
+      // Clicking that opened a menu with no delete item, hence
+      // delete_menu_item_not_found (and, worse, another item's menu could
+      // have deleted the wrong conversation). The item root is therefore
+      // the widest ancestor whose subtree holds no conversation link other
+      // than this one; buttons are searched only inside it, never in a
+      // multi-item container. Several visible buttons inside one item fall
+      // back to the one nearest the link (shortest DOM distance via their
+      // lowest common ancestor).
+      //
+      // r16 item 3 — why r14 still failed live (REPORT-e586357d, item 5):
+      // the live reason was delete_menu_item_not_found, which is only
+      // reached AFTER a button was found and clicked, so r14 did NOT
+      // fail-closed with session_menu_button_not_found on the live page.
+      // Two live shapes are consistent with that, and the container test
+      // alone cannot tell them apart (no live DOM on this VM):
+      //  (a) the button found was inside the single-link item root yet
+      //      belonged to something else — the climb below only
+      //      counts a[href^="/c/"] descendants, so a button in the same
+      //      subtree with no conversation link of its own (section menu,
+      //      a non-/c/ row, a second action button) passes unchallenged;
+      //  (b) the right button was clicked but the menu never opened or
+      //      its items miss the delete-item lookup below (role/text, or
+      //      a Radix menu stuck at opacity 0 in a background tab).
+      // This change only hardens the button side. If live verification
+      // still reports delete_menu_item_not_found, suspect (b) next and
+      // capture the live menu DOM (roles/texts/visibility after the
+      // click) before changing anything else.
+      // r17 item 2 — (b) is now CONFIRMED by the live menu DOM captured
+      // in REPORT-4f8f8db5.md §4 (see the menu-item lookup below): the
+      // items are <button>s, not [role="menuitem"], so that lookup never
+      // matched. The (a) button-side hardening above is kept as-is; only
+      // the item lookup changed.
+      // The r14 container test also has a latent hole it never hit live:
+      // in a flat DOM (links as direct children of one multi-link list,
+      // buttons as their siblings) the item root collapses to the link
+      // itself, and querySelectorAll only sees descendants of the <a>,
+      // so a sibling button is invisible to it.
+      const depthOf = (el) => { let d = 0; let n = el; while (n) { d += 1; n = n.parentElement; } return d; };
+      const distance = (btn) => {
+        const chain = new Set();
+        let n = btn;
+        while (n) { chain.add(n); n = n.parentElement; }
+        let lca = link;
+        while (lca && !chain.has(lca)) lca = lca.parentElement;
+        return depthOf(btn) + depthOf(link) - 2 * (lca ? depthOf(lca) : 0);
+      };
+      // Primary: r14 item-root search, unchanged.
+      let itemRoot = null;
+      let node = link;
+      while (node && node.tagName !== "NAV" && node.tagName !== "BODY") {
+        const others = [...node.querySelectorAll('a[href^="/c/"]')].filter((a) => a !== link);
+        if (others.length > 0) break;
+        itemRoot = node;
+        node = node.parentElement;
+      }
+      if (itemRoot) {
+        const btns = [...itemRoot.querySelectorAll('button[aria-label="聊天操作"], button[aria-label="Chat actions"]')].filter(isVisible);
+        if (btns.length === 1) return btns[0];
+        if (btns.length > 1) {
+          let best = btns[0];
+          let bestDist = distance(best);
+          for (const b of btns.slice(1)) {
+            const d = distance(b);
+            if (d < bestDist) { best = b; bestDist = d; }
+          }
+          return best;
+        }
+      }
+      // Fallback (r16 item 3): only when the item container holds no
+      // visible button with the r14 labels. Same container, wider labels:
+      // r13 live wording was "更多操作", not "聊天操作", so a live button
+      // labelled "更多操作"/"More actions" is invisible to the primary
+      // search above. The container is still the r14 item root — the
+      // widest ancestor holding no other conversation link — so a button
+      // found here cannot belong to another session.
+      // Deliberately NOT a document-wide "nearest visible button": in a
+      // flat or branch layout (links and buttons as siblings, or buttons
+      // in a separate actions column) nearness cannot prove ownership —
+      // the next row's button sits as near the link as the own one, and
+      // trailing vs leading pairing cannot be told apart from the DOM
+      // alone. A lone visible foreign button (stale hover, the r13
+      // shape) would pass any nearness test. So buttons outside the item
+      // container are never accepted, however near they look; the flat
+      // layout stays fail-closed with session_menu_button_not_found, and
+      // deleting the wrong session stays impossible by construction.
+      // Several matches inside the container: nearest wins only on a
+      // unique strict minimum; a tie fails closed.
+      if (itemRoot) {
+        const FALLBACK_SELECTOR = 'button[aria-label="聊天操作"], button[aria-label="Chat actions"], button[aria-label="更多操作"], button[aria-label="More actions"]';
+        const fb = [...itemRoot.querySelectorAll(FALLBACK_SELECTOR)].filter(isVisible);
+        if (fb.length === 1) return fb[0];
+        if (fb.length > 1) {
+          let best = fb[0];
+          let bestDist = distance(best);
+          let tied = false;
+          for (const b of fb.slice(1)) {
+            const d = distance(b);
+            if (d < bestDist) { best = b; bestDist = d; tied = false; }
+            else if (d === bestDist) { tied = true; }
+          }
+          if (!tied) return best;
+        }
+      }
+      // Hover reveal (r16 item 3): sidebar "…" buttons show on hover /
+      // active only, and delete runs in a background tab where no hover
+      // ever happens, so the own button can be hidden while the lookup
+      // runs. Once only, dispatch mouseover/mouseenter on the link and
+      // let the next poll re-run the primary + fallback search above;
+      // the ownership guardrails still apply to whatever appears, so a
+      // revealed foreign button can never be picked up by this. If the
+      // page has no MouseEvent/dispatchEvent (or the hover reveals
+      // nothing) this is a silent no-op and the lookup fails closed.
+      if (!hoverTried) {
+        hoverTried = true;
+        try {
+          const ME = window && window.MouseEvent;
+          if (ME && typeof link.dispatchEvent === "function") {
+            link.dispatchEvent(new ME("mouseover", { bubbles: true }));
+            link.dispatchEvent(new ME("mouseenter", { bubbles: false }));
+          }
+        } catch (e) {}
+      }
+      return null;
+    }, 4000);
+    if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
+`;
+}
+
+// 点击前已可见菜单的当轮 token 盖章 (见内联注释). 旧单次在 clickButton 前
+// 执行; 阶段一在找到按钮后、返回 rect 前执行.
+function deletePreClickMenuStampJs() {
+  return `  // Stamp the menus already visible BEFORE the click with a per-run
+  // token (R20 item 2): a menu that was open before the click cannot be
+  // the one this click opened — it is a stale menu (e.g. another
+  // session's), and its delete item must never be taken. The old code
+  // kept this as a Set of node references captured in the same
+  // evaluate; across the two-phase split the click happens between two
+  // evaluates, so the set cannot cross the boundary — the token carried
+  // on the node itself (a plain expando property, not a data attribute,
+  // so stamping needs no setAttribute) carries it instead. A fresh token per run means a stamp
+  // left by an earlier failed run can never exclude a menu this run
+  // opens. A menu node that exists before the click but is invisible
+  // (the usual Radix shape) is unaffected: it only counts once it
+  // turns visible, and it was never stamped.
+  const preClickMenuToken = "wfa-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000);
+  [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible).forEach((m) => {
+    try { m.__wfaPreClickMenuToken = preClickMenuToken; } catch (e) {}
+  });
+`;
+}
+
+// 从“轮询可见菜单”开始的旧逻辑 (r18 5 秒轮询、错误区分、点删除项、确认框、
+// 验证, 一字不动), 唯一改动有二: (a) 排除点击前已可见菜单的判断由同一
+// evaluate 内的 preVisibleMenus Set 改为当轮 token (变量 preClickMenuToken
+// 须在调用方作用域内); (b) delete_menu_not_opened 诊断里的 menuButton 不再
+// 直接读调用方的 menuBtn 变量 (阶段二没有它) — 调用方以 menuButtonExpr 传入
+// 一段求值后即为 { tag, ariaLabel, text } 的 JS 表达式 (旧单次传
+// "describeBtn(menuBtn)", 阶段二传阶段一返回的 menuButton 信息的 JSON 字面
+// 量). 假定调用方已定义 beforePath / beforeTitle / findSidebarLink.
+function deleteMenuPollAndConfirmJs(menuButtonExpr) {
+  return `    let menuSeen = false;
+    let seenMenuItems = [];
+    const describeBtn = (btn) => ({
+      tag: btn ? btn.tagName : null,
+      ariaLabel: btn && typeof btn.getAttribute === "function" ? btn.getAttribute("aria-label") : null,
+      text: firstLine(btn),
+    });
+    const deleteItem = await waitFor(() => {
+      // r17 item 2 — menu items are BUTTONs, not menuitems. Live DOM
+      // captured by the verifier after opening the menu (REPORT-4f8f8db5.md
+      // §4): the page holds 31 [role="menu"] nodes, almost all invisible;
+      // the visible menu's container class starts with
+      // "flex max-h-[min(350px,calc(100dvh_-_16px))] flex-col overflo…";
+      // its 7 items, in order, are 置顶 P / 重命名 R / 分享 / 锁定 /
+      // 移至项目 / 归档 A / 删除, each a <button> with role "button" and
+      // class "no-drag rounded-xl text-start select-none itemBase". The
+      // old [role="menuitem"] lookup therefore never matched anything —
+      // r16 hypothesis (b), now confirmed, is the direct cause of
+      // delete_menu_item_not_found. (The r16 (a) hardening of the
+      // menu-button side above is untouched.)
+      //
+      // Guardrails (r16, unchanged): search ONLY inside a visible menu
+      // container — never document-wide and never outside a menu, so a
+      // delete item from another session's menu can never be picked up.
+      // [data-state="open"] is no longer a container selector: it can sit
+      // on triggers and other non-menu nodes. If several menus are
+      // visible, the last in document order wins (the just-opened menu is
+      // appended last); if no visible menu holds a delete item, fail
+      // closed with delete_menu_item_not_found. Text stays first-line
+      // exact match: "删除对话" is not a delete item (it is not among
+      // the 7 live items) and must not match.
+      const isDeleteText = (el) => {
+        const t = firstLine(el);
+        return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+      };
+      const menus = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')]
+        .filter(isVisible)
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+      if (menus.length > 0) {
+        menuSeen = true;
+        // Latest snapshot of what the visible menu(s) hold, for the
+        // delete_menu_item_not_found diagnostics below.
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"], [role="button"], button')]
+            .filter(isVisible)
+            .map((it) => firstLine(it))
+        );
+      }
+      for (let i = menus.length - 1; i >= 0; i -= 1) {
+        const items = [...menus[i].querySelectorAll('[role="menuitem"], [role="button"], button')].filter(isVisible);
+        const hit = items.find(isDeleteText);
+        if (hit) return hit;
+      }
+      return null;
+    }, 5000, 250);
+    if (!deleteItem) {
+      if (!menuSeen) {
+        return {
+          success: false,
+          reason: "delete_menu_not_opened",
+          diagnostics: {
+            detail: "按钮已点击但无可见菜单",
+            menuButton: ${menuButtonExpr},
+            waitedMs: 5000,
+          },
+        };
+      }
+      return {
+        success: false,
+        reason: "delete_menu_item_not_found",
+        diagnostics: { menuItems: seenMenuItems },
+      };
+    }
+    deleteItem.click();
+    const confirmBtn = await waitFor(() => {
+      const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"]')].filter((d) => {
+        if (!isVisible(d)) return false;
+        const cls = typeof d.className === "string" ? d.className : "";
+        if (cls.indexOf("quick-chat") !== -1 || cls.indexOf("floatingSurface") !== -1) return false;
+        return true;
+      });
+      const dlg = dialogs.find((d) => {
+        const text = String(d.innerText || "");
+        return text.indexOf("删除聊天") !== -1 || text.indexOf("Delete chat") !== -1;
+      });
+      if (!dlg) return null;
+      const btns = [...dlg.querySelectorAll("button")].filter(isVisible);
+      return btns.find((b) => {
+        const t = label(b);
+        return t === "删除聊天" || t === "Delete chat" || t === "删除" || t === "Delete";
+      }) || null;
+    }, 5000);
+    if (!confirmBtn) return { success: false, reason: "confirm_button_not_found" };
+    confirmBtn.click();
+    const verified = await waitFor(() => {
+      if (location.pathname !== beforePath) return "route_changed";
+      if (!findSidebarLink()) return "sidebar_entry_removed";
+      if (document.title !== beforeTitle && document.title.indexOf("ChatGPT") !== -1) return "title_reset";
+      const body = String(document.body.innerText || "");
+      if (body.indexOf("找不到聊天") !== -1 || body.indexOf("Chat not found") !== -1 || body.indexOf("无法找到") !== -1) return "not_found_state";
+      return null;
+    }, 8000);
+    if (!verified) return { success: false, reason: "delete_unverified" };
+    return { success: true, verified };
+`;
+}
+
+export function buildDeleteMenuButtonJs(targetUrl) {
+  return `(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitFor = async (fn, timeoutMs, intervalMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try { const v = fn(); if (v) return v; } catch (e) {}
+      await sleep(intervalMs || 150);
+    }
+    return null;
+  };
+  const label = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
+  const firstLine = (el) => label(el).split(String.fromCharCode(10))[0].trim();
+  try {
+  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+  ${deleteMenuButtonLookupBodyJs()}
+  ${deletePreClickMenuStampJs()}
+    // 找到按钮: 只返回 rect 与按钮信息, 绝不在这里点按钮. 可信点击由
+    // driver (cdp-cleanup del) 在两次 evaluate 之间派发; 随后的阶段二
+    // 用 preClickMenuToken 排除点击前已可见的菜单.
+    const rect = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
+    const x = rect ? (rect.x != null ? rect.x : rect.left || 0) : 0;
+    const y = rect ? (rect.y != null ? rect.y : rect.top || 0) : 0;
+    return {
+      success: true,
+      rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+      menuButton: {
+        tag: menuBtn.tagName,
+        ariaLabel: typeof menuBtn.getAttribute === "function" ? menuBtn.getAttribute("aria-label") : null,
+        text: firstLine(menuBtn),
+      },
+      preClickMenuToken,
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
+
+export function buildDeleteMenuPollJs(targetUrl, preClickMenuToken, menuButton = null) {
+  return `(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitFor = async (fn, timeoutMs, intervalMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try { const v = fn(); if (v) return v; } catch (e) {}
+      await sleep(intervalMs || 150);
+    }
+    return null;
+  };
+  const label = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
+  const firstLine = (el) => label(el).split(String.fromCharCode(10))[0].trim();
+  try {
+  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+    // 可信点击已在阶段一与本次 evaluate 之间派发. 没有当轮 token 就无法
+    // 区分“这次点击打开的菜单”与“点击前已开着的旧菜单”, 直接 fail-closed,
+    // 绝不拿旧菜单的删除项冒险.
+    const preClickMenuToken = ${JSON.stringify(preClickMenuToken ?? null)};
+    if (!preClickMenuToken) return { success: false, reason: "delete_pre_click_token_missing" };
+    // delete_menu_not_opened 的诊断沿用阶段一返回的按钮信息 (本 evaluate
+    // 里没有 menuBtn 变量); 没传时诊断为 null, 不伪造.
+  ${deleteMenuPollAndConfirmJs(JSON.stringify(menuButton ?? null))}
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
 export function buildDeleteConversationJs(targetUrl) {
   // 三方审核合并实现（Gemini + agy，2026-11-24）：
   // 1) 目标绑定：location.pathname 必须匹配 targetUrl 的 path，否则拒绝。
@@ -433,6 +903,10 @@ export function buildDeleteConversationJs(targetUrl) {
   // 3) 菜单项：限定在打开的菜单容器内，按首行文本匹配（菜单项带换行快捷键后缀）。
   // 4) 确认框：aria-modal=true 且非 floating/quick-chat，文本含 删除聊天/Delete chat。
   // 5) 验证：路由离开 / 侧边栏条目消失 / not found 文案。
+  // R20 item 2 — 旧的单次 evaluate 路径, 由同一批共享片段重组而成, 行为
+  // 与重组前一致 (合成事件序列仍是这里的点击方式). 保留作为回退: 适配器没
+  // 有实现两阶段函数 (Gemini/Claude), 或 driver 派发可信点击抛错时,
+  // cdp-cleanup del 回退到这里.
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -476,12 +950,17 @@ export function buildDeleteConversationJs(targetUrl) {
   // would never open the menu there. The pointer events still carry
   // the rect centre, which is what Radix reads when it opens on
   // pointerdown.
-  // Synthetic events are untrusted (isTrusted:false), but React/Radix
-  // dispatch on event type, not isTrusted, so this is the closest
-  // JS-side reproduction of a real click. If live verification still
-  // reports delete_menu_not_opened, the next step is a driver-side
-  // trusted CDP mouse click (dispatchTrustedClick) — that needs the
-  // delete flow split into several CDP steps and is NOT this round.
+  // Synthetic events are untrusted (isTrusted:false). R19 live
+  // (target a5fb416) REFUTED the assumption above: the full sequence
+  // still did not open the menu (delete_menu_not_opened, single
+  // provider and fan-out alike) — synthetic events, however complete,
+  // do not trigger the Radix menu. The trusted CDP mouse click is the
+  // only interaction verified to open it (same as the submit path,
+  // r15 focus-emulation + dispatchTrustedClick), and R20 splits the
+  // delete flow into two phases so the driver can dispatch it
+  // (buildDeleteMenuButtonJs + buildDeleteMenuPollJs, driven by
+  // cdp-cleanup del). This synthetic sequence stays ONLY as the
+  // legacy single-evaluate fallback inside buildDeleteConversationJs.
   const clickButton = (btn) => {
     try {
       let cx = 0;
@@ -664,17 +1143,23 @@ export function buildDeleteConversationJs(targetUrl) {
       return null;
     }, 4000);
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
-    // Snapshot the menus already visible BEFORE this click: a menu that
-    // was open before the click cannot be the one this click opened — it
-    // is a stale menu (e.g. another session's), and its delete item must
-    // never be taken (clicking it would open the wrong session's confirm
-    // dialog). Only menus that become visible after the click are
-    // candidates. A menu node that exists before the click but is
-    // invisible (the usual Radix shape — 31 [role="menu"] nodes, almost
-    // all invisible) is unaffected: it only counts once it turns visible.
-    const preVisibleMenus = new Set(
-      [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible)
-    );
+  // Stamp the menus already visible BEFORE the click with a per-run
+  // token (R20 item 2): a menu that was open before the click cannot be
+  // the one this click opened — it is a stale menu (e.g. another
+  // session's), and its delete item must never be taken. The old code
+  // kept this as a Set of node references captured in the same
+  // evaluate; across the two-phase split the click happens between two
+  // evaluates, so the set cannot cross the boundary — the token carried
+  // on the node itself (a plain expando property, not a data attribute,
+  // so stamping needs no setAttribute) carries it instead. A fresh token per run means a stamp
+  // left by an earlier failed run can never exclude a menu this run
+  // opens. A menu node that exists before the click but is invisible
+  // (the usual Radix shape) is unaffected: it only counts once it
+  // turns visible, and it was never stamped.
+  const preClickMenuToken = "wfa-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000);
+  [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible).forEach((m) => {
+    try { m.__wfaPreClickMenuToken = preClickMenuToken; } catch (e) {}
+  });
     // r19 item 2: full pointer sequence (see clickButton above) instead
     // of the bare menuBtn.click() that never opened the menu live.
     clickButton(menuBtn);
@@ -697,7 +1182,7 @@ export function buildDeleteConversationJs(targetUrl) {
     // Guardrails unchanged (r16/r17): only inside a visible menu
     // container, last in document order wins, never outside a menu.
     // One addition: menus already visible before the click are excluded
-    // (preVisibleMenus below) — a stale menu from another session must
+    // (the per-run pre-click token below) — a stale menu from another session must
     // never supply the delete item, even if the just-opened menu renders
     // late and the stale one is the only visible menu for the first
     // polls; the poll keeps waiting for the menu this click opened.
@@ -738,7 +1223,7 @@ export function buildDeleteConversationJs(targetUrl) {
       };
       const menus = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')]
         .filter(isVisible)
-        .filter((m) => !preVisibleMenus.has(m));
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
       if (menus.length > 0) {
         menuSeen = true;
         // Latest snapshot of what the visible menu(s) hold, for the

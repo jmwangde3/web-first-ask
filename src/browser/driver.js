@@ -13,6 +13,13 @@ import {
   typeHumanizedKeys,
 } from "./humanize.js";
 
+// R20 item 2: re-exported so cdp-cleanup del can dispatch the trusted
+// click through the injected driver — the same function submitTurn uses
+// (same signature, same trajectory/randomisation parameters). driver.js
+// previously only imported it for internal use, so the default driver
+// did not expose it at all.
+export { dispatchTrustedClick } from "./humanize.js";
+
 // R14 item 5 (2026-11-27): per-provider operation-density upper-limit
 // protection (requirements §三.5). One shared limiter for the driver:
 // a submit is the highest-risk operation (a burst of submits is the
@@ -1242,6 +1249,11 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
         userTurns: diag.userTurns,
         matched: diag.matched,
         fileNames: diag.fileNames ?? [],
+        // R20 item 1: the latest user turn's text preview (adapter
+        // supplied, ChatGPT) passes through into the engine's
+        // attachmentPostSubmit evidence, so a later verification round
+        // can tell truncation apart from a genuinely missing file.
+        turnTextPreview: diag.turnTextPreview ?? null,
       };
     }
     await sleep(intervalMs);
@@ -1254,6 +1266,9 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
     baselineUserTurns,
     matched: diag?.matched ?? null,
     fileNames: diag?.fileNames ?? [],
+    // R20 item 1: same preview on the failure path — this is the case
+    // that needs it ("truncated" vs "never rendered" vs "really lost").
+    turnTextPreview: diag?.turnTextPreview ?? null,
   };
 }
 
