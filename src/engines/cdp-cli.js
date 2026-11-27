@@ -137,7 +137,7 @@ Commands:
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp status [--json]
   wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
-                 [--timeout <seconds>] [--json]
+                 [--timeout <seconds>] [--json] [--recover-off-origin]
   wfa cdp extract --input <answer.md> --out-dir <dir> [--json]
                  Extract FILE: blocks from a provider answer to disk (F3),
                  with an integrity self-check; a truncated answer is
@@ -187,6 +187,11 @@ Options:
                              and the result is in hand; named sessions are
                              always kept, as are non-completed turns. --no-wait
                              runs never auto-delete (the result is not in hand yet).
+  --recover-off-origin       D12: opt-in only — if the tab stays off the provider
+                             origin for 45 s, navigate it back (max 2 attempts),
+                             and never while a sign-in/2FA form is present.
+                             Without this flag the tab is never redirected; a
+                             manual login is never interrupted.
   --url <url>                Conversation URL for wfa cdp read
   --task-id <id>             Broker turn ID for wfa cdp read
   --wait <seconds>           Read-only observation window (default: 0)
@@ -253,6 +258,27 @@ async function handleStatus(options, deps) {
 
   return { code: 0 };
 }
+
+// D12 — in-page sign-in / 2FA form check, evaluated only when an opt-in
+// off-origin recovery is about to redirect. The marker comment lets tests
+// tell this probe apart from the login probe. A missing or failing probe
+// is treated as "form present" by the caller (fail-closed: no redirect).
+const OFF_ORIGIN_SIGNIN_FORM_EXPR = `/* wfa-signin-form-check */(() => {
+  const selectors = [
+    'input[type="password"]',
+    'input[autocomplete="one-time-code"]',
+    'input[autocomplete="current-password"]',
+    'input[name*="otp" i]',
+    'input[name*="verification" i]',
+    'input[id*="otp" i]'
+  ];
+  const matched = selectors.filter((s) => {
+    try { return Boolean(document.querySelector(s)); } catch { return false; }
+  });
+  const text = (document.body?.innerText || "").slice(0, 4000);
+  const twoFa = /two[- ]factor|2-step verification|two-step verification|验证码|两步验证|二次验证|人机验证/i.test(text);
+  return { hasForm: matched.length > 0 || twoFa, matched, twoFa };
+})()`;
 
 async function handleLogin(argv, deps) {
   const stdout = deps.stdout || process.stdout;
@@ -350,6 +376,10 @@ async function handleLogin(argv, deps) {
 
     const pollIntervalMs = deps.pollIntervalMs || 2000;
     const offOriginThresholdMs = deps.offOriginThresholdMs ?? deps.stallMs ?? 45000;
+    // D12: the off-origin redirect is opt-in. The default leaves the tab
+    // alone, so a manual login (password manager, 2FA, phone approval)
+    // is never interrupted.
+    const recoverOffOrigin = Boolean(options["recover-off-origin"]);
     const startTime = nowFn();
     const deadline = startTime + timeoutSec * 1000;
 
@@ -442,12 +472,34 @@ async function handleLogin(argv, deps) {
 
             if (offOriginSince === null) {
               offOriginSince = nowFn();
-            } else if (nowFn() - offOriginSince >= offOriginThresholdMs && redirectAttempts < 2) {
-              redirectAttempts++;
-              offOriginSince = nowFn();
+            } else if (
+              recoverOffOrigin &&
+              nowFn() - offOriginSince >= offOriginThresholdMs &&
+              redirectAttempts < 2
+            ) {
+              // D12: opt-in recovery only, and never while a sign-in /
+              // 2FA form is present. A probe that errors or returns no
+              // value is treated as "form present" (fail-closed: the
+              // human login proceeds untouched and the window restarts).
+              let formPresent = true;
               try {
-                await cdp.send("Page.navigate", { url: targetUrl }, sessionId);
-              } catch {}
+                const formRes = await cdp.send("Runtime.evaluate", {
+                  expression: OFF_ORIGIN_SIGNIN_FORM_EXPR,
+                  returnByValue: true,
+                }, sessionId);
+                formPresent = formRes?.result?.value?.hasForm !== false;
+              } catch {
+                formPresent = true;
+              }
+              if (formPresent) {
+                offOriginSince = nowFn();
+              } else {
+                redirectAttempts++;
+                offOriginSince = nowFn();
+                try {
+                  await cdp.send("Page.navigate", { url: targetUrl }, sessionId);
+                } catch {}
+              }
             }
           } else {
             offOriginSince = null;

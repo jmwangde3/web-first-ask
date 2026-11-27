@@ -1277,11 +1277,12 @@ test("wfa cdp login: Gemini login where both selectors match - exits 1 (signed-o
   assert.match(stdout.output, /login not detected within 1s/);
 });
 
-test("wfa cdp login: off-origin ticks for two polls then on-origin success - exits 0, Browser.close sent once, prints user", async () => {
+test("wfa cdp login: off-origin ticks for two polls then on-origin success - exits 0, Browser.close sent once, prints user, never navigates without opt-in", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let pollCount = 0;
   let browserCloseCount = 0;
+  let navigateCount = 0;
 
   const mockCdp = {
     send: async (method) => {
@@ -1316,6 +1317,10 @@ test("wfa cdp login: off-origin ticks for two polls then on-origin success - exi
         browserCloseCount++;
         return {};
       }
+      if (method === "Page.navigate") {
+        navigateCount++;
+        return {};
+      }
       return {};
     },
     close: () => {},
@@ -1333,11 +1338,64 @@ test("wfa cdp login: off-origin ticks for two polls then on-origin success - exi
 
   assert.equal(res.code, 0);
   assert.equal(browserCloseCount, 1, "Browser.close sent once");
+  assert.equal(navigateCount, 0, "D12: no redirect without --recover-off-origin");
   assert.match(stdout.output, /a@b\.c/);
   assert.match(stdout.output, /waiting for the redirect to finish \(on auth\.openai\.com\)/);
 });
 
-test("wfa cdp login: 45s of off-origin ticks - Page.navigate sent once or twice, never more than twice", async () => {
+test("wfa cdp login: 45s of off-origin ticks WITH --recover-off-origin - Page.navigate sent once or twice, never more than twice", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  let navigateCount = 0;
+  let virtualTime = 0;
+
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        // The D12 sign-in form check runs before a redirect; no form here.
+        if (typeof params?.expression === "string" && params.expression.includes("wfa-signin-form-check")) {
+          return { result: { value: { hasForm: false, matched: [], twoFa: false } } };
+        }
+        return {
+          result: {
+            value: {
+              loggedIn: false,
+              user: null,
+              title: "Sign in to OpenAI",
+              origin: "https://auth.openai.com",
+              offOrigin: true,
+            },
+          },
+        };
+      }
+      if (method === "Page.navigate") {
+        navigateCount++;
+        return {};
+      }
+      return {};
+    },
+    close: () => {},
+  };
+
+  const res = await runCdpCommand(["login", "--provider", "chatgpt", "--timeout", "150", "--recover-off-origin"], {
+    stdout,
+    stderr,
+    recoverBrowser: async () => ({ action: "ADOPT", chrome: { pid: 1, port: 9222 } }),
+    connectCdp: async () => mockCdp,
+    driver: { openTab: async () => ({ targetId: "t", sessionId: "s" }) },
+    now: () => virtualTime,
+    sleep: async () => {
+      virtualTime += 50000;
+    },
+    pollIntervalMs: 1,
+    offOriginThresholdMs: 45000,
+  });
+
+  assert.equal(res.code, 1);
+  assert.equal(navigateCount, 2, "Page.navigate attempted at most twice");
+});
+
+test("wfa cdp login: D12 default - 45s of off-origin ticks WITHOUT --recover-off-origin never navigates", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let navigateCount = 0;
@@ -1382,7 +1440,61 @@ test("wfa cdp login: 45s of off-origin ticks - Page.navigate sent once or twice,
   });
 
   assert.equal(res.code, 1);
-  assert.equal(navigateCount, 2, "Page.navigate attempted at most twice");
+  assert.equal(navigateCount, 0, "D12: the tab is left alone unless --recover-off-origin is passed");
+});
+
+test("wfa cdp login: D12 opt-in - a sign-in form present blocks the redirect", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  let navigateCount = 0;
+  let formChecks = 0;
+  let virtualTime = 0;
+
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        if (typeof params?.expression === "string" && params.expression.includes("wfa-signin-form-check")) {
+          formChecks++;
+          return { result: { value: { hasForm: true, matched: ['input[type="password"]'], twoFa: false } } };
+        }
+        return {
+          result: {
+            value: {
+              loggedIn: false,
+              user: null,
+              title: "Sign in to OpenAI",
+              origin: "https://auth.openai.com",
+              offOrigin: true,
+            },
+          },
+        };
+      }
+      if (method === "Page.navigate") {
+        navigateCount++;
+        return {};
+      }
+      return {};
+    },
+    close: () => {},
+  };
+
+  const res = await runCdpCommand(["login", "--provider", "chatgpt", "--timeout", "150", "--recover-off-origin"], {
+    stdout,
+    stderr,
+    recoverBrowser: async () => ({ action: "ADOPT", chrome: { pid: 1, port: 9222 } }),
+    connectCdp: async () => mockCdp,
+    driver: { openTab: async () => ({ targetId: "t", sessionId: "s" }) },
+    now: () => virtualTime,
+    sleep: async () => {
+      virtualTime += 50000;
+    },
+    pollIntervalMs: 1,
+    offOriginThresholdMs: 45000,
+  });
+
+  assert.equal(res.code, 1);
+  assert.ok(formChecks >= 1, "the form check ran before any redirect");
+  assert.equal(navigateCount, 0, "D12: never redirect while a sign-in form is present");
 });
 
 test("wfa cdp login: on-origin false forever with 1s timeout - exit 1, no Browser.close, no navigate", async () => {
