@@ -255,7 +255,11 @@ function evaluatingCdp(doc, location, win) {
 }
 
 // Scripted mock CDP: answers each delete script by content markers.
-function scriptedCdp({ phase1 = null, phase2 = null, legacy = null } = {}) {
+// R22 item 1: the settle probe ("settle probe") is answered with a stable
+// rect by default, so del's settle ends after two probes; pass settle: null
+// to model a button the settle never sees (the mock then falls back to the
+// unexpected-script value, which del treats as no rect).
+function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { success: true, rect: { x: 100, y: 50, width: 20, height: 10 } } } = {}) {
   const calls = [];
   const cdp = {
     calls,
@@ -264,7 +268,8 @@ function scriptedCdp({ phase1 = null, phase2 = null, legacy = null } = {}) {
       const expr = String(params?.expression || "");
       let kind = "unknown";
       let value = null;
-      if (expr.includes("delete_pre_click_token_missing")) { kind = "phase2"; value = phase2; }
+      if (expr.includes("settle probe")) { kind = "settle"; value = settle; }
+      else if (expr.includes("delete_pre_click_token_missing")) { kind = "phase2"; value = phase2; }
       else if (expr.includes("menuButton: {")) { kind = "phase1"; value = phase1; }
       else if (expr.includes("clickButton(menuBtn)")) { kind = "legacy"; value = legacy; }
       calls.push(kind);
@@ -464,7 +469,8 @@ test("R20 item 2 del: trusted click throws -> falls back to the legacy single ev
   assert.deepEqual(res, { success: true });
   assert.equal(trustedCalls.length, 1);
   assert.deepEqual(trustedCalls[0], { x: 110, y: 55 });
-  assert.deepEqual(cdp.calls, ["phase1", "legacy"]);
+  // R22 item 1: two settle probes (stable rect) before phase 1.
+  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "legacy"]);
 });
 
 test("R20 item 2 del: phase 2 receives the token phase 1 returned", async () => {
@@ -497,6 +503,9 @@ test("R20 item 2 del: phase 1 reports button-not-found -> reason returned direct
   const cdp = scriptedCdp({
     phase1: { success: false, reason: "session_menu_button_not_found" },
     legacy: { success: true },
+    // R22 item 1: the button is absent from the start, so the settle
+    // never sees it either (no settle diagnostics are minted).
+    settle: null,
   });
   const trustedCalls = [];
   const driver = {
@@ -507,7 +516,9 @@ test("R20 item 2 del: phase 1 reports button-not-found -> reason returned direct
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: false, reason: "session_menu_button_not_found" });
   assert.equal(trustedCalls.length, 0);
-  assert.deepEqual(cdp.calls, ["phase1"]);
+  // 11 fruitless settle probes, then phase 1 failing closed as before.
+  assert.equal(cdp.calls.filter((k) => k === "settle").length, 11);
+  assert.equal(cdp.calls[11], "phase1");
 });
 
 test("R20 item 2 del: degenerate rect -> no click dispatched, legacy single evaluate runs", async () => {
@@ -524,7 +535,8 @@ test("R20 item 2 del: degenerate rect -> no click dispatched, legacy single eval
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
   assert.equal(trustedCalls.length, 0);
-  assert.deepEqual(cdp.calls, ["phase1", "legacy"]);
+  // R22 item 1: two settle probes (stable rect) before phase 1.
+  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "legacy"]);
 });
 
 test("R20 item 2 del: adapter without the two-phase functions takes the legacy path (trusted click never called)", async () => {
@@ -577,7 +589,8 @@ test("R20 item 2 del: phase 2 failure is reported with its reason and diagnostic
   assert.equal(res.success, false);
   assert.equal(res.reason, "delete_menu_not_opened");
   assert.equal(res.diagnostics.waitedMs, 5000);
-  assert.deepEqual(cdp.calls, ["phase1", "phase2"]);
+  // R22 item 1: two settle probes (stable rect) before phase 1.
+  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "phase2"]);
 });
 
 test("R20 item 2: the two-phase functions exist on the ChatGPT adapter only as an addition — legacy builder kept", () => {

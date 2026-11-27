@@ -605,12 +605,15 @@ function deleteMenuButtonLookupHeadJs(targetUrl) {
 
 // 侧边栏链接等待 + 菜单按钮查找 (r14 容器 + r16 兜底标签 + hover 揭示,
 // 一字不动). 找不到时在片段内直接返回现有的 reason.
-function deleteMenuButtonLookupBodyJs() {
+// 两处等待的超时可由调用方收窄, 默认值即阶段一沿用的 10s/4s: 阶段一不传
+// 参数, 生成的 JS 与改前一字相同; R22 item 1 的 settle 探针传 500/500,
+// 使单次探针在按钮缺失时最多等 ~1s 而不是 14s.
+function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs = 4000 } = {}) {
   return `    const link = await waitFor(() => {
       const active = [...document.querySelectorAll('a[aria-current="page"][href^="/c/"]')].filter(isVisible);
       if (active.length === 1) return active[0];
       return findSidebarLink();
-    }, 10000);
+    }, ${linkTimeoutMs});
     if (!link) return { success: false, reason: "current_session_link_not_found" };
     let hoverTried = false;
     const menuBtn = await waitFor(() => {
@@ -742,7 +745,7 @@ function deleteMenuButtonLookupBodyJs() {
         } catch (e) {}
       }
       return null;
-    }, 4000);
+    }, ${buttonTimeoutMs});
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
 `;
 }
@@ -947,6 +950,54 @@ export function buildDeleteMenuButtonJs(targetUrl) {
     };
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), visibilityState: tabVisibilityState, hasFocus: tabHasFocus };
+  }
+})()`;
+}
+
+// R22 item 1 — settle 探针: 只读菜单按钮的 rect, 绝不点击、不盖章.
+// del 在导航后、阶段一之前轮询它, 等 rect 连续两次读取相同 (布局稳定)
+// 再进阶段一. 复用阶段一的同一套查找 (deleteMenuButtonLookupHeadJs /
+// deleteMenuButtonLookupBodyJs), 只把片段内的等待改短 (链接/按钮各 500ms,
+// 阶段一是 10s/4s): 单次探针在按钮缺失时最多等 ~1s, 不会像阶段一那样等
+// 满 14s 才返回, 否则 5s 的 settle 预算会被单次探针撑破. 不含
+// deletePreClickMenuStampJs: 探针盖章会给可见菜单打上阶段一不知道的 token,
+// 阶段二可能把一只旧菜单误认成这次点击打开的.
+// 返回 { success: true, rect } 或 { success: false, reason } (按钮未找到 /
+// 目标不匹配 / eval_error); del 把任何无 rect 的返回都当作“这次没读到”,
+// 继续轮询到预算结束, 然后照常进阶段一.
+export function buildDeleteButtonRectJs(targetUrl) {
+  return `(async () => {
+  // R22 item 1 — settle probe: rect only, never clicks.
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitFor = async (fn, timeoutMs, intervalMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try { const v = fn(); if (v) return v; } catch (e) {}
+      await sleep(intervalMs || 150);
+    }
+    return null;
+  };
+  try {
+  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+  ${deleteMenuButtonLookupBodyJs({ linkTimeoutMs: 500, buttonTimeoutMs: 500 })}
+    // 只返回 rect: 与阶段一同一份查找、同一份 rect 映射, 供 del 比较两次
+    // 读取是否相同; 不盖章 (见上), 不点击.
+    const rect = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
+    const x = rect ? (rect.x != null ? rect.x : rect.left || 0) : 0;
+    const y = rect ? (rect.y != null ? rect.y : rect.top || 0) : 0;
+    return {
+      success: true,
+      rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
   }
 })()`;
 }

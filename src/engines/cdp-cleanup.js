@@ -35,6 +35,21 @@ const DEFAULT_ADAPTERS = {
 
 const CLEANUP_PROVIDERS = ["chatgpt", "gemini", "claude"];
 
+// R22 item 1 — settle wait (ChatGPT two-phase path only): after navigation,
+// poll the menu button rect until it is stable across two consecutive
+// reads SETTLE_INTERVAL_MS apart, bounded by SETTLE_TIMEOUT_MS. A single
+// probe is short (the adapter caps each lookup wait at 500 ms), so the
+// wait costs at most ~SETTLE_TIMEOUT_MS + one probe. It never blocks the
+// delete: on timeout (or on probe errors / button-not-found) del proceeds
+// to phase 1 unchanged. SETTLE_MAX_READS caps the loop for callers whose
+// sleep resolves instantly (tests); with a real 500 ms sleep the wall-clock
+// deadline governs first.
+const SETTLE_TIMEOUT_MS = 5000;
+const SETTLE_INTERVAL_MS = 500;
+const SETTLE_MAX_READS = Math.floor(SETTLE_TIMEOUT_MS / SETTLE_INTERVAL_MS) + 1;
+const sameRect = (a, b) => Boolean(a && b)
+  && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
 // D11 — bulk mode: ONE provider tab for the whole sweep.
 //
 // The adapters' buildDeleteConversationJs is URL-specific: it refuses
@@ -99,6 +114,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         tabProvider = provider;
         stats.tabsOpened += 1;
       }
+      // R22 item 1 — settleMs counts from navigation, not from the first
+      // probe, so the next round can tell a slow navigation apart from a
+      // slow layout.
+      const navigatedAt = Date.now();
       const evalJs = async (script) => {
         const evalResult = await cdp.send("Runtime.evaluate", {
           expression: script,
@@ -122,6 +141,24 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // Captured from phase 1 (set below); failResult reuses it for
       // phase-2 failures, which carry no tab state of their own.
       let phase1TabState = null;
+      // R22 item 1 — phase 1 hoisted out of the two-phase block so the
+      // settle diagnostics below can read the rect phase 1 captured.
+      let phase1 = null;
+      // R22 item 1 — settle probe result, set by the settle loop below
+      // (two-phase path only). Null until the settle has observed at
+      // least one button rect.
+      let settleProbe = null;
+      // R22 item 1 — settle diagnostics, merged into failures the same way
+      // as phase1TabState: only when the settle observed at least one
+      // button rect (a settle that never saw the button carries no signal
+      // — phase 1 reports its own reason then — so no key is minted for
+      // it, keeping the r18/r21 "no diagnostics" behaviour). phase1Rect
+      // is attached when phase 1 captured a rect, so the next round can
+      // compare the settled rect with the rect phase 1 actually clicked.
+      const settleDiagnostics = () => {
+        if (!settleProbe) return null;
+        return { ...settleProbe, ...(phase1?.rect ? { phase1Rect: phase1.rect } : {}) };
+      };
       const failResult = (value) => {
         // Round 18, item 1: the adapter's delete diagnostics (button info,
         // visible menu item texts) pass through so the failure is locatable
@@ -130,8 +167,11 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         // diagnostics object — a value's own tab state wins, otherwise the
         // phase-1 capture is reused (so delete_menu_not_opened from phase
         // 2 still carries the pre-click tab state).
+        // R22 item 1: the settle diagnostics join the same object, only
+        // when the settle observed a rect (see settleDiagnostics).
         const tabState = pickTabState(value) || phase1TabState;
-        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}) };
+        const settle = settleDiagnostics();
+        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}) };
         return {
           success: false,
           reason: value?.reason || "delete_eval_failed",
@@ -145,11 +185,64 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         return value?.success ? { success: true } : failResult(value);
       };
       if (hasTwoPhase && typeof driver?.dispatchTrustedClick === "function") {
+        // R22 item 1 — settle wait: the delete runs right after
+        // Page.navigate returns, which only means navigation was initiated
+        // — the button may be rendered but not yet interactive (hydration
+        // gap) or still moving (layout shift), which matches the r21 live
+        // shape (button found, trusted click dispatched, foreground tab,
+        // menu still not opening 4/5 times). Poll the button rect until
+        // two consecutive reads agree, then run phase 1. Any probe failure
+        // (evaluate throw, button not found yet) is treated as "no rect
+        // this read" — never a delete failure — and an adapter without
+        // buildDeleteButtonRectJs (older adapters) skips the wait entirely.
+        if (typeof adapter?.buildDeleteButtonRectJs === "function") {
+          const settleStartedAt = Date.now();
+          const settleDeadline = settleStartedAt + SETTLE_TIMEOUT_MS;
+          let prevRect = null;
+          let lastRect = null;
+          let rectChanged = false;
+          let settled = false;
+          let reads = 0;
+          while (reads < SETTLE_MAX_READS) {
+            if (reads > 0) {
+              await sleep(SETTLE_INTERVAL_MS);
+              if (Date.now() >= settleDeadline) break;
+            }
+            let probe = null;
+            try {
+              probe = await evalJs(adapter.buildDeleteButtonRectJs(conversationUrl));
+            } catch {
+              probe = null;
+            }
+            reads += 1;
+            const rect = probe && typeof probe === "object" && probe.rect && typeof probe.rect === "object"
+              ? probe.rect
+              : null;
+            if (rect) {
+              lastRect = rect;
+              if (prevRect) {
+                if (sameRect(rect, prevRect)) { settled = true; break; }
+                rectChanged = true;
+              }
+              prevRect = rect;
+            }
+          }
+          // Only a settle that saw the button at least once mints
+          // diagnostics (see settleDiagnostics above); settleMs counts
+          // from navigation, so a slow navigation is visible in it.
+          if (lastRect) {
+            settleProbe = {
+              settleMs: Date.now() - navigatedAt,
+              settled,
+              rectChanged,
+              lastRect,
+            };
+          }
+        }
         // Phase 1: find the menu button (same lookup as the legacy path)
         // and stamp the menus visible before the click; it never clicks.
         // An evaluate failure here means no click was dispatched, so the
         // legacy path below is still safe to try.
-        let phase1 = null;
         try {
           phase1 = await evalJs(adapter.buildDeleteMenuButtonJs(conversationUrl));
         } catch {
@@ -217,10 +310,15 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               // R21 item 2: the pre-click tab state rides along so a
               // phase-2 evaluate failure is still diagnosable for the
               // foreground hypothesis; the reason is unchanged.
+              // R22 item 1: the settle diagnostics ride along the same
+              // way (only when the settle observed a rect); when neither
+              // exists no diagnostics key is minted, as before.
+              const settle = settleDiagnostics();
+              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}) };
               return {
                 success: false,
                 reason: error?.message || String(error),
-                ...(phase1TabState ? { diagnostics: { ...phase1TabState } } : {}),
+                ...(Object.keys(extra).length ? { diagnostics: extra } : {}),
               };
             }
             stats.deletes += 1;
