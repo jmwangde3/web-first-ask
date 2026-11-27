@@ -123,3 +123,82 @@ test("wfa cdp ask --json: turn without geminiMode emits no geminiMode key (no nu
   assert.equal("geminiMode" in parsed, false);
   assert.equal(parsed.geminiMode, undefined);
 });
+
+// Round 15, item 2: round 14 item 3 gated the copy on the value only, but
+// runCdpTurn returns geminiMode "chat" (the default) on every turn,
+// including ChatGPT turns, so the ChatGPT top level wrongly carried
+// "geminiMode":"chat". The copy must be gated on the provider too.
+// Both terminal states are covered because they share one result object.
+test("wfa cdp ask --json: completed chatgpt turn carrying geminiMode \"chat\" emits no geminiMode key", async (t) => {
+  const { res, parsed } = await runAskJson(t, {
+    provider: "chatgpt",
+    turn: {
+      id: "mock-turn-1",
+      state: "completed",
+      provider: "chatgpt",
+      text: "Hello from mock ChatGPT response",
+      reason: "completed",
+      geminiMode: "chat",
+      evidence: { answerChars: 32 },
+      sendCommittedAt: Date.now(),
+      startedAt: new Date(Date.now() - 2500).toISOString(),
+      finishedAt: new Date().toISOString(),
+    },
+  });
+
+  assert.equal(res.code, 0);
+  assert.equal(parsed.status, "completed");
+  assert.equal(parsed.provider, "chatgpt");
+  assert.equal("geminiMode" in parsed, false);
+  assert.equal(parsed.geminiMode, undefined);
+});
+
+test("wfa cdp ask --json: send_unconfirmed chatgpt turn carrying geminiMode \"chat\" emits no geminiMode key", async (t) => {
+  const { res, parsed } = await runAskJson(t, {
+    provider: "chatgpt",
+    turn: {
+      id: "mock-turn-1",
+      state: "send_unconfirmed",
+      provider: "chatgpt",
+      text: "",
+      reason: "send_unconfirmed",
+      geminiMode: "chat",
+      evidence: {},
+      sendCommittedAt: Date.now(),
+      startedAt: new Date(Date.now() - 70000).toISOString(),
+      finishedAt: new Date().toISOString(),
+    },
+  });
+
+  assert.equal(res.code, 1);
+  assert.equal(parsed.status, "send_unconfirmed");
+  assert.equal(parsed.provider, "chatgpt");
+  assert.equal("geminiMode" in parsed, false);
+  assert.equal(parsed.geminiMode, undefined);
+});
+
+test("wfa cdp ask --json: completed gemini turn carries geminiMode \"chat\" on the top level", async (t) => {
+  const { res, parsed } = await runAskJson(t, {
+    provider: "gemini",
+    turn: {
+      id: "mock-turn-1",
+      state: "completed",
+      provider: "gemini",
+      text: "Hello from mock Gemini response",
+      reason: "completed",
+      geminiMode: "chat",
+      evidence: {
+        answerChars: 32,
+        geminiMode: { applied: false, already: true, mode: "chat", step: "observed" },
+      },
+      sendCommittedAt: Date.now(),
+      startedAt: new Date(Date.now() - 2500).toISOString(),
+      finishedAt: new Date().toISOString(),
+    },
+  });
+
+  assert.equal(res.code, 0);
+  assert.equal(parsed.status, "completed");
+  assert.equal(parsed.geminiMode, "chat");
+  assert.equal(typeof parsed.geminiMode, "string");
+});

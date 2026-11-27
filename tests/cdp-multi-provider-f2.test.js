@@ -115,6 +115,36 @@ test("fanout: two providers run in parallel (max two in flight), each answer to 
   });
 });
 
+test("fanout (round 15): gemini turns default to Task; other providers carry no geminiMode", async () => {
+  await withHome(async (home) => {
+    const runner = fakeTurnRunner({});
+    const promise = runCdpFanout({
+      providers: ["chatgpt", "gemini"], prompt: "Say hi", home, runTurn: runner.runTurn,
+    });
+    await Promise.all([runner.waitForStart("chatgpt"), runner.waitForStart("gemini")]);
+    releaseAll(runner.gates);
+    const fanout = await promise;
+    assert.equal(fanout.state, "completed");
+    assert.equal(runner.calls.find((c) => c.provider === "gemini").geminiMode, "task");
+    assert.equal("geminiMode" in runner.calls.find((c) => c.provider === "chatgpt"), false);
+  });
+});
+
+test("fanout (round 15): explicit geminiMode chat is forwarded to gemini turns only", async () => {
+  await withHome(async (home) => {
+    const runner = fakeTurnRunner({});
+    const promise = runCdpFanout({
+      providers: ["chatgpt", "gemini"], prompt: "Say hi", home, geminiMode: "chat", runTurn: runner.runTurn,
+    });
+    await Promise.all([runner.waitForStart("chatgpt"), runner.waitForStart("gemini")]);
+    releaseAll(runner.gates);
+    const fanout = await promise;
+    assert.equal(fanout.state, "completed");
+    assert.equal(runner.calls.find((c) => c.provider === "gemini").geminiMode, "chat");
+    assert.equal("geminiMode" in runner.calls.find((c) => c.provider === "chatgpt"), false);
+  });
+});
+
 test("fanout: --serial runs providers one at a time, in input order", async () => {
   await withHome(async (home) => {
     const runner = fakeTurnRunner({});
@@ -247,6 +277,32 @@ test("fanout retry: only the failed provider re-runs, with a derived request id;
   });
 });
 
+test("fanout retry (round 15): gemini retry defaults to Task; explicit chat is forwarded", async () => {
+  await withHome(async (home) => {
+    for (const [modeArg, expected] of [[undefined, "task"], ["chat", "chat"]]) {
+      const first = fakeTurnRunner({
+        gemini: { status: "failed", reason: "login_required", text: "", sendCommittedAt: null },
+      });
+      const firstRun = runCdpFanout({ providers: ["chatgpt", "gemini"], prompt: "Say hi", home, runTurn: first.runTurn });
+      await Promise.all([first.waitForStart("chatgpt"), first.waitForStart("gemini")]);
+      releaseAll(first.gates);
+      const fanout = await firstRun;
+      assert.equal(fanout.state, "partial");
+      const second = fakeTurnRunner({});
+      const retried = retryFanoutProvider({
+        runDir: fanout.runDir, provider: "gemini", prompt: "Say hi", home,
+        ...(modeArg !== undefined ? { geminiMode: modeArg } : {}),
+        runTurn: second.runTurn,
+      });
+      await second.waitForStart("gemini");
+      releaseAll(second.gates);
+      const done = await retried;
+      assert.equal(done.result.status, "completed");
+      assert.equal(second.calls[0].geminiMode, expected);
+    }
+  });
+});
+
 test("fanout retry: uncertain failures and a changed brief are refused without running anything", async () => {
   await withHome(async (home) => {
     const first = fakeTurnRunner({
@@ -331,6 +387,79 @@ test("cli fanout: wfa cdp ask --providers writes per-provider files and a run re
     const record = JSON.parse(await readFile(path.join(output.runDir, "fanout.json"), "utf8"));
     assert.equal(record.state, "completed");
     assert.ok(!JSON.stringify(record).includes("Say hi"));
+  });
+});
+
+test("cli fanout (round 15): gemini turns default to Task; --gemini-mode chat opts out, task is accepted", async () => {
+  await withHome(async (home) => {
+    const record = { instanceId: "mock-inst", pid: 5000, port: 9444, host: "127.0.0.1", token: "tok" };
+    const runOnce = async (extraArgs) => {
+      const payloads = [];
+      const stdout = createMockStream();
+      const stderr = createMockStream();
+      const deps = {
+        home, stdout, stderr, requestId: "base-gmode",
+        ensureBroker: async () => record,
+        createTurn: async (_record, payload) => {
+          payloads.push(payload);
+          return { status: 202, json: { id: `turn-${payload.provider}`, requestId: payload.requestId } };
+        },
+        waitForTurn: async ({ turnId }) => {
+          const provider = turnId.replace("turn-", "");
+          return { id: turnId, provider, state: "completed", text: `Answer from ${provider}`,
+            reason: "completed", sendCommittedAt: 1000 };
+        },
+      };
+      const res = await runCdpCommand(
+        ["ask", "--providers", "chatgpt,gemini", "--prompt", "Say hi", "--json", ...extraArgs], deps);
+      assert.equal(res.code, 0);
+      return payloads;
+    };
+    const defaultPayloads = await runOnce([]);
+    assert.equal(defaultPayloads.find((p) => p.provider === "gemini").geminiMode, "task");
+    assert.equal("geminiMode" in defaultPayloads.find((p) => p.provider === "chatgpt"), false);
+    const chatPayloads = await runOnce(["--gemini-mode", "chat"]);
+    assert.equal(chatPayloads.find((p) => p.provider === "gemini").geminiMode, "chat");
+    // Explicit task for fan-out is accepted now (it is the default).
+    const taskPayloads = await runOnce(["--gemini-mode", "task"]);
+    assert.equal(taskPayloads.find((p) => p.provider === "gemini").geminiMode, "task");
+  });
+});
+
+test("cli fanout retry (round 15): --retry-provider gemini defaults to Task", async () => {
+  await withHome(async (home) => {
+    const failing = {
+      chatgpt: [{ state: "completed" }],
+      gemini: [{ state: "failed", reason: "login_required", text: "", sendCommittedAt: null }],
+    };
+    const firstDeps = {
+      home, stdout: createMockStream(), stderr: createMockStream(), requestId: "base-retry-gmode",
+      ...mockBrokerDeps(failing),
+    };
+    const first = await runCdpCommand(
+      ["ask", "--providers", "chatgpt,gemini", "--prompt", "Say hi", "--json"], firstDeps);
+    assert.equal(first.code, 1);
+    const runDir = JSON.parse(firstDeps.stdout.output).runDir;
+
+    const payloads = [];
+    const record = { instanceId: "mock-inst", pid: 5000, port: 9444, host: "127.0.0.1", token: "tok" };
+    const retryDeps = {
+      home, stdout: createMockStream(), stderr: createMockStream(),
+      ensureBroker: async () => record,
+      createTurn: async (_record, payload) => {
+        payloads.push(payload);
+        return { status: 202, json: { id: `turn-${payload.provider}`, requestId: payload.requestId } };
+      },
+      waitForTurn: async ({ turnId }) => {
+        const provider = turnId.replace("turn-", "");
+        return { id: turnId, provider, state: "completed", text: `Answer from ${provider}`,
+          reason: "completed", sendCommittedAt: 1000 };
+      },
+    };
+    const retried = await runCdpCommand(
+      ["ask", "--retry-provider", "gemini", "--run-dir", runDir, "--prompt", "Say hi", "--json"], retryDeps);
+    assert.equal(retried.code, 0);
+    assert.equal(payloads.find((p) => p.provider === "gemini").geminiMode, "task");
   });
 });
 
@@ -516,5 +645,27 @@ test("legacy retry: timed_out is refused and never launches a batch", async () =
       (err) => err?.code === "RETRY_REFUSED",
     );
     assert.equal(launches, 0, "a refused retry must not launch anything");
+  });
+});
+
+test("managed runner (round 15): task without geminiMode defaults to Task; explicit chat is kept", async () => {
+  await withHome(async (home) => {
+    const store = new Store(home);
+    const runOnce = (extraInput, requestId) => executeTask({
+      kind: "compare", prompt: "Compare independently.", providers: ["chatgpt", "gemini"],
+      workspace: "sample-repo", timeoutSeconds: 1200, requestId, ...extraInput,
+    }, {
+      home, store, config: legacyConfig, skipPreflight: true,
+      runProcess: legacyRunProcess({
+        chatgpt: { response: "Answer from chatgpt", threadUrl: "https://chatgpt.com/c/c1" },
+        gemini: { response: "Answer from gemini", threadUrl: "https://gemini.google.com/app/g1" },
+      }),
+    });
+    // legacyConfig carries no geminiMode: the task falls back to the
+    // engine default, Task — not Chat.
+    const first = await runOnce({}, "legacy-gmode-001");
+    assert.equal(first.task.geminiMode, "task");
+    const second = await runOnce({ geminiMode: "chat" }, "legacy-gmode-002");
+    assert.equal(second.task.geminiMode, "chat");
   });
 });

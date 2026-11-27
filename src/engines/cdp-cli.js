@@ -16,7 +16,7 @@ import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
-import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification } from "./cdp-engine.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { extractFileBlocksToDisk as defaultExtractFileBlocks } from "../stage.js";
@@ -42,6 +42,7 @@ const VALUE_FLAGS = new Set([
   "prompt-file",
   "mode",
   "gemini-mode",
+  "code-task-format",
   "timeout",
   "settle",
   "chrome-path",
@@ -166,14 +167,23 @@ Options:
   --prompt <text>            Prompt string
   --prompt-file <path>       Path to prompt file
   --file <path|glob|dir>     Repeatable attachment; native CDP uploads via DOM.setFileInputFiles
-  --code-task                Item 9 (§二.4): package the working tree as a
-                             repository archive (the existing --bundle-repo=zip
-                             path), attach it, and instruct the provider to
-                             verify per its sandbox ability (item 11): ChatGPT
-                             runs git apply --check + full npm test itself;
+  --code-task                Item 9 (§二.4): package the working tree (round
+                             15: a real git bundle by default — ChatGPT and
+                             Gemini Task clone it; Gemini Chat and Claude keep
+                             the tracked-sources zip, see --code-task-format),
+                             attach it, and instruct the provider to verify
+                             per its sandbox ability (item 11): ChatGPT runs
+                             git apply --check + full npm test itself;
                              Gemini/Claude deliver a diff -u patch for the
                              local agent to apply, check and test. Not for
                              fan-out runs; requires a Git working tree.
+  --code-task-format <bundle|zip>
+                             Round 15: which package --code-task ships.
+                             Default bundle for ChatGPT and Gemini Task, zip
+                             for Gemini Chat and Claude; an explicit value
+                             wins. If bundle creation fails (no git, no
+                             commits, oversize) the zip is used instead and
+                             the fallback is reported, never silent.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
   --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
@@ -834,7 +844,7 @@ function printFanout({ fanout, options, stdout }) {
   stdout.write(`[cdp] run record: ${path.join(fanout.runDir, "fanout.json")}\n`);
 }
 
-async function handleFanout({ options, prompt, attachedFiles, mode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr }) {
+async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr }) {
   if (options.provider !== undefined) {
     throw new WfaError("INVALID_ARGUMENT", "Use exactly one of --provider or --providers.");
   }
@@ -846,7 +856,7 @@ async function handleFanout({ options, prompt, attachedFiles, mode, hardTimeoutM
     providers: String(options.providers).split(","),
     prompt, home, baseRequestId: requestId,
     ...(outDir ? { outDir } : {}),
-    serial: Boolean(options.serial), mode,
+    serial: Boolean(options.serial), mode, geminiMode,
     ...(conversationId !== null ? { conversationId } : {}),
     files: attachedFiles, settleMs, stallTimeoutMs, hardTimeoutMs,
     ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
@@ -858,7 +868,7 @@ async function handleFanout({ options, prompt, attachedFiles, mode, hardTimeoutM
   return { code: fanout.state === "completed" ? 0 : 1, result: fanout };
 }
 
-async function handleFanoutRetry({ options, prompt, home, deps, stdout, stderr }) {
+async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdout, stderr }) {
   if (!options["run-dir"]) {
     throw new WfaError("INVALID_ARGUMENT", "--retry-provider requires --run-dir <dir> holding fanout.json.");
   }
@@ -868,7 +878,7 @@ async function handleFanoutRetry({ options, prompt, home, deps, stdout, stderr }
   const { record, result, runDir } = await retryFn({
     runDir: path.resolve(String(options["run-dir"])),
     provider: String(options["retry-provider"]),
-    prompt, home, runTurn,
+    prompt, home, geminiMode, runTurn,
   });
   const fanout = { runId: record.runId, runDir, state: record.state, promptSha256: record.promptSha256, results: [result] };
   await stageFanoutResults({ fanout, options, home, deps, stderr });
@@ -926,28 +936,26 @@ async function handleAsk(argv, deps) {
   }
 
   // F1: --mode is the window mode; the Gemini Chat/Task switch is the
-  // separate --gemini-mode flag. Rejected for fan-out (that path does not
-  // forward it yet) and for task mode on a non-Gemini provider. The
-  // value is forwarded in the broker turn payload for the broker to
-  // pass to runCdpTurn.
+  // separate --gemini-mode flag. Rejected for task mode on a non-Gemini
+  // provider. The value is forwarded in the broker turn payload for the
+  // broker to pass to runCdpTurn.
   // Item 10 (§一.3): new Gemini sessions default to Task mode, matching
   // the config default (src/config.js) and the spec; --gemini-mode chat
   // is the opt-out. The mode is forwarded for Gemini turns only — a
   // task value on a non-Gemini turn would fail in runCdpTurn
   // (resolveGeminiMode rejects task for non-Gemini providers).
+  // Round 15: fan-out forwards the mode too (it used to stay Chat),
+  // so --gemini-mode task is accepted for fan-out runs now.
   let geminiMode = "task";
   if (options["gemini-mode"] !== undefined) {
     geminiMode = normalizeGeminiMode(options["gemini-mode"]);
     if (geminiMode === null) {
       throw new WfaError("INVALID_ARGUMENT", `Invalid --gemini-mode: ${options["gemini-mode"]}. Must be chat or task.`);
     }
-    // Only an explicitly requested task mode is rejected here: the
-    // Task default must not break fan-out or non-Gemini runs (those
-    // simply never forward the mode — fan-out stays Chat, non-Gemini
-    // turns carry no geminiMode at all).
-    if (geminiMode === "task" && (options.providers !== undefined || options["retry-provider"] !== undefined)) {
-      throw new WfaError("INVALID_ARGUMENT", "--gemini-mode task is not supported for fan-out runs yet.");
-    }
+    // Only an explicitly requested task mode on a non-Gemini provider
+    // is rejected here: the Task default must not break non-Gemini
+    // runs (those turns simply never carry a geminiMode). Fan-out
+    // forwards the mode to its Gemini turns (round 15).
     if (geminiMode === "task" && options.provider !== undefined && String(options.provider).toLowerCase() !== "gemini") {
       throw new WfaError("INVALID_ARGUMENT", "--gemini-mode task only applies to --provider gemini.");
     }
@@ -1027,11 +1035,11 @@ async function handleAsk(argv, deps) {
   // --provider requirement moves below, so --providers/--retry-provider do
   // not have to name a single provider.
   if (options["retry-provider"] !== undefined) {
-    return await handleFanoutRetry({ options, prompt, home, deps, stdout, stderr });
+    return await handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdout, stderr });
   }
   if (options.providers !== undefined) {
     return await handleFanout({
-      options, prompt, attachedFiles, mode, hardTimeoutMs, stallTimeoutMs, settleMs,
+      options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs,
       minIntervalMs, conversationId, requestId, home, deps, stdout, stderr,
     });
   }
@@ -1044,12 +1052,12 @@ async function handleAsk(argv, deps) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
 
-  // Item 9 (§二.4) — --code-task: auto-package the working tree as a
-  // repository archive (the existing --bundle-repo=zip path, not a second
-  // packaging path) and attach it; the prompt gains verification
-  // instructions scoped to what this provider can run (item 11). The
-  // archive is one attachment and the broker caps turns at 20 files, so
-  // refuse before creating a turn that would 400.
+  // Item 9 (§二.4) — --code-task: auto-package the working tree (round 15:
+  // a real git bundle by default, tracked-sources zip where a bundle cannot
+  // be read or when bundle creation fails) and attach it; the prompt gains
+  // verification instructions scoped to what this provider can run
+  // (item 11). The package is one attachment and the broker caps turns at
+  // 20 files, so refuse before creating a turn that would 400.
   let codeTask = null;
   if (options["code-task"]) {
     if (attachedFiles.length >= 20) {
@@ -1058,10 +1066,17 @@ async function handleAsk(argv, deps) {
     const prepareFn = deps.prepareCodeTask || defaultPrepareCodeTask;
     let archive;
     try {
+      // Validate (and resolve the provider default) at the CLI boundary so
+      // a bogus --code-task-format fails before any packaging or turn, even
+      // when prepareCodeTask itself is injected (tests).
+      const codeTaskFormat = resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
       archive = await prepareFn({
         workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
         prompt,
         requestId,
+        provider,
+        geminiMode,
+        format: codeTaskFormat,
       });
     } catch (error) {
       if (error?.code === "BUNDLE_REPO_NOT_GIT") {
@@ -1071,15 +1086,25 @@ async function handleAsk(argv, deps) {
     }
     const instructionsFn = deps.buildCodeTaskInstructions || defaultBuildCodeTaskInstructions;
     const verificationFn = deps.codeTaskVerification || defaultCodeTaskVerification;
-    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName })}`;
+    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName, format: archive.format, head: archive.head ?? null, branch: archive.branch ?? null, dirty: archive.dirty ?? false })}`;
     attachedFiles = [...attachedFiles, archive.archiveFile];
     codeTask = {
       archiveFile: archive.archiveFile,
       provider,
       geminiMode,
       verification: verificationFn(provider),
+      format: archive.format,
+      ...(archive.head ? { head: archive.head, branch: archive.branch ?? null } : {}),
+      ...(archive.fallback ? { fallback: archive.fallback } : {}),
+      ...(Array.isArray(archive.warnings) && archive.warnings.length ? { warnings: archive.warnings } : {}),
     };
-    stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${archive.stats.files} files); verification: ${codeTask.verification}\n`);
+    const packageSummary = archive.format === "bundle"
+      ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
+      : `${archive.stats.files} files`;
+    stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
+    for (const warning of archive.warnings ?? []) {
+      stderr.write(`[cdp] code-task: warning: ${warning}\n`);
+    }
   }
 
   const startTime = Date.now();
@@ -1282,7 +1307,16 @@ async function handleAsk(argv, deps) {
     // mode — never emit null for turns that carry none (non-Gemini
     // turns). Note turn.geminiMode is the mode string; the object form
     // lives only inside evidence.geminiMode and is left untouched.
-    ...(turn.geminiMode === "chat" || turn.geminiMode === "task" ? { geminiMode: turn.geminiMode } : {}),
+    // Round 15, item 2: gate on the provider as well as the value.
+    // runCdpTurn returns geminiMode: resolvedGeminiMode unconditionally
+    // (src/engines/cdp-engine.js), and resolveGeminiMode only rejects
+    // "task" for non-Gemini providers, so a ChatGPT turn also carries
+    // geminiMode "chat" (its provider default — round 15 made the
+    // default provider-aware: Task for Gemini, Chat for others). The
+    // value-only check leaked it onto ChatGPT turns. The effective
+    // provider is the same turn.provider ?? provider used for the
+    // result's own provider key.
+    ...((turn.provider ?? provider) === "gemini" && (turn.geminiMode === "chat" || turn.geminiMode === "task") ? { geminiMode: turn.geminiMode } : {}),
     elapsedMs,
   };
 

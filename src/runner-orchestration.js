@@ -518,7 +518,7 @@ async function prepareRequest(input, dependencies = {}) {
       parentTaskId: followup?.taskId ?? null, parentProvider: followup?.provider ?? null,
       parentJobId: followup?.jobId ?? null, parentThreadUrl: followup?.threadUrl ?? null,
       parentResultPath: followup?.resultPath ?? null,
-      geminiMode: validateGeminiMode(input.geminiMode ?? config.geminiMode ?? "chat"),
+      geminiMode: validateGeminiMode(input.geminiMode ?? config.geminiMode ?? "task"),
       children, processExitCode: null,
       // A detached worker can claim this token at most once. The token is not
       // exposed in task summaries and cannot be supplied by a normal CLI job.

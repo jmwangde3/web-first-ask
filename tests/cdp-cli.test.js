@@ -167,6 +167,7 @@ test("runCdpTurn: waitForCompletion returns stalled -> correctly passes through 
 
   const result = await runCdpTurn({
     provider: "gemini",
+    geminiMode: "chat",
     prompt: "Explain relativity",
     minIntervalMs: 0,
     deps: {

@@ -10,7 +10,7 @@ import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import { WfaError } from "../errors.js";
 import { sha256, sleep as defaultSleep, uuid } from "../util.js";
-import { archiveRepository } from "../repository-archive.js";
+import { archiveRepository, createGitBundle } from "../repository-archive.js";
 import * as defaultConversationStore from "../browser/conversation-store.js";
 import { DEFAULT_MIN_INTERVAL_MS, enforceCooldown, recordLastTurn } from "../browser/cooldown.js";
 import { acquireTurnLock } from "../broker/turn-lock.js";
@@ -37,15 +37,25 @@ const DEFAULT_ADAPTERS = {
 // ---------------------------------------------------------------------------
 export const GEMINI_MODES = Object.freeze(["chat", "task"]);
 
-// "chat" when omitted/blank; the validated mode otherwise. Returns null
-// for anything else so callers can reject it instead of guessing.
+// "task" when omitted/blank (round 15: the engine default is Task;
+// --gemini-mode chat is the opt-out); the validated mode otherwise.
+// Returns null for anything else so callers can reject it instead of
+// guessing. Provider-aware callers must not use this for a blank value
+// on a non-Gemini provider — see resolveGeminiMode.
 export function normalizeGeminiMode(value) {
-  if (value === undefined || value === null || String(value).trim() === "") return "chat";
+  if (value === undefined || value === null || String(value).trim() === "") return "task";
   const normalized = String(value).trim().toLowerCase();
   return GEMINI_MODES.includes(normalized) ? normalized : null;
 }
 
 export function resolveGeminiMode(provider, value) {
+  // Omitted/blank: Task for Gemini, Chat for every other provider — a
+  // "task" default must never reach a non-Gemini turn, where it would
+  // fail below. (normalizeGeminiMode alone cannot decide this: it has
+  // no provider.)
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return String(provider ?? "").toLowerCase() === "gemini" ? "task" : "chat";
+  }
   const mode = normalizeGeminiMode(value);
   if (mode === null) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid --gemini-mode: ${value}. Must be chat or task.`);
@@ -58,17 +68,24 @@ export function resolveGeminiMode(provider, value) {
 
 // ---------------------------------------------------------------------------
 // Items 9 + 11 (round 12) — --code-task packaging + verification fallback.
+// Round 15, item 4 — the package is now a real git bundle by default
+// (createGitBundle: `git bundle create --all`), not the tracked-sources zip:
+// a provider with git clones the bundle and verifies in the clone.
+// The zip survives as the per-provider default where a bundle cannot be
+// read (Gemini Chat has no git; Claude has no verified git capability) and
+// as the fallback when bundle creation fails, plus the explicit
+// --code-task-format zip opt-out.
 //
-// --code-task auto-packages the working tree with the existing
-// --bundle-repo=zip path (archiveRepository: a zip of tracked sources, no
-// second packaging path) and appends verification instructions scoped by
-// what the chosen provider can actually run (docs/provider-capabilities.md,
-// verified 2026-11-26):
-// - ChatGPT: git + Node 22 in its sandbox — it runs `git apply --check`
-//   and the full `npm test` itself and reports the results.
-// - Gemini Task: Node 18.20.4, below this repo's >=22.15.0 — it runs what
-//   it can (git apply --check, attempt the suite, report versions) and
-//   still hands over a diff -u patch for the local run.
+// --code-task auto-packages the working tree and appends verification
+// instructions scoped by what the chosen provider can actually run
+// (docs/provider-capabilities.md, verified 2026-11-26):
+// - ChatGPT: git + Node 22 in its sandbox — it builds a clone from the
+//   bundle, runs `git apply --check` and the full `npm test` itself and
+//   reports the results.
+// - Gemini Task: Node 18.20.4, below this repo's >=22.15.0 — it clones the
+//   bundle (a local operation), runs what it can (git apply --check,
+//   attempt the suite, report versions) and still hands over a diff -u
+//   patch for the local run.
 // - Gemini Chat: no git/node/npm/patch — it cannot verify at all and hands
 //   over a diff -u patch; the local agent applies + checks + tests it.
 // - Claude: no verified sandbox record — same patch handoff, and nothing
@@ -77,22 +94,85 @@ export function resolveGeminiMode(provider, value) {
 // not violate rule #11 (local agents must not think for wfa).
 // ---------------------------------------------------------------------------
 
+// Round 15, item 4 — which package --code-task ships. An explicit
+// --code-task-format bundle|zip always wins. Otherwise the default follows
+// what the provider's sandbox can actually read: ChatGPT builds a clone
+// from a git bundle, Gemini Task has git, but Gemini Chat has no git and
+// Claude has no verified git capability, so those two keep the
+// tracked-sources zip they can read.
+export function resolveCodeTaskFormat({ provider, geminiMode = "task", format = null } = {}) {
+  if (format !== undefined && format !== null && String(format).trim() !== "") {
+    const normalized = String(format).trim().toLowerCase();
+    if (normalized !== "bundle" && normalized !== "zip") {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid --code-task-format: ${format}. Must be bundle or zip.`);
+    }
+    return normalized;
+  }
+  const normalizedProvider = String(provider ?? "").toLowerCase();
+  const mode = normalizeGeminiMode(geminiMode);
+  if (normalizedProvider === "chatgpt") return "bundle";
+  if (normalizedProvider === "gemini" && mode === "task") return "bundle";
+  return "zip";
+}
+
 // Package the working tree once for a --code-task turn. Returns the
-// archive path/name/stats; the caller attaches the file and appends
-// buildCodeTaskInstructions to the prompt.
-export async function prepareCodeTask({ workspace, prompt = "", requestId = null, buildArchive = archiveRepository } = {}) {
+// package path/name/stats plus its format; the caller attaches the file
+// and appends buildCodeTaskInstructions to the prompt. Bundle first: when
+// bundle creation fails (no git binary, no commits, oversize) the
+// tracked-sources zip is used instead — never silently, the reason travels
+// in `warnings` and `fallback`. If the zip also fails (e.g. not a Git tree
+// at all) its error propagates unchanged.
+export async function prepareCodeTask({ workspace, prompt = "", requestId = null, provider = null, geminiMode = "task", format = null, buildArchive = archiveRepository, buildBundle = createGitBundle } = {}) {
   const workspaceRoot = path.resolve(workspace || process.cwd());
-  const archive = await buildArchive({
-    cwd: workspaceRoot,
-    prompt,
-    requestId,
-    outDir: path.join(workspaceRoot, ".wfa"),
-  });
-  return {
-    archiveFile: archive.file,
-    archiveName: path.basename(archive.file),
-    stats: archive.stats,
-  };
+  const outDir = path.join(workspaceRoot, ".wfa");
+  const effectiveFormat = resolveCodeTaskFormat({ provider, geminiMode, format });
+  if (effectiveFormat === "zip") {
+    const archive = await buildArchive({
+      cwd: workspaceRoot,
+      prompt,
+      requestId,
+      outDir,
+    });
+    return {
+      archiveFile: archive.file,
+      archiveName: path.basename(archive.file),
+      stats: archive.stats,
+      format: "zip",
+      fallback: null,
+      warnings: [],
+    };
+  }
+  try {
+    const bundle = await buildBundle({ cwd: workspaceRoot, outDir, requestId });
+    return {
+      archiveFile: bundle.file,
+      archiveName: path.basename(bundle.file),
+      stats: bundle.stats,
+      format: "bundle",
+      head: bundle.head,
+      branch: bundle.branch,
+      dirty: bundle.dirty,
+      warnings: bundle.warnings ?? [],
+      fallback: null,
+    };
+  } catch (error) {
+    const reason = error?.message || String(error);
+    const warning = `git bundle failed (${reason}); falling back to the tracked-sources zip.`;
+    const archive = await buildArchive({
+      cwd: workspaceRoot,
+      prompt,
+      requestId,
+      outDir,
+    });
+    return {
+      archiveFile: archive.file,
+      archiveName: path.basename(archive.file),
+      stats: archive.stats,
+      format: "zip",
+      warnings: [warning],
+      fallback: { from: "bundle", reason },
+    };
+  }
 }
 
 // Where the authoritative verification happens: the provider itself, or
@@ -101,35 +181,47 @@ export function codeTaskVerification(provider) {
   return String(provider ?? "").toLowerCase() === "chatgpt" ? "provider" : "local-patch-handoff";
 }
 
-export function buildCodeTaskInstructions({ provider, geminiMode = "task", archiveName = "repository.zip" } = {}) {
+export function buildCodeTaskInstructions({ provider, geminiMode = "task", archiveName = "repository.zip", format = null, head = null, branch = null, dirty = false } = {}) {
   const normalizedProvider = String(provider ?? "").toLowerCase();
   const mode = normalizeGeminiMode(geminiMode);
-  const archiveLine = `The attached file ${archiveName} is a zip of this repository's tracked sources (paths inside are repository-relative). Extract it and read the files you need from there. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the archive, name that exact path instead of guessing what it contains.`;
+  // Explicit format wins; otherwise the extension decides, so callers that
+  // only pass archiveName (e.g. the round-12 tests with "repo.zip") keep
+  // the exact zip wording they already assert.
+  const isBundle = String(format ?? "").toLowerCase() === "bundle" ||
+    String(archiveName).toLowerCase().endsWith(".bundle");
+  const zipLine = `The attached file ${archiveName} is a zip of this repository's tracked sources (paths inside are repository-relative). Extract it and read the files you need from there. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the archive, name that exact path instead of guessing what it contains.`;
+  const refText = [
+    branch && branch !== "HEAD" ? `branch ${branch}` : null,
+    head ? `commit ${String(head).slice(0, 12)}` : null,
+  ].filter(Boolean).join(" at ");
+  const bundleLine = `The attached file ${archiveName} is a git bundle of this repository${refText ? ` (${refText})` : ""}. Create a clone from it with \`git clone ${archiveName} repo\` and read the files you need from the clone. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the clone, name that exact path instead of guessing what it contains.${dirty ? ` Note: the working tree had uncommitted changes when the bundle was created, so they are NOT in the bundle — the clone reflects the committed state${head ? ` at ${String(head).slice(0, 12)}` : ""} only.` : ""}`;
+  const archiveLine = isBundle ? bundleLine : zipLine;
+  const sourceNoun = isBundle ? "the cloned sources" : "the extracted sources";
   if (normalizedProvider === "chatgpt") {
     return [
       "CODE TASK — VERIFICATION (you CAN verify):",
       archiveLine,
-      "Implement the request in the extracted sources. Before delivering, verify your change in your sandbox: run `git apply --check` on your patch and the full `npm test`, and report the exact results (including the Node/npm versions and any failures) — do not claim a green run you did not perform. Deliver complete replacement contents for every changed or new file, not a plan or a diff-only summary.",
+      `Implement the request in ${sourceNoun}. Before delivering, verify your change in your sandbox: run \`git apply --check\` on your patch and the full \`npm test\`, and report the exact results (including the Node/npm versions and any failures) — do not claim a green run you did not perform. Deliver complete replacement contents for every changed or new file, not a plan or a diff-only summary.`,
     ].join("\n");
   }
   if (normalizedProvider === "gemini" && mode === "task") {
     return [
       "CODE TASK — VERIFICATION (partial — hand over a patch):",
       archiveLine,
-      "Implement the request in the extracted sources. Your sandbox runs Node 18.20.4, which is BELOW this repository's Node >= 22.15.0 requirement, so a full `npm test` there may not reflect the real result: run `git apply --check` on your patch, attempt the test suite, and report the Node version and the exact outcome of each step (including anything you could not run). Always deliver your change as a complete unified diff (`diff -u`) for every changed or new file, so the local agent can apply it and run `git apply --check` and the full `npm test` locally. Do not claim a verified result the local run has not confirmed.",
+      `${isBundle ? "If cloning the bundle fails in your sandbox, report the exact error and stop — do not guess at the sources. " : ""}Implement the request in ${sourceNoun}. Your sandbox runs Node 18.20.4, which is BELOW this repository's Node >= 22.15.0 requirement, so a full \`npm test\` there may not reflect the real result: run \`git apply --check\` on your patch, attempt the test suite, and report the Node version and the exact outcome of each step (including anything you could not run). Always deliver your change as a complete unified diff (\`diff -u\`) for every changed or new file, so the local agent can apply it and run \`git apply --check\` and the full \`npm test\` locally. Do not claim a verified result the local run has not confirmed.`,
     ].join("\n");
   }
   if (normalizedProvider === "gemini") {
     return [
       "CODE TASK — VERIFICATION (you CANNOT verify — hand over a patch):",
       archiveLine,
-      "Implement the request in the extracted sources. Your sandbox has no git, node, npm or patch and cannot run `npm test` — do NOT claim to have run any check or test. Deliver your change as a complete unified diff (`diff -u`) for every changed or new file. The local agent will apply your patch and run `git apply --check` and the full `npm test` locally; say plainly what you could not verify so the local run can check it.",
+      `${isBundle ? "Your sandbox has no git, so you cannot clone this bundle — say so plainly instead of guessing at the sources. " : ""}Implement the request in ${sourceNoun}. Your sandbox has no git, node, npm or patch and cannot run \`npm test\` — do NOT claim to have run any check or test. Deliver your change as a complete unified diff (\`diff -u\`) for every changed or new file. The local agent will apply your patch and run \`git apply --check\` and the full \`npm test\` locally; say plainly what you could not verify so the local run can check it.`,
     ].join("\n");
   }
   return [
     "CODE TASK — VERIFICATION (unverified sandbox — hand over a patch):",
     archiveLine,
-    "Implement the request in the extracted sources. This workflow has no verified record of your sandbox running `git apply --check` or `npm test`, so do NOT claim to have run them. Deliver your change as a complete unified diff (`diff -u`) for every changed or new file. The local agent will apply your patch and run `git apply --check` and the full `npm test` locally; say plainly what you could not verify so the local run can check it.",
+    `${isBundle ? "This workflow has no verified record of your sandbox cloning a git bundle — if you cannot clone it, say so plainly instead of guessing at the sources. " : ""}Implement the request in ${sourceNoun}. This workflow has no verified record of your sandbox running \`git apply --check\` or \`npm test\`, so do NOT claim to have run them. Deliver your change as a complete unified diff (\`diff -u\`) for every changed or new file. The local agent will apply your patch and run \`git apply --check\` and the full \`npm test\` locally; say plainly what you could not verify so the local run can check it.`,
   ].join("\n");
 }
 
@@ -350,10 +442,11 @@ export async function runCdpTurn({
   files = [],
   conversationId = null,
   mode = "background",
-  // F1: Gemini Chat/Task page mode. "chat" is the default; "task" is only
-  // valid with --provider gemini (see resolveGeminiMode). This is NOT the
-  // window mode — that is `mode` above.
-  geminiMode = "chat",
+  // F1: Gemini Chat/Task page mode. No default here: resolveGeminiMode
+  // supplies it (Task for Gemini, Chat for other providers — "task" is
+  // only valid with --provider gemini). "chat" is the opt-out. This is
+  // NOT the window mode — that is `mode` above.
+  geminiMode,
   chromePath,
   settleMs = 4000,
   stallTimeoutMs = 420000,
@@ -1639,6 +1732,10 @@ export async function runCdpFanout({
   outDir = null,
   serial = false,
   mode = "background",
+  // Round 15: fan-out Gemini turns default to Task, like single turns;
+  // "chat" is the opt-out. Forwarded to Gemini turns only — a task
+  // value on a non-Gemini turn would fail in runCdpTurn.
+  geminiMode = "task",
   conversationId = null,
   files = [],
   settleMs,
@@ -1675,6 +1772,7 @@ export async function runCdpFanout({
       const result = await turnFn({
         provider, prompt, home: effectiveHome, files,
         conversationId: providerConversationId, mode,
+        ...(provider === "gemini" ? { geminiMode } : {}),
         requestId: providerRequestId, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
         deps,
       });
@@ -1734,6 +1832,8 @@ export async function retryFanoutProvider({
   provider,
   prompt,
   home,
+  // Round 15: same Task default as runCdpFanout; forwarded to Gemini only.
+  geminiMode = "task",
   runTurn = null,
   deps = {},
 } = {}) {
@@ -1769,7 +1869,9 @@ export async function retryFanoutProvider({
     result = await turnFn({
       provider: normalized, prompt, home: home ?? loaded.home ?? getHomeDir(),
       files: loaded.files ?? [], conversationId: entry.conversationId ?? null,
-      mode: loaded.mode ?? "background", requestId: retryRequestId,
+      mode: loaded.mode ?? "background",
+      ...(normalized === "gemini" ? { geminiMode } : {}),
+      requestId: retryRequestId,
       settleMs: loaded.settleMs ?? undefined, stallTimeoutMs: loaded.stallTimeoutMs ?? undefined,
       hardTimeoutMs: loaded.hardTimeoutMs ?? undefined, minIntervalMs: loaded.minIntervalMs ?? undefined,
       deps,

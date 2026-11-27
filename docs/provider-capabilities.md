@@ -32,4 +32,6 @@ wfa 默认设置：需要修改的代码，必须以代码包（git bundle 或�
 - **Gemini Task 模式**：有 git 与 Node 18.20.4 + npm 9.2.0，可跑 `git apply --check` 并尝试测试，但 Node 18 低于本仓库要求的 >=22.15.0，完整 `npm test` 的结果不一定作数。提示词要求它汇报 Node 版本与每步的确切结果，并始终交付完整的 `diff -u` 补丁，由本地 Agent 应用并做完整验证。
 - **Claude 网页版**：本工作流没有核实过的沙箱验证能力记录，不做任何假设。提示词要求它交付完整的 `diff -u` 补丁，**不得声称跑过 `git apply --check` 或 `npm test`**；本地 Agent 应用、检查并测试。
 
+- **Round 15（2026-11-27）**：`--code-task` 默认改发真 git bundle（`git bundle create --all`，含完整提交历史；工作树有未提交改动时警告，改动本身不在 bundle 里）。ChatGPT 与 Gemini Task 默认 bundle（前者已核实能据此建 clone 并跑 `git apply --check` 与完整 `npm test`；后者有 git，本地 clone 失败时指令要求如实汇报并停下）；Gemini Chat（无 git）与 Claude（无核实记录）默认仍用 tracked-sources zip。`--code-task-format bundle|zip` 可显式切换；bundle 生成失败（无 git、无提交、超 50 MiB）时降级为 zip 并明确报告，绝不静默。
+
 本地 Agent 的应用 + 检查 + 测试是**执行**，不是替 wfa 思考，因此不违反“用户明确指定调用 `wfa` 时本地 Agent 严禁自行思考或替代回答”（需求 §一.3）。实现：`buildCodeTaskInstructions`（`src/engines/cdp-engine.js`，按 provider / Gemini 模式分流）+ `--code-task`（`wfa cdp ask` / `wfa broker ask`）。

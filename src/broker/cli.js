@@ -20,11 +20,11 @@ import { TURN_STATES } from "./turns.js";
 import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
-import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification } from "../engines/cdp-engine.js";
+import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "../engines/cdp-engine.js";
 import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
 
-const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "download-dir", "file"]);
+const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "code-task-format", "download-dir", "file"]);
 
 // Side finding (2026-11-26 branch acceptance): `wfa broker status --json
 // | head -4` crashed with EPIPE because stdout.write to a closed pipe has
@@ -121,7 +121,17 @@ Options:
   --code-task             Item 9 (§二.4): package the working tree as a
                           repository archive, attach it, and instruct the
                           provider to verify per its sandbox ability
-                          (item 11). Requires a Git working tree.
+                          (item 11). Round 15: a real git bundle by default
+                          for ChatGPT and Gemini Task, tracked-sources zip
+                          for Gemini Chat and Claude; see --code-task-format.
+                          Requires a Git working tree.
+  --code-task-format <bundle|zip>
+                          Round 15: which package --code-task ships.
+                          Default bundle for ChatGPT and Gemini Task, zip
+                          for Gemini Chat and Claude; an explicit value
+                          wins. If bundle creation fails (no git, no
+                          commits, oversize) the zip is used instead and
+                          the fallback is reported, never silent.
   --help, -h              Show this help message
 `);
 }
@@ -699,10 +709,11 @@ async function handleBrokerAsk(argv, deps) {
   }
 
   // Item 9 (§二.4) — --code-task, same shape as `wfa cdp ask`: package the
-  // working tree as a repository archive (the existing --bundle-repo=zip
-  // path), attach it, and append verification instructions scoped to what
-  // this provider can run (item 11). The archive is one attachment; the
-  // broker caps turns at 20 files.
+  // working tree (round 15: a real git bundle by default, tracked-sources
+  // zip where a bundle cannot be read or when bundle creation fails) and
+  // attach it, and append verification instructions scoped to what this
+  // provider can run (item 11). The package is one attachment; the broker
+  // caps turns at 20 files.
   let codeTask = null;
   if (options["code-task"]) {
     if (files.length >= 20) {
@@ -712,7 +723,11 @@ async function handleBrokerAsk(argv, deps) {
     const prepareFn = deps.prepareCodeTask || defaultPrepareCodeTask;
     let archive;
     try {
-      archive = await prepareFn({ workspace: process.cwd(), prompt, requestId });
+      // Validate (and resolve the provider default) at the CLI boundary so
+      // a bogus --code-task-format fails before any packaging or turn, even
+      // when prepareCodeTask itself is injected (tests).
+      const codeTaskFormat = resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
+      archive = await prepareFn({ workspace: process.cwd(), prompt, requestId, provider, geminiMode, format: codeTaskFormat });
     } catch (error) {
       if (error?.code === "BUNDLE_REPO_NOT_GIT") {
         stderr.write("wfa: INVALID_ARGUMENT: --code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.\n");
@@ -723,15 +738,25 @@ async function handleBrokerAsk(argv, deps) {
     }
     const instructionsFn = deps.buildCodeTaskInstructions || defaultBuildCodeTaskInstructions;
     const verificationFn = deps.codeTaskVerification || defaultCodeTaskVerification;
-    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName })}`;
+    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName, format: archive.format, head: archive.head ?? null, branch: archive.branch ?? null, dirty: archive.dirty ?? false })}`;
     files = [...files, archive.archiveFile];
     codeTask = {
       archiveFile: archive.archiveFile,
       provider,
       geminiMode,
       verification: verificationFn(provider),
+      format: archive.format,
+      ...(archive.head ? { head: archive.head, branch: archive.branch ?? null } : {}),
+      ...(archive.fallback ? { fallback: archive.fallback } : {}),
+      ...(Array.isArray(archive.warnings) && archive.warnings.length ? { warnings: archive.warnings } : {}),
     };
-    stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${archive.stats.files} files); verification: ${codeTask.verification}\n`);
+    const packageSummary = archive.format === "bundle"
+      ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
+      : `${archive.stats.files} files`;
+    stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
+    for (const warning of archive.warnings ?? []) {
+      stderr.write(`[broker] code-task: warning: ${warning}\n`);
+    }
   }
 
   let timeoutSec = 600;

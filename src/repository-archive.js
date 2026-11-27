@@ -128,7 +128,7 @@ async function pruneArchives(directory, keep, now = Date.now()) {
   const names = await readdir(directory).catch(() => []);
   const archives = [];
   for (const name of names) {
-    if (!name.endsWith(".zip")) continue;
+    if (!name.endsWith(".zip") && !name.endsWith(".bundle")) continue;
     const info = await lstat(path.join(directory, name)).catch(() => null);
     if (info?.isFile()) archives.push({ name, mtime: info.mtimeMs });
   }
@@ -209,6 +209,96 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
       skipped: skipped.length,
     },
     skipped,
+  };
+}
+
+// Round 15, item 4 — a real git bundle for --code-task.
+//
+// `git bundle create --all` packs the full committed history, so a provider
+// with git (ChatGPT, verified in docs/provider-capabilities.md) can build
+// its own clone from the file with `git clone <bundle> <dir>` — no network
+// and no GitHub access needed. Unlike the tracked-sources zip it holds
+// committed history only: uncommitted changes are NOT in the bundle, so a
+// dirty tree is reported as a warning instead of silently dropped. The
+// bundle is verified (`git bundle verify`) before it is returned, and a
+// partial file is removed on any failure. `runGit` is injectable so tests
+// can simulate a missing git binary (ENOENT) without touching the PATH.
+async function runBundleGit(runGit, cwd, ...args) {
+  try {
+    return await runGit(cwd, ...args);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      throw new WfaError("GIT_UNAVAILABLE", "git is not available in this environment, so no git bundle can be created.");
+    }
+    throw error;
+  }
+}
+
+export async function createGitBundle({ cwd = process.cwd(), outDir, requestId = null, runGit = git } = {}) {
+  let root;
+  try {
+    root = await runBundleGit(runGit, cwd, "rev-parse", "--show-toplevel");
+  } catch (error) {
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("BUNDLE_REPO_NOT_GIT", "--code-task requires a Git working tree. Use --file <path> instead.");
+  }
+  if (!root) {
+    throw new WfaError("BUNDLE_REPO_NOT_GIT", "--code-task requires a Git working tree. Use --file <path> instead.");
+  }
+  let head;
+  try {
+    head = await runBundleGit(runGit, root, "rev-parse", "HEAD");
+  } catch (error) {
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("GIT_BUNDLE_FAILED", `git bundle cannot be created: the repository has no commits yet (${error?.message || String(error)}).`);
+  }
+  const branch = await runBundleGit(runGit, root, "rev-parse", "--abbrev-ref", "HEAD").catch(() => "HEAD");
+  const refsList = await runBundleGit(runGit, root, "for-each-ref", "--format=%(objectname) %(refname)").catch(() => "");
+  const refs = refsList ? refsList.split("\n").filter(Boolean).length : 0;
+  const commits = Number.parseInt(await runBundleGit(runGit, root, "rev-list", "--count", "--all").catch(() => "0"), 10) || 0;
+  // Untracked files are not in the bundle either, but neither are they in
+  // the tracked-sources zip — only tracked modifications count as dirty
+  // here, matching what the provider would otherwise expect to see.
+  const status = await runBundleGit(runGit, root, "status", "--porcelain", "--untracked-files=no").catch(() => "");
+  const dirty = status.trim().length > 0;
+  const directory = outDir ?? path.join(process.cwd(), ".wfa");
+  await mkdir(directory, { recursive: true });
+  // The name is a function of the packed refs + request id, so a replay
+  // with the same request id reuses one path (like the zip's content hash)
+  // while a new commit or ref movement mints a new file.
+  const slug = (path.basename(root).replace(/[^A-Za-z0-9._-]/g, "_") || "repo").slice(0, 4);
+  const file = path.join(directory, `${slug}-${sha256(`${head}:${sha256(refsList)}:${requestId ?? uuid()}`).slice(0, 15)}.bundle`);
+  try {
+    await runBundleGit(runGit, root, "bundle", "create", file, "--all");
+  } catch (error) {
+    await rm(file, { force: true }).catch(() => {});
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("GIT_BUNDLE_FAILED", `git bundle create failed: ${error?.message || String(error)}`);
+  }
+  try {
+    await runBundleGit(runGit, root, "bundle", "verify", file);
+  } catch (error) {
+    await rm(file, { force: true }).catch(() => {});
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("GIT_BUNDLE_FAILED", `git bundle verify failed for ${path.basename(file)}: ${error?.message || String(error)}`);
+  }
+  const info = await lstat(file).catch(() => null);
+  const bundleBytes = info?.size ?? 0;
+  if (bundleBytes > MAX_ARCHIVE_BYTES) {
+    await rm(file, { force: true }).catch(() => {});
+    throw new WfaError("BUNDLE_REPO_TOO_LARGE", `--code-task git bundle is ${(bundleBytes / 1024 / 1024).toFixed(1)} MiB, over the 50 MiB attachment limit. Use --code-task-format zip instead.`);
+  }
+  await pruneArchives(directory, 5);
+  const warnings = dirty
+    ? [`The working tree has uncommitted changes; they are NOT in the git bundle, which holds the committed history at ${head.slice(0, 12)} only.`]
+    : [];
+  return {
+    file,
+    head,
+    branch,
+    dirty,
+    warnings,
+    stats: { refs, commits, bundleBytes, head: head.slice(0, 12), branch },
   };
 }
 

@@ -35,7 +35,8 @@ export const turnChallengeTitlePattern = /please wait|just a moment|checking you
 // so the toggle must run after the editor is ready and before typing.
 // ---------------------------------------------------------------------------
 export const GEMINI_MODES = Object.freeze(["chat", "task"]);
-export const GEMINI_DEFAULT_MODE = "chat";
+// Round 15: the engine default is Task (was Chat); "chat" is the opt-out.
+export const GEMINI_DEFAULT_MODE = "task";
 // Segment value from the removed gemini-mode.js (TASK_SEGMENT_VALUE = "40").
 export const taskModeSegmentValue = "40";
 export const taskModeSelector = 'gem-segmented-button[data-value="40"] button[aria-pressed]';

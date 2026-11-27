@@ -344,19 +344,23 @@ test("F1 gemini mode toggle reports typed text instead of failing on it", async 
 // F1 — mode resolution (engine registry)
 // ---------------------------------------------------------------------------
 
-test("F1 normalizeGeminiMode: chat is the default; task/chat pass; anything else is null", () => {
-  assert.equal(normalizeGeminiMode(undefined), "chat");
-  assert.equal(normalizeGeminiMode(null), "chat");
-  assert.equal(normalizeGeminiMode(""), "chat");
+test("F1 normalizeGeminiMode: task is the default; task/chat pass; anything else is null", () => {
+  assert.equal(normalizeGeminiMode(undefined), "task");
+  assert.equal(normalizeGeminiMode(null), "task");
+  assert.equal(normalizeGeminiMode(""), "task");
   assert.equal(normalizeGeminiMode("task"), "task");
   assert.equal(normalizeGeminiMode("TASK"), "task");
   assert.equal(normalizeGeminiMode("chat"), "chat");
   assert.equal(normalizeGeminiMode("deep"), null);
 });
 
-test("F1 resolveGeminiMode: task is Gemini-only; other providers reject it", () => {
+test("F1 resolveGeminiMode: omitted mode is task for Gemini, chat for other providers; task is Gemini-only", () => {
   assert.equal(resolveGeminiMode("gemini", "task"), "task");
-  assert.equal(resolveGeminiMode("gemini", undefined), "chat");
+  assert.equal(resolveGeminiMode("gemini", undefined), "task");
+  assert.equal(resolveGeminiMode("gemini", null), "task");
+  assert.equal(resolveGeminiMode("gemini", ""), "task");
+  assert.equal(resolveGeminiMode("chatgpt", undefined), "chat");
+  assert.equal(resolveGeminiMode("claude", undefined), "chat");
   assert.equal(resolveGeminiMode("chatgpt", "chat"), "chat");
   assert.throws(() => resolveGeminiMode("chatgpt", "task"), /only applies to.*gemini/i);
   assert.throws(() => resolveGeminiMode("claude", "task"), /only applies to.*gemini/i);
@@ -485,7 +489,7 @@ test("F1 engine: SEND_UNCONFIRMED carries no sendCommittedAt; the intent journal
       );
     };
     const result = await runCdpTurn({
-      provider: "gemini", prompt: "run the checks", home, deps,
+      provider: "gemini", prompt: "run the checks", home, geminiMode: "chat", deps,
     });
     assert.equal(result.status, "needs_human");
     assert.equal(result.reason, "send_unconfirmed");
@@ -504,11 +508,43 @@ test("F1 engine: gemini chat mode performs no toggle evaluation", async () => {
       stateResult: { mode: "chat", pressed: false, controlFound: true },
     });
     const result = await runCdpTurn({
-      provider: "gemini", prompt: "hello", home, deps,
+      provider: "gemini", prompt: "hello", home, geminiMode: "chat", deps,
     });
     assert.equal(result.status, "completed");
     assert.equal(result.geminiMode, "chat");
     assert.equal(evaluated.some((e) => e.includes("typedBeforeClick")), false);
+  });
+});
+
+test("F1 engine (round 15): gemini turn without geminiMode defaults to Task and toggles before typing", async () => {
+  await withTempDir(async (home) => {
+    const { deps, counters, evaluated } = makeEngineHarness({
+      toggleResult: { success: true, step: "clicked", mode: "task", typedBeforeClick: 0, placeholderVerified: true, placeholder: "Describe a task" },
+      stateResult: { mode: "task", pressed: true, controlFound: true, placeholder: "Describe a task" },
+    });
+    const result = await runCdpTurn({
+      provider: "gemini", prompt: "run the checks", home, deps,
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(result.geminiMode, "task");
+    assert.equal(result.evidence.geminiMode.mode, "task");
+    assert.equal(counters.typed, 1);
+    assert.equal(counters.submitted, 1);
+    assert.ok(evaluated.some((e) => e.includes("typedBeforeClick")),
+      "the toggle JS must have been evaluated before typing");
+  });
+});
+
+test("F1 engine (round 15): non-Gemini turn without geminiMode still runs in Chat, not Task", async () => {
+  await withTempDir(async (home) => {
+    const { deps, counters } = makeEngineHarness({});
+    const result = await runCdpTurn({
+      provider: "chatgpt", prompt: "hello", home, deps,
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(result.geminiMode, "chat");
+    assert.equal(counters.typed, 1);
+    assert.equal(counters.submitted, 1);
   });
 });
 
@@ -792,7 +828,7 @@ test("F5 CLI ask accepts --provider claude and forwards it to the broker turn", 
   assert.equal(JSON.parse(stdout.output).provider, "claude");
 });
 
-test("F1 CLI ask forwards --gemini-mode task for gemini, rejects it for chatgpt and for fan-out", async () => {
+test("F1 CLI ask forwards --gemini-mode task for gemini, rejects it for chatgpt; fan-out accepts it", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let captured = null;
@@ -825,11 +861,31 @@ test("F1 CLI ask forwards --gemini-mode task for gemini, rejects it for chatgpt 
   assert.equal(badValue.code, 1);
   assert.match(stderr.output, /chat or task/i);
 
-  const fanout = await runCdpCommand(
-    ["ask", "--providers", "chatgpt,gemini", "--gemini-mode", "task", "--prompt", "hi"], { stdout, stderr },
-  );
-  assert.equal(fanout.code, 1);
-  assert.match(stderr.output, /fan-out/i);
+  // Round 15: --gemini-mode task is accepted for fan-out runs now (it
+  // is the fan-out default); the mode reaches the fan-out entry point.
+  await withTempDir(async (home) => {
+    let capturedFanout = null;
+    const fanoutDeps = {
+      stdout, stderr, home,
+      runCdpFanout: async (args) => {
+        capturedFanout = args;
+        return { runId: "fan-1", runDir: path.join(home, "fan-1"), state: "completed",
+          promptSha256: "x",
+          results: [
+            { provider: "chatgpt", status: "completed", reason: "completed", text: "hi",
+              turnId: "t-1", resultPath: null, requestId: "base-1:chatgpt" },
+            { provider: "gemini", status: "completed", reason: "completed", text: "hi",
+              turnId: "t-2", resultPath: null, requestId: "base-1:gemini" },
+          ] };
+      },
+    };
+    const fanout = await runCdpCommand(
+      ["ask", "--providers", "chatgpt,gemini", "--gemini-mode", "task", "--prompt", "hi", "--no-stage"],
+      fanoutDeps,
+    );
+    assert.equal(fanout.code, 0);
+    assert.equal(capturedFanout.geminiMode, "task");
+  });
 });
 
 test("F5 CLI login accepts --provider claude through the existing login path", async () => {

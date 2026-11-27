@@ -1229,6 +1229,7 @@ test("D3 engine (a): pre-submit re-verify fails -> ATTACH_UPLOAD_FAILED, prompt 
     });
     const result = await runCdpTurn({
       provider: "gemini",
+      geminiMode: "chat",
       prompt: "The repository is in the attachment. Read it.",
       home,
       files: [path.resolve("package.json")],
@@ -1259,6 +1260,7 @@ test("D3 engine (b): verify passes at submit, attachment gone post-submit -> SUB
     });
     const result = await runCdpTurn({
       provider: "gemini",
+      geminiMode: "chat",
       prompt: "The repository is in the attachment. Read it.",
       home,
       files: [path.resolve("package.json")],
@@ -1281,6 +1283,7 @@ test("D3 engine (c): post-submit confirmation passes -> turn completes and the c
     const { driver, counters } = makeEngineDriver();
     const result = await runCdpTurn({
       provider: "gemini",
+      geminiMode: "chat",
       prompt: "The repository is in the attachment. Read it.",
       home,
       files: [path.resolve("package.json")],

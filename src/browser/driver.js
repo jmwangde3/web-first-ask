@@ -216,7 +216,34 @@ export async function attachTab(cdp, targetId, { timeoutMs = 60000, hostTimezone
   if (timezoneOverridden) {
     await cdp.send("Emulation.setTimezoneOverride", { timezoneId: TARGET_TIMEZONE }, sessionId);
   }
-  return { targetId, sessionId, hostTimezone: hostTz, timezoneOverridden };
+  // R15 item 1 (2026-11-27, D3 submit-ignored root cause): make the
+  // page behave as focused from attach time. Tabs are created in the
+  // default `background` mode (window parked off-screen, never the OS
+  // foreground window), so without this the page runs unfocused — and
+  // an unfocused page swallows both submit inputs: the trusted CDP
+  // mouse click on the send button and the Enter key dispatch both
+  // no-op (R14 REPORT-bbb13227.md: 3x send_unconfirmed, editor still
+  // holding the prompt, clickMechanism=trusted, submitAttempts=[click,
+  // enter-fallback]), while Runtime.evaluate probes, Input.insertText
+  // and a JS .click() keep working on the same tab (the Gemini Task
+  // switch applied via JS click in every one of those runs). The
+  // discriminating variable is focus, not visibility: R14 C1/C2 had
+  // visibilityState="visible" and still failed, and the same Chrome
+  // process ran neon to `completed` twice — neon carries this exact
+  // emulation on its attach path (D8, commit 8fdb215, an ancestor of
+  // neon only; muse's lineage split before it and never got it).
+  // Best-effort: an old Chrome without the domain method must not
+  // fail the attach — the submit then degrades to the old behaviour
+  // instead of breaking tab creation. Reported as `focusEmulation`
+  // so the engine and the live verification can observe it.
+  let focusEmulation = false;
+  try {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+    focusEmulation = true;
+  } catch {
+    focusEmulation = false;
+  }
+  return { targetId, sessionId, hostTimezone: hostTz, timezoneOverridden, focusEmulation };
 }
 
 export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}) {
