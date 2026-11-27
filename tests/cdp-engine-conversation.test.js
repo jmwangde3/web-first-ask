@@ -594,3 +594,44 @@ test("isSameProviderConversationUrl: only same https host is accepted", () => {
   assert.equal(isSameProviderConversationUrl("https://chatgpt.com/", "not-a-url"), false);
   assert.equal(isSameProviderConversationUrl(undefined, "https://chatgpt.com/c/x"), false);
 });
+
+// Round 12, item 3 follow-up: the engine must surface submitTurn's
+// per-poll ACK samples in the terminal evidence, on both the
+// send_unconfirmed error path and the completed path. Without this,
+// the diagnostics the driver records never reach a live report.
+test("SEND_UNCONFIRMED terminal evidence carries ackSamples from submitTurn", async () => {
+  await withHome(async (home) => {
+    const samples = [
+      { t: 0, userTurns: 0, editorEmpty: false, stopVisible: false, readOk: true, conversationUrl: null, url: null },
+      { t: 200, userTurns: 0, editorEmpty: false, stopVisible: false, readOk: false, conversationUrl: null, url: null },
+    ];
+    const deps = createEngineDeps({ actualUrls: [CHATGPT_URL] });
+    deps.driver.submitTurn = async () => {
+      const err = new Error("Send button clicked but no user turn appeared");
+      err.code = "SEND_UNCONFIRMED";
+      err.submitAttempts = ["click", "enter-fallback"];
+      err.ackSamples = samples;
+      throw err;
+    };
+    const result = await runEngine(home, "ack-samples-err", deps);
+    assert.equal(result.status, "needs_human");
+    assert.equal(result.reason, "send_unconfirmed");
+    assert.deepEqual(result.evidence.submitAttempts, ["click", "enter-fallback"]);
+    assert.deepEqual(result.evidence.ackSamples, samples);
+  });
+});
+
+test("completed terminal evidence carries ackSamples from a successful submitTurn", async () => {
+  await withHome(async (home) => {
+    const samples = [
+      { t: 0, userTurns: 0, editorEmpty: false, stopVisible: false, readOk: true, conversationUrl: null, url: null },
+      { t: 12000, userTurns: 1, editorEmpty: true, stopVisible: true, readOk: true, conversationUrl: null, url: null },
+    ];
+    const deps = createEngineDeps({ actualUrls: [CHATGPT_URL] });
+    deps.driver.submitTurn = async () => ({ submittedAt: Date.now(), ackSamples: samples });
+    const result = await runEngine(home, "ack-samples-ok", deps);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.evidence.ackSamples, samples);
+    assert.ok(result.sendCommittedAt);
+  });
+});

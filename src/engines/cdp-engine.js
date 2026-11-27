@@ -465,6 +465,11 @@ export async function runCdpTurn({
   let conversationUrl = "";
   let submitted = false;
   let submittedAt = null;
+  // Round 12, item 3 follow-up: per-poll ACK samples from submitTurn
+  // (driver attaches ackSamples to its success return and to the
+  // SEND_UNCONFIRMED error). Carried here so the terminal evidence
+  // surfaces them; null unless submitTurn reported any.
+  let submitAckSamples = null;
   let typeRes = null;
   let turnLock = null;
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
@@ -959,6 +964,7 @@ export async function runCdpTurn({
           // onSendAborted runs only for the proven-no-click errors
           // below, so an uncertain submission still blocks auto-resend.
           submittedAt = submitResult?.submittedAt ?? Date.now();
+          submitAckSamples = Array.isArray(submitResult?.ackSamples) ? submitResult.ackSamples : null;
         } catch (submitErr) {
           if (["SEND_BUTTON_MISSING", "SEND_BUTTON_DISABLED", "SEND_BUTTON_AMBIGUOUS"].includes(submitErr?.code)) {
             if (typeof deps.onSendAborted === "function") {
@@ -1253,6 +1259,9 @@ export async function runCdpTurn({
           // were attached, or the adapter/driver does not support it).
           ...(attachmentPostSubmit ? { attachmentPostSubmit } : {}),
           ...(downloadError ? { downloadError } : {}),
+          // Round 12, item 3 follow-up: per-poll ACK samples from
+          // submitTurn, so a later-delivered answer's wait is visible.
+          ...(submitAckSamples ? { ackSamples: submitAckSamples } : {}),
           ...(conversationTurns !== null && conversationTurns >= 40
             ? {
                 conversationTurns,
@@ -1346,6 +1355,10 @@ export async function runCdpTurn({
             // not reach the fallback (click evaluation error, invalid
             // result, or the no-sendSelector path).
             ...(Array.isArray(error?.submitAttempts) ? { submitAttempts: error.submitAttempts } : {}),
+            // Round 12, item 3 follow-up: per-poll ACK samples from
+            // submitTurn, so the next fix round can see what the ACK
+            // wait observed before it failed.
+            ...(Array.isArray(error?.ackSamples) ? { ackSamples: error.ackSamples } : {}),
             ...(typeRes ? { typedChars: typeRes.typedChars, replacedChars: typeRes.replacedChars } : {}),
           },
           conversationUrl,
