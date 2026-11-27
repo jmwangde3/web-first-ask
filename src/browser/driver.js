@@ -4,10 +4,12 @@ import { createAliveStallPolicy, DEFAULT_CONTINUED_WAIT_BUDGET_MS } from "../sta
 import {
   dispatchTrustedClick,
   evaluatePage,
+  randomApproachStart,
   randomPointInRect,
   resolveHostTimezone,
   shouldOverrideTimezone,
   TARGET_TIMEZONE,
+  typeHumanizedKeys,
 } from "./humanize.js";
 
 function buildEvidence(state, lastProgressAgoMs) {
@@ -451,11 +453,26 @@ export function isPromptTextMatch(expected, observed) {
   return a === b;
 }
 
-export async function typePrompt(cdp, sessionId, adapter, text) {
+export async function typePrompt(cdp, sessionId, adapter, text, {
+  // F10: humanized per-keystroke typing is OPT-IN (backlog: "optional")
+  // and SHORT inputs only — a long prompt at ~100 ms/char would take
+  // minutes. Enable per call (`humanizedTyping: true`) or for the whole
+  // process (`WFA_HUMANIZED_TYPING=1`); anything longer than
+  // `humanizedTypingMaxChars` silently uses the bulk path below.
+  // Default off: the bulk Input.insertText / native-setter paths are
+  // the proven ones (D3 input registration), and humanized typing is
+  // a stealth option, not the verified default.
+  humanizedTyping,
+  humanizedTypingMaxChars = 200,
+  random = Math.random,
+  sleep,
+} = {}) {
   if (typeof text !== "string" || text.length === 0) {
     const err = new WfaError("PROMPT_NOT_TYPED", "Prompt text is empty or invalid");
     throw err;
   }
+  const humanized = (humanizedTyping === true || process.env.WFA_HUMANIZED_TYPING === "1") &&
+    text.length <= humanizedTypingMaxChars;
 
   const focusExpr = `(() => {
     const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
@@ -505,7 +522,15 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
   }
 
   if (kind === "editable") {
-    await cdp.send("Input.insertText", { text }, sessionId);
+    // F10: humanized key events instead of one bulk insertText.
+    // The focus expression above already selected the old contents,
+    // so the first keystroke replaces them like real typing. The
+    // read-back comparison below is unchanged.
+    if (humanized) {
+      await typeHumanizedKeys(cdp, sessionId, text, { random, ...(sleep ? { sleep } : {}) });
+    } else {
+      await cdp.send("Input.insertText", { text }, sessionId);
+    }
 
     // Read back and compare normalized text
     const readBackExpr = `(() => {
@@ -529,10 +554,47 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
       );
     }
 
-    return { typedChars: text.length, replacedChars };
+    return { typedChars: text.length, replacedChars, humanized };
   }
 
   if (kind === "value") {
+    if (humanized) {
+      // F10: same key-event path for textarea/input editors. The
+      // focus expression only measured the old value, so select it
+      // first — the first keystroke then replaces it. Read-back
+      // compares the value the same normalized way as the editable
+      // branch, instead of the setter's exact-equality check.
+      const selectExpr = `(() => {
+        const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
+        if (!el) return false;
+        el.focus();
+        if (typeof el.setSelectionRange === "function") el.setSelectionRange(0, (el.value || "").length);
+        return true;
+      })()`;
+      await cdp.send("Runtime.evaluate", {
+        expression: selectExpr,
+        returnByValue: true,
+      }, sessionId);
+      await typeHumanizedKeys(cdp, sessionId, text, { random, ...(sleep ? { sleep } : {}) });
+      const valueReadBackExpr = `(() => {
+        const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
+        if (!el) return null;
+        return el.value || "";
+      })()`;
+      const valueReadRes = await cdp.send("Runtime.evaluate", {
+        expression: valueReadBackExpr,
+        returnByValue: true,
+      }, sessionId);
+      if (!isPromptTextMatch(text, valueReadRes?.result?.value)) {
+        const normObserved = normalizePromptText(valueReadRes?.result?.value);
+        const normExpected = normalizePromptText(text);
+        throw new WfaError(
+          "PROMPT_NOT_TYPED",
+          `Prompt text mismatch in editor for ${adapter.id} (observed length ${normObserved.length}, expected ${normExpected.length})`
+        );
+      }
+      return { typedChars: text.length, replacedChars, humanized };
+    }
     const valueExpr = `(() => {
       const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
       if (!el) return false;
@@ -552,7 +614,7 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
       throw new WfaError("PROMPT_NOT_TYPED", `Failed to set value on editor for ${adapter.id}`);
     }
 
-    return { typedChars: text.length, replacedChars };
+    return { typedChars: text.length, replacedChars, humanized };
   }
 
   throw new WfaError("PROMPT_NOT_TYPED", `Unknown editor kind "${kind}" for ${adapter.id}`);
@@ -929,6 +991,12 @@ export async function submitTurn(cdp, sessionId, adapter, {
   // F13: source of randomness for the trusted-click target point.
   // Injectable so tests can seed it (humanize.createSeededRandom).
   random = Math.random,
+  // F10: curved mouse approach before the trusted click. Default
+  // "bezier" (the backlog lists curved trajectories without the
+  // "optional" qualifier the keystroke timing carries); "direct"
+  // restores the straight F13 move. Kill-switch:
+  // WFA_MOUSE_TRAJECTORY=direct, or pass mouseTrajectory explicitly.
+  mouseTrajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier",
 } = {}) {
   // Post-submit ACK, via the adapter's page-state read when it has one.
   // Adapters without buildReadStateJs (e.g. test legacy adapters) cannot
@@ -1151,7 +1219,14 @@ export async function submitTurn(cdp, sessionId, adapter, {
               const point = randomPointInRect(rectVal.rect, random);
               if (point) {
                 trustedAttempted = true;
-                await dispatchTrustedClick(cdp, sessionId, point);
+                // F10: approach along a curved Bezier path (Fitts' law
+                // duration) instead of jumping straight to the point.
+                await dispatchTrustedClick(cdp, sessionId, point, {
+                  from: mouseTrajectory === "bezier" ? randomApproachStart(point, random) : null,
+                  trajectory: mouseTrajectory,
+                  random,
+                  sleep,
+                });
                 clickRes = { result: { value: { clicked: true } } };
               }
               // Degenerate rect (no point): fall through to the JS

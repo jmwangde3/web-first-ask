@@ -107,7 +107,7 @@ test("F13 trusted click: dispatches move/press/release as trusted mouse events",
   const calls = [];
   const cdp = { send: async (method, params, sessionId) => { calls.push({ method, params, sessionId }); return {}; } };
   const res = await dispatchTrustedClick(cdp, "sess-click", { x: 120.5, y: 210 });
-  assert.deepEqual(res, { x: 120.5, y: 210, method: "trusted-click" });
+  assert.deepEqual(res, { x: 120.5, y: 210, method: "trusted-click", trajectory: "direct" });
   assert.deepEqual(calls.map((c) => c.method), [
     "Input.dispatchMouseEvent",
     "Input.dispatchMouseEvent",
@@ -234,6 +234,7 @@ test("F13 submitTurn: trusted click at a seeded random point, ACK unchanged", as
     submitAckPollIntervalMs: 50,
     sleep: async () => {},
     random: createSeededRandom(42),
+    mouseTrajectory: "direct", // F10: Bezier is the default; this test pins the direct move.
   });
   assert.equal(res.method, "click");
   assert.equal(res.clickMechanism, "trusted");

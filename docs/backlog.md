@@ -1345,6 +1345,20 @@ Filed on `main` @ `57bc092`. Add optional human-like per-keystroke timing distri
 rollover) for short inputs and curved mouse trajectories (Fitts' law / Bezier path) before CDP clicks. Deferred
 as lower priority than randomized CDP mouse clicks, isolated-world evaluation, and inter-batch pacing.
 
+**Status (2026-11-27, fix round 13, item 6): done in code, awaiting live verification.** `src/browser/humanize.js`:
+`planKeystrokes` (hold 50–140 ms, gap 30–160 ms, 5% long pause, 15% rollover — pure function of a seeded
+random), `typeHumanizedKeys` (real `Input.dispatchKeyEvent` pairs, rollover defers keyUp past the next keyDown),
+`computeBezierPath` (cubic, randomized perpendicular control offsets), `fittsDuration` (a=60, b=140, clamped
+80–900 ms), `randomApproachStart` (150–400 px away). Defaults: keystroke timing is OPT-IN (`humanizedTyping`
+option or `WFA_HUMANIZED_TYPING=1`) and short inputs only (≤200 chars, longer silently uses the bulk path);
+curved trajectory is DEFAULT-ON for the trusted click (the backlog marks only the keystroke timing
+"optional"), kill-switch `WFA_MOUSE_TRAJECTORY=direct` or `mouseTrajectory: "direct"`. `typePrompt` returns
+`humanized: true|false`; the read-back verification is identical on both paths, and the value-kind editor
+selects all before typing (the bulk setter path is untouched when not opted in). Live verification needed:
+humanized typing on both editor kinds (contenteditable + textarea) on a zh-CN UI — key-event insertion is
+the real-user path but unproven against the React registration issue behind round-12 D3; Bezier approach
+timing on a real send click.
+
 ### F11 — Default-ON debug issue logging & repro-only Skill rule (P2)
 
 Filed on `main` @ `57bc092` (requirements §一.4). Enable a default-ON debug mode (opt-out via CLI flag or env
