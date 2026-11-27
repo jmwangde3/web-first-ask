@@ -934,10 +934,54 @@ export async function submitTurn(cdp, sessionId, adapter, {
     (state.editorEmpty === true ||
       (state.userTurns ?? 0) > baselineUserTurns ||
       state.stopVisible === true);
+  // R12 item 3 (2026-11-27, D3-VERIFY-2026-11-27-muse-4f6577c.md §3.3):
+  // the 4f6577c FAIL left the ACK false-negative root cause unestablished
+  // because no per-poll sampling existed during the ACK wait — the wait
+  // discarded every read. Record what each poll sees so the next fix
+  // round (or a three-party adjudication) can tell whether the reads
+  // started erroring, went stale, or never saw the landing (e.g. the
+  // tab navigated to /app/<convId> and the poll could not read the new
+  // state). Diagnostics ONLY: isAcked, the 30 s bound and the fail-closed
+  // behaviour are unchanged. A sample is one poll: timestamp, the ACK
+  // signals, whether the read itself succeeded (readOk false covers both
+  // a thrown read — readAckState returns null — and a read that returned
+  // no parseable state), and the conversation/tab URL if the read state
+  // carries one (it does not today: readTurnState normalises to a fixed
+  // key set with no URL, and neither adapter's read-state JS returns
+  // one — so url/conversationUrl are null until a read-state change
+  // lands; the fields are recorded so that change flows through
+  // without touching this sampler).
+  // Bounded: a 30 s wait at 200 ms is ~150 polls, two waits ~300. Keep
+  // at most SUBMIT_ACK_SAMPLE_CAP samples: the first 10 (right after
+  // the click, where a navigation would first show) plus the most
+  // recent 50 (the tail that decides the timeout). Older middle samples
+  // are dropped, never compacted into lossy aggregates.
+  const SUBMIT_ACK_SAMPLE_CAP = 60;
+  const SUBMIT_ACK_SAMPLE_HEAD = 10;
+  const ackSamples = [];
+  const pushAckSample = (state) => {
+    const sample = {
+      t: now(),
+      userTurns: state?.userTurns ?? null,
+      editorEmpty: state?.editorEmpty ?? null,
+      stopVisible: state?.stopVisible ?? null,
+      readOk: state?.readOk ?? false,
+      conversationUrl: state?.conversationUrl ?? null,
+      url: state?.url ?? null,
+    };
+    ackSamples.push(sample);
+    if (ackSamples.length > SUBMIT_ACK_SAMPLE_CAP) {
+      // Drop the oldest sample past the pinned head, keeping the head
+      // and the newest tail.
+      ackSamples.splice(SUBMIT_ACK_SAMPLE_HEAD, 1);
+    }
+  };
   const waitForAck = async (baselineUserTurns) => {
     const deadline = now() + submitAckTimeoutMs;
     while (now() < deadline) {
-      if (isAcked(await readAckState(), baselineUserTurns)) return true;
+      const state = await readAckState();
+      pushAckSample(state);
+      if (isAcked(state, baselineUserTurns)) return true;
       await sleep(submitAckPollIntervalMs);
     }
     return false;
@@ -1055,10 +1099,44 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // return-on-dispatch behaviour rather than failing a send
           // that may have landed.
           if (!canVerifyAck || baseline == null) {
-            return { submittedAt: now(), method: "click" };
+            return { submittedAt: now(), method: "click", ackSamples };
           }
           if (await waitForAck(baselineUserTurns)) {
-            return { submittedAt: now(), method: "click" };
+            return { submittedAt: now(), method: "click", ackSamples };
+          }
+          // R12 item 4 (2026-11-27, verification report §4.2): the Enter
+          // fallback used to fire unconditionally after the first ACK
+          // wait failed — after a click that had already landed, Enter
+          // was still dispatched at 30 s (submitAttempts=[click,
+          // enter-fallback], userTurns=1, no duplicate that round, but
+          // the path itself has double-submit risk). The fallback must
+          // only fire when the prompt is provably still unsent, so
+          // re-check immediately before firing it. This is a guard on
+          // the fallback, not a change to the ACK detection logic:
+          // isAcked is exactly "editor empty OR a new user turn OR
+          // stop visible", and its negation is the still-unsent
+          // condition below.
+          const recheckState = await readAckState();
+          pushAckSample(recheckState);
+          if (recheckState != null && isAcked(recheckState, baselineUserTurns)) {
+            // The click landed; the ACK poll just missed it. Return
+            // success on the click and never dispatch Enter.
+            return { submittedAt: now(), method: "click", ackSamples };
+          }
+          if (recheckState == null) {
+            // The re-check read itself failed, so the landing is
+            // unknown and the fallback cannot prove the prompt is
+            // still unsent. Fail closed WITHOUT firing Enter; the
+            // samples show the reads failing. submitAttempts is
+            // ["click"] alone so the next live report can tell this
+            // path apart from "click + Enter, both no-op".
+            const err = new WfaError(
+              "SEND_UNCONFIRMED",
+              "Send button clicked but the submit-ACK reads failed, so the send outcome is unknown; Enter fallback not fired; automatic retry forbidden"
+            );
+            err.submitAttempts = ["click"];
+            err.ackSamples = ackSamples;
+            throw err;
           }
           // The click dispatched but the page shows no landing: the
           // editor still holds the prompt and no new user turn
@@ -1071,18 +1149,20 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // per the T4 invariant.
           await dispatchEnter();
           if (await waitForAck(baselineUserTurns)) {
-            return { submittedAt: now(), method: "enter-fallback" };
+            return { submittedAt: now(), method: "enter-fallback", ackSamples };
           }
           // D3 (2026-11-26, live REPORT-568eea8e.md): the terminal
           // evidence hardcodes method "click" (cdp-engine.js), so a live
           // report cannot tell whether the Enter fallback ran at all.
           // Record the attempts on the error so the next live round can
           // distinguish "click only" from "click + Enter, both no-op".
+          // R12 item 3: also attach the bounded per-poll samples.
           const err = new WfaError(
             "SEND_UNCONFIRMED",
             "Send button clicked but no user turn appeared, the editor still holds the prompt, and no generation started; Enter fallback also did not submit; automatic retry forbidden"
           );
           err.submitAttempts = ["click", "enter-fallback"];
+          err.ackSamples = ackSamples;
           throw err;
         }
 
@@ -1122,15 +1202,18 @@ export async function submitTurn(cdp, sessionId, adapter, {
 
   if (canVerifyAck && enterBaseline != null) {
     if (await waitForAck(enterBaselineUserTurns)) {
-      return { submittedAt: now(), method: "enter" };
+      return { submittedAt: now(), method: "enter", ackSamples };
     }
-    throw new WfaError(
+    // R12 item 3: same per-poll diagnostics as the click path.
+    const err = new WfaError(
       "SEND_UNCONFIRMED",
       "Enter dispatched but no user turn appeared and the editor still holds the prompt; automatic retry forbidden"
     );
+    err.ackSamples = ackSamples;
+    throw err;
   }
 
-  return { submittedAt: now(), method: "enter" };
+  return { submittedAt: now(), method: "enter", ackSamples };
 }
 
 export async function readTurnState(cdp, sessionId, adapter, { targetId } = {}) {
