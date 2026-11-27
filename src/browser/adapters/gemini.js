@@ -16,7 +16,10 @@ export const stopSelector = [
 ].join(', ');
 // 真机核实（2026-11-24）：Gemini 改版后发送按钮为 aria-label="Send message"（中文 UI 为「发送消息」），
 // 旧的 gem-icon-button.send-button.submit 已不存在，导致点击不生效、send_unconfirmed。
-export const sendSelector = 'button[aria-label="Send message"], button[aria-label="发送消息"]';
+// F12（2026-11-27，真机 D3-VERIFY-2026-11-27-muse-4f6577c.md §2）：当前中文 UI 的发送按钮实际是
+// aria-label="发送"（「发送消息」已消失），旧选择器导致 sendReady=false → ATTACH_UPLOAD_FAILED。
+// 三个变体都保留：旧版 UI 仍可能用 "Send message" / "发送消息"。
+export const sendSelector = 'button[aria-label="Send message"], button[aria-label="发送消息"], button[aria-label="发送"]';
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证|sign in|log in|登录/i;
 export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
 
@@ -227,7 +230,9 @@ export function buildGeminiModeStateJs() {
 }
 
 // 批次 D 附件上传契约：Gemini 需点击 trigger 展开菜单，并点击 menuitem 后由 DOM 插入 input
-export const uploadTriggerSelector = 'button[aria-label="Upload & tools"]';
+// F12（2026-11-27，真机 D3-VERIFY-2026-11-27-muse-4f6577c.md §2）：中文 UI 的 trigger 是
+// 「上传和工具」，英文原值保留。
+export const uploadTriggerSelector = 'button[aria-label="Upload & tools"], button[aria-label="上传和工具"]';
 export const uploadMenuItemSelector = '[role="menuitem"][aria-label^="Upload files"]';
 export const fileInputSelector = 'input[type="file"].hidden-file-input[accept^=".txt"]';
 
@@ -260,8 +265,24 @@ export function buildUploadJs() {
   trigger.click();
 
   const menuItem = await waitFor(() => {
-    const item = document.querySelector(${JSON.stringify(uploadMenuItemSelector)});
-    return isVisible(item) ? item : null;
+    const direct = document.querySelector(${JSON.stringify(uploadMenuItemSelector)});
+    if (isVisible(direct)) return direct;
+    // F12（2026-11-27）：中文菜单项的 aria-label 未经真机核实（验证报告只确认了
+    // trigger「上传和工具」），因此不硬编一个未经证实的中文 aria-label 字面值。
+    // 兜底按可见菜单项文本匹配：英文 "Upload files"，或任意含「上传」的项（「上传」
+    // 由已确认的 trigger 文案佐证）。命中多项时取首个；若点错，下一段等 file input
+    // 仍会失败收敛（file_input_not_found），不继续发 prompt。
+    const labelOf = (el) => [
+      el.innerText,
+      el.textContent,
+      typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null,
+    ].filter(Boolean).join(" ");
+    return [...document.querySelectorAll('[role="menuitem"]')]
+      .filter(isVisible)
+      .find((el) => {
+        const t = labelOf(el);
+        return t.includes("Upload files") || t.includes("上传");
+      }) || null;
   }, 6000);
   if (!menuItem) {
     return { success: false, reason: "upload_menu_item_not_found" };
@@ -431,9 +452,14 @@ export function buildLoginProbeJs() {
     return { loggedIn: false, user: null, title: document.title || "", origin: location.origin, offOrigin: true };
   }
   const title = document.title || "";
+  // F12（2026-11-27）：登录识别需双语。旧版只有中文「Google 账号」「个人资料」，
+  // 英文 UI 仅靠 SignOutOptions 链接兜底；英文变体与 buildReadStateJs 内的
+  // signedInEl 选择器保持一致（同文件已核实）。
   const signedInSelectors = [
     'button[aria-label*="Google 账号"]',
+    'button[aria-label*="Google Account"]',
     'img[aria-label*="个人资料"]',
+    'img[aria-label*="Profile"]',
     'a[href*="accounts.google.com/SignOutOptions"]'
   ];
   const signedOutSelectors = [

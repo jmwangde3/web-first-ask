@@ -1739,6 +1739,9 @@ test("Gemini adapter: sendSelector targets the aria-labelled send button", async
   // 真机核实（2026-11-24）：改版后发送按钮为 aria-label="Send message"，旧的 gem-icon-button 已失效。
   assert.ok(geminiAdapter.sendSelector.includes('button[aria-label="Send message"]'));
   assert.ok(geminiAdapter.sendSelector.includes('button[aria-label="发送消息"]'));
+  // F12 (2026-11-27, live zh-CN UI): the current Chinese send button is
+  // aria-label="发送"; "发送消息" is gone but kept for older UIs.
+  assert.ok(geminiAdapter.sendSelector.includes('button[aria-label="发送"]'));
   assert.equal(geminiAdapter.sendSelector.includes("gem-icon-button"), false);
 
   let clickTriggered = false;

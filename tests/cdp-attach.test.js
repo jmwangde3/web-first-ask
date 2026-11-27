@@ -11,13 +11,17 @@ test("adapter upload contract exposes valid selectors and buildUploadJs", () => 
   assert.equal(chatgptAdapter.buildUploadJs(), null);
 
   // Gemini contract verification
-  assert.equal(geminiAdapter.uploadTriggerSelector, 'button[aria-label="Upload & tools"]');
+  // F12 (2026-11-27): upload trigger is bilingual (EN "Upload & tools" +
+  // ZH "上传和工具", live-verified on a zh-CN UI); menu-item selector stays
+  // EN aria-label with a 上传 text fallback inside buildUploadJs.
+  assert.equal(geminiAdapter.uploadTriggerSelector, 'button[aria-label="Upload & tools"], button[aria-label="上传和工具"]');
   assert.equal(geminiAdapter.uploadMenuItemSelector, '[role="menuitem"][aria-label^="Upload files"]');
   assert.equal(geminiAdapter.fileInputSelector, 'input[type="file"].hidden-file-input[accept^=".txt"]');
   const geminiJs = geminiAdapter.buildUploadJs();
   assert.equal(typeof geminiJs, "string");
   // 脚本内用 JSON.stringify 注入选择器（引号被转义），断言检查关键片段而非整串。
   assert.ok(geminiJs.includes("Upload & tools"));
+  assert.ok(geminiJs.includes("上传和工具"));
   assert.ok(geminiJs.includes("Upload files"));
   assert.ok(geminiJs.includes("hidden-file-input"));
 });
