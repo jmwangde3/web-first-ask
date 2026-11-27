@@ -1377,6 +1377,22 @@ Filed on `main` @ `57bc092` (requirements §三.4, §三.5). Reduce automation d
 points, evaluate DOM probes in isolated worlds where possible, and add randomized inter-batch long pauses for
 bulk operations.
 
+**Status (2026-11-27, fix round 13, item 5): done in code, awaiting live verification.** `src/browser/humanize.js`
+(new): `resolveHostTimezone`/`shouldOverrideTimezone` (Intl host detection; override skipped only when the host
+is already `Asia/Tokyo`), `randomPointInRect` (seeded, 15% inset), `dispatchTrustedClick` (move/press/release via
+`Input.dispatchMouseEvent`), `evaluatePage`/`ensureIsolatedWorld` (`Page.createIsolatedWorld` with transparent
+main-world fallback on unsupported/stale worlds). `attachTab` returns `{ hostTimezone, timezoneOverridden }`;
+`submitTurn` clicks via the trusted path with a JS `.click()` fallback when no usable rect comes back, and
+reports `clickMechanism: "trusted" | "js-fallback"` (return `method` stays `"click"`); a trusted click that
+throws mid-sequence reports `SEND_UNCONFIRMED` and never falls back. Launch flags removed:
+`--disable-background-networking`, `--disable-background-timer-throttling`,
+`--disable-backgrounding-occluded-windows`, `--disable-renderer-backgrounding` (background-tab liveness stays
+with `Target.activateTarget`, D8). Inter-batch pauses were already implemented (10–20 s between cleanup
+sessions, 4–6 s between deletes); this round adds the missing regression test. ACK判定、fail-closed 原则、Enter
+fallback 均未动；`typePrompt`/`attachFiles` 的求值路径未动（D3 敏感路径）。Live verification needed: trusted
+click on zh-CN UI with attachment (round-12 D3 submit-ignored was on JS click; a trusted click may behave
+differently), background-tab behaviour without the four flags, and timezone skip on a Tokyo host.
+
 ---
 
 ## Out of scope

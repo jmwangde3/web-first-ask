@@ -68,10 +68,15 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     // logged in — `oai-asli` is not the login carrier. Restoring every historical tab
     // on launch (one launch restored 19 tabs, 9 Gemini) can trigger Google `/sorry`.
     "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
+    // F13 (2026-11-27, round 13): the four --disable-background-*
+    // / --disable-renderer-backgrounding switches were removed. They
+    // are non-default flags that mark the browser as automation-managed
+    // and diverge from an ordinary user profile, while buying nothing
+    // wfa needs: background-tab liveness is already handled by
+    // Target.activateTarget (D8, src/browser/driver.js), and a normal
+    // browser throttles background tabs — matching that behaviour is
+    // the point. If live verification shows background tabs going
+    // stale more often, restore them one at a time with evidence.
     // Cloudflare fingerprints the automation switch itself: both headless and a
     // plain headful launch land on the interstitial. Keep it in every mode.
     "--disable-blink-features=AutomationControlled",

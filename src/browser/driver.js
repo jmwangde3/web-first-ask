@@ -1,6 +1,14 @@
 
 import { WfaError } from "../errors.js";
 import { createAliveStallPolicy, DEFAULT_CONTINUED_WAIT_BUDGET_MS } from "../stall-alive.js";
+import {
+  dispatchTrustedClick,
+  evaluatePage,
+  randomPointInRect,
+  resolveHostTimezone,
+  shouldOverrideTimezone,
+  TARGET_TIMEZONE,
+} from "./humanize.js";
 
 function buildEvidence(state, lastProgressAgoMs) {
   return {
@@ -162,7 +170,7 @@ export async function ensureAnchorTab(cdp) {
   }
 }
 
-export async function attachTab(cdp, targetId, { timeoutMs = 60000 } = {}) {
+export async function attachTab(cdp, targetId, { timeoutMs = 60000, hostTimezone } = {}) {
   if (!cdp || typeof cdp.send !== "function") {
     throw new WfaError("CDP_REQUIRED", "A CDP client is required to attach a tab");
   }
@@ -183,11 +191,21 @@ export async function attachTab(cdp, targetId, { timeoutMs = 60000 } = {}) {
 
   await cdp.send("Page.enable", {}, sessionId);
   // Runtime.evaluate works without subscribing to the Runtime event domain.
-  await cdp.send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Tokyo" }, sessionId);
-  return { targetId, sessionId };
+  // F13 (requirements §三.4): auto-detect the host timezone and skip the
+  // override when the host already runs Asia/Tokyo — forcing it is one
+  // more observable fingerprint on a host that already matches. Any
+  // other host timezone still gets the override, so the page always
+  // sees Asia/Tokyo. `hostTimezone` is injectable for tests; live it
+  // comes from Intl (the OS timezone).
+  const hostTz = resolveHostTimezone(hostTimezone);
+  const timezoneOverridden = shouldOverrideTimezone(hostTz, TARGET_TIMEZONE);
+  if (timezoneOverridden) {
+    await cdp.send("Emulation.setTimezoneOverride", { timezoneId: TARGET_TIMEZONE }, sessionId);
+  }
+  return { targetId, sessionId, hostTimezone: hostTz, timezoneOverridden };
 }
 
-export async function openTab(cdp, url, { timeoutMs = 60000 } = {}) {
+export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}) {
   const targetResult = await cdp.send(
     "Target.createTarget",
     { url: "about:blank", background: true },
@@ -199,7 +217,7 @@ export async function openTab(cdp, url, { timeoutMs = 60000 } = {}) {
   }
   const { targetId } = targetResult;
 
-  const tab = await attachTab(cdp, targetId, { timeoutMs });
+  const tab = await attachTab(cdp, targetId, { timeoutMs, hostTimezone });
   if (url) {
     await cdp.send("Page.navigate", { url }, tab.sessionId);
   }
@@ -247,10 +265,12 @@ export async function waitForEditor(cdp, sessionId, adapter, {
       throw err;
     }
     try {
-      const res = await cdp.send("Runtime.evaluate", {
+      // F13: DOM probes run in an isolated world where possible
+      // (evaluatePage falls back to the main world transparently).
+      const res = await evaluatePage(cdp, sessionId, {
         expression,
         returnByValue: true,
-      }, sessionId);
+      });
 
       const val = res?.result?.value;
       if (val) {
@@ -379,10 +399,10 @@ export async function waitForComposerReady(cdp, sessionId, adapter, {
     }
     try {
       const remainingBefore = timeoutMs - (now() - startTime);
-      const res = await cdp.send("Runtime.evaluate", {
+      const res = await evaluatePage(cdp, sessionId, {
         expression,
         returnByValue: true,
-      }, sessionId, { timeoutMs: Math.max(1, remainingBefore) });
+      }, { timeoutMs: Math.max(1, remainingBefore) });
       const value = res?.result?.value;
       if (value && typeof value === "object") {
         lastState = value;
@@ -906,6 +926,9 @@ export async function submitTurn(cdp, sessionId, adapter, {
   submitAckPollIntervalMs = 200,
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  // F13: source of randomness for the trusted-click target point.
+  // Injectable so tests can seed it (humanize.createSeededRandom).
+  random = Math.random,
 } = {}) {
   // Post-submit ACK, via the adapter's page-state read when it has one.
   // Adapters without buildReadStateJs (e.g. test legacy adapters) cannot
@@ -1033,10 +1056,10 @@ export async function submitTurn(cdp, sessionId, adapter, {
         };
       })()`;
 
-      const probeRes = await cdp.send("Runtime.evaluate", {
+      const probeRes = await evaluatePage(cdp, sessionId, {
         expression: probeExpr,
         returnByValue: true,
-      }, sessionId).catch(() => null);
+      }).catch(() => null);
 
       const val = probeRes?.result?.value;
       lastProbe = val;
@@ -1046,6 +1069,46 @@ export async function submitTurn(cdp, sessionId, adapter, {
         // pre-existing user turn cannot be mistaken for this send.
         const baseline = await readAckState();
         const baselineUserTurns = baseline?.userTurns ?? 0;
+        // F13: deliver the click as trusted CDP mouse events at a
+        // randomized point inside the button rect, instead of a
+        // synthetic .click() dispatched from page JS. The rect probe
+        // re-checks the enabled set under the same single-enabled
+        // rule as the old click expression; when it yields no usable
+        // rect (degenerate geometry, or a probe shape that carries no
+        // rect), fall back to the old JS .click() evaluate so the
+        // submit still has a path. A trusted click that throws
+        // mid-sequence leaves the outcome unknown, so it reports
+        // SEND_UNCONFIRMED exactly like a failed click evaluation —
+        // the JS fallback never runs after a partial dispatch.
+        // ACK verification, the Enter fallback and every error code
+        // below are unchanged.
+        const rectExpr = `(() => {
+          const all = [...document.querySelectorAll(${JSON.stringify(adapter.sendSelector)})];
+          const isVisible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+            if (typeof el.getBoundingClientRect === "function") {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            }
+            return true;
+          };
+          const isEnabled = (el) => Boolean(el && !el.disabled && el.getAttribute("aria-disabled") !== "true");
+
+          const visible = all.filter(isVisible);
+          const enabled = visible.filter(isEnabled);
+
+          if (enabled.length === 1) {
+            const r = enabled[0].getBoundingClientRect();
+            return { enabledCount: 1, rect: { x: r.x, y: r.y, width: r.width, height: r.height } };
+          }
+          if (enabled.length === 0) {
+            return { enabledCount: 0, reason: visible.length ? "disabled" : "missing" };
+          }
+          return { enabledCount: enabled.length, reason: "ambiguous" };
+        })()`;
+
         const clickExpr = `(() => {
           const all = [...document.querySelectorAll(${JSON.stringify(adapter.sendSelector)})];
           const isVisible = (el) => {
@@ -1075,15 +1138,50 @@ export async function submitTurn(cdp, sessionId, adapter, {
         })()`;
 
         let clickRes;
+        let clickMechanism = "trusted";
+        let trustedAttempted = false;
         try {
-          clickRes = await cdp.send("Runtime.evaluate", {
-            expression: clickExpr,
+          const rectRes = await evaluatePage(cdp, sessionId, {
+            expression: rectExpr,
             returnByValue: true,
-          }, sessionId);
+          });
+          const rectVal = rectRes && !rectRes.exceptionDetails ? rectRes.result?.value : null;
+          if (rectVal && Number.isInteger(rectVal.enabledCount)) {
+            if (rectVal.enabledCount === 1) {
+              const point = randomPointInRect(rectVal.rect, random);
+              if (point) {
+                trustedAttempted = true;
+                await dispatchTrustedClick(cdp, sessionId, point);
+                clickRes = { result: { value: { clicked: true } } };
+              }
+              // Degenerate rect (no point): fall through to the JS
+              // .click() path below.
+            } else {
+              clickRes = { result: { value: { clicked: false, reason: rectVal.reason || "missing" } } };
+            }
+          }
+          // A rect probe that returns no usable shape (legacy mocks,
+          // adapters without geometry) also falls through to JS .click().
         } catch (cause) {
-          const err = new WfaError("SEND_UNCONFIRMED", "CDP click outcome unknown; automatic retry forbidden");
-          err.cause = cause;
-          throw err;
+          if (trustedAttempted) {
+            const err = new WfaError("SEND_UNCONFIRMED", "CDP trusted click outcome unknown; automatic retry forbidden");
+            err.cause = cause;
+            throw err;
+          }
+          // Probe failed before any dispatch: JS fallback below.
+        }
+        if (!clickRes) {
+          clickMechanism = "js-fallback";
+          try {
+            clickRes = await evaluatePage(cdp, sessionId, {
+              expression: clickExpr,
+              returnByValue: true,
+            });
+          } catch (cause) {
+            const err = new WfaError("SEND_UNCONFIRMED", "CDP click outcome unknown; automatic retry forbidden");
+            err.cause = cause;
+            throw err;
+          }
         }
 
         if (!clickRes || clickRes.exceptionDetails) {
@@ -1099,10 +1197,10 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // return-on-dispatch behaviour rather than failing a send
           // that may have landed.
           if (!canVerifyAck || baseline == null) {
-            return { submittedAt: now(), method: "click", ackSamples };
+            return { submittedAt: now(), method: "click", ackSamples, clickMechanism };
           }
           if (await waitForAck(baselineUserTurns)) {
-            return { submittedAt: now(), method: "click", ackSamples };
+            return { submittedAt: now(), method: "click", ackSamples, clickMechanism };
           }
           // R12 item 4 (2026-11-27, verification report §4.2): the Enter
           // fallback used to fire unconditionally after the first ACK
@@ -1129,7 +1227,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
           if (recheckState != null && isAcked(recheckState, baselineUserTurns)) {
             // The click landed; the ACK poll just missed it. Return
             // success on the click and never dispatch Enter.
-            return { submittedAt: now(), method: "click", ackSamples };
+            return { submittedAt: now(), method: "click", ackSamples, clickMechanism };
           }
           // recheckState == null means the re-check read itself
           // failed, so the landing is unknown. Fall through to the
@@ -1147,7 +1245,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // per the T4 invariant.
           await dispatchEnter();
           if (await waitForAck(baselineUserTurns)) {
-            return { submittedAt: now(), method: "enter-fallback", ackSamples };
+            return { submittedAt: now(), method: "enter-fallback", ackSamples, clickMechanism };
           }
           // D3 (2026-11-26, live REPORT-568eea8e.md): the terminal
           // evidence hardcodes method "click" (cdp-engine.js), so a live
@@ -1161,6 +1259,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
           );
           err.submitAttempts = ["click", "enter-fallback"];
           err.ackSamples = ackSamples;
+          err.clickMechanism = clickMechanism;
           throw err;
         }
 
@@ -1225,10 +1324,10 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId } = {}) 
   }
 
   const expression = adapter.buildReadStateJs();
-  const res = await cdp.send("Runtime.evaluate", {
+  const res = await evaluatePage(cdp, sessionId, {
     expression,
     returnByValue: true,
-  }, sessionId);
+  });
 
   const raw = res?.result?.value;
   if (!raw) {

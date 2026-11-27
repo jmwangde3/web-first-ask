@@ -470,6 +470,10 @@ export async function runCdpTurn({
   // SEND_UNCONFIRMED error). Carried here so the terminal evidence
   // surfaces them; null unless submitTurn reported any.
   let submitAckSamples = null;
+  // F13: which click mechanism submitTurn used ("trusted" or
+  // "js-fallback"); carried into the terminal evidence the same way
+  // as the ACK samples, so live verification can tell them apart.
+  let submitClickMechanism = null;
   let typeRes = null;
   let turnLock = null;
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
@@ -983,6 +987,7 @@ export async function runCdpTurn({
           // below, so an uncertain submission still blocks auto-resend.
           submittedAt = submitResult?.submittedAt ?? Date.now();
           submitAckSamples = Array.isArray(submitResult?.ackSamples) ? submitResult.ackSamples : null;
+          submitClickMechanism = typeof submitResult?.clickMechanism === "string" ? submitResult.clickMechanism : null;
         } catch (submitErr) {
           if (["SEND_BUTTON_MISSING", "SEND_BUTTON_DISABLED", "SEND_BUTTON_AMBIGUOUS"].includes(submitErr?.code)) {
             if (typeof deps.onSendAborted === "function") {
@@ -1280,6 +1285,7 @@ export async function runCdpTurn({
           // Round 12, item 3 follow-up: per-poll ACK samples from
           // submitTurn, so a later-delivered answer's wait is visible.
           ...(submitAckSamples ? { ackSamples: submitAckSamples } : {}),
+          ...(submitClickMechanism ? { clickMechanism: submitClickMechanism } : {}),
           ...(conversationTurns !== null && conversationTurns >= 40
             ? {
                 conversationTurns,
@@ -1377,6 +1383,9 @@ export async function runCdpTurn({
             // submitTurn, so the next fix round can see what the ACK
             // wait observed before it failed.
             ...(Array.isArray(error?.ackSamples) ? { ackSamples: error.ackSamples } : {}),
+            // F13: which click mechanism was in use when the send went
+            // unconfirmed (submitTurn attaches it to the error).
+            ...(typeof error?.clickMechanism === "string" ? { clickMechanism: error.clickMechanism } : {}),
             ...(typeRes ? { typedChars: typeRes.typedChars, replacedChars: typeRes.replacedChars } : {}),
           },
           conversationUrl,

@@ -1130,9 +1130,18 @@ test("launch.js: the argument list contains the shared switches for all browser 
     // D10: --restore-last-session was removed 2026-11-26; login does not depend on it
     // and restoring every historical tab on launch can trigger Google /sorry.
     assert.ok(!args.includes("--restore-last-session"), `args for ${mode} must not include --restore-last-session`);
-    assert.ok(args.includes("--disable-background-timer-throttling"), `args for ${mode} must include --disable-background-timer-throttling`);
-    assert.ok(args.includes("--disable-backgrounding-occluded-windows"), `args for ${mode} must include --disable-backgrounding-occluded-windows`);
-    assert.ok(args.includes("--disable-renderer-backgrounding"), `args for ${mode} must include --disable-renderer-backgrounding`);
+    // F13 (2026-11-27, round 13): the --disable-background-* /
+    // --disable-renderer-backgrounding switches were removed — they
+    // are non-default automation markers; background-tab liveness is
+    // handled by Target.activateTarget (D8) instead.
+    for (const flag of [
+      "--disable-background-networking",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+    ]) {
+      assert.ok(!args.includes(flag), `args for ${mode} must not include ${flag}`);
+    }
     assert.ok(args.includes("--disable-session-crashed-bubble"), `args for ${mode} must include --disable-session-crashed-bubble`);
     assert.ok(args.includes("--hide-crash-restore-bubble"), `args for ${mode} must include --hide-crash-restore-bubble`);
     assert.ok(
