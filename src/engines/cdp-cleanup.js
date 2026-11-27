@@ -31,8 +31,13 @@ const CLEANUP_PROVIDERS = ["chatgpt", "gemini", "claude"];
 // One delete attempt over CDP: open the conversation URL, evaluate the
 // adapter's delete script, close the tab. Returns the { success, reason }
 // shape cleanupCreatedConversations expects from its deleteConversation hook.
+//
+// The returned function keeps no tab between calls yet (D11 bulk mode in
+// makeDeleteConversation below reuses one tab); callers that hold a hook
+// across several deletes should call `hook.close()` when done so a shared
+// tab is not left open.
 export function makeDeleteConversation({ cdp, driver, adapters }) {
-  return async ({ provider, conversationUrl }) => {
+  const del = async ({ provider, conversationUrl }) => {
     const adapter = adapters?.[provider];
     const script = typeof adapter?.buildDeleteConversationJs === "function"
       ? adapter.buildDeleteConversationJs(conversationUrl)
@@ -60,6 +65,87 @@ export function makeDeleteConversation({ cdp, driver, adapters }) {
       }
     }
   };
+  // No shared tab to close for the one-tab-per-delete shape; present so
+  // callers can close unconditionally once the hook grows a shared tab.
+  del.close = async () => {};
+  return del;
+}
+
+// Item 6 (requirements §五.2) — delete ONE one-off conversation by URL.
+//
+// One-off runs (no --conversation-id) never write a conversation-store
+// record — runCdpTurn only saves a session when a conversationId exists
+// (src/engines/cdp-engine.js, saveSession guarded by
+// normalizedConversationId) — so the store-based cleanup cannot see them.
+// The only handle on a one-off conversation is the turn's own
+// conversationUrl, which is exactly what this deletes: the URL this run
+// just completed. It never deletes anything else (no store lookup, no
+// list), and the tab the delete runs in is closed afterwards; the turn's
+// own tab is already closed by the engine for completed one-off turns
+// (runCdpTurn finally: mayCloseWorkTab). Callers must invoke this only
+// after the turn completed AND the result is in hand (persisted turn +
+// staged output), never for named (--conversation-id) sessions, and never
+// for a non-completed turn. A failure here is reported, never thrown past
+// the caller except for a browser-recovery failure (same contract as
+// runCdpCleanup).
+export async function deleteOneOffConversation({
+  home,
+  provider,
+  conversationUrl,
+  recover,
+  connect,
+  driver,
+  adapters,
+} = {}) {
+  const effectiveHome = home || getHomeDir();
+  if (provider === undefined || !CLEANUP_PROVIDERS.includes(provider)) {
+    return { status: "skipped", provider: provider ?? null, conversationUrl: conversationUrl ?? null, reason: "invalid_provider" };
+  }
+  if (!defaultConversationStore.isValidConversationUrl(provider, conversationUrl)) {
+    return { status: "skipped", provider, conversationUrl: conversationUrl ?? null, reason: "invalid_conversation_url" };
+  }
+
+  const recoverFn = recover || recoverBrowser;
+  const connectFn = connect || connectCdp;
+  const driverImpl = driver || defaultDriver;
+  const adaptersImpl = adapters || DEFAULT_ADAPTERS;
+
+  const recovery = await recoverFn({
+    home: effectiveHome,
+    mode: "background",
+  });
+  if (!recovery.chrome?.port) {
+    if (recovery.action === "RECOVERY_REQUIRED") {
+      throw new WfaError(
+        "RECOVERY_REQUIRED",
+        `browser.lock needs a human decision: ${recovery.reason} (run \`wfa cdp status\` for evidence)`,
+        { details: recovery.evidence },
+      );
+    }
+    throw new WfaError(
+      "CHROME_START_FAILED",
+      `Chrome port is missing from recovery: ${recovery.reason || "unknown"}`,
+      { details: recovery.evidence },
+    );
+  }
+
+  let cdp = null;
+  let deleteConversation = null;
+  try {
+    cdp = await connectFn(recovery.chrome.port);
+    deleteConversation = makeDeleteConversation({ cdp, driver: driverImpl, adapters: adaptersImpl });
+    const outcome = await deleteConversation({ provider, conversationUrl });
+    return outcome?.success
+      ? { status: "deleted", provider, conversationUrl }
+      : { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed" };
+  } finally {
+    if (deleteConversation && typeof deleteConversation.close === "function") {
+      try { await deleteConversation.close(); } catch {}
+    }
+    if (cdp) {
+      try { cdp.close(); } catch {}
+    }
+  }
 }
 
 export async function runCdpCleanup({

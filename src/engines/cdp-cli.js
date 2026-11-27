@@ -17,7 +17,7 @@ import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
 import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode } from "./cdp-engine.js";
-import { runCdpCleanup as defaultRunCdpCleanup } from "./cdp-cleanup.js";
+import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { extractFileBlocksToDisk as defaultExtractFileBlocks } from "../stage.js";
 
@@ -118,7 +118,7 @@ Commands:
   wfa cdp ask    --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode background|visible|headless] [--gemini-mode chat|task] [--conversation-id <id>] [--request-id <id>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
-                 [--file <path|glob|dir>] [--download-dir <dir>] [--no-stage] [--no-wait] [--workspace <dir>]
+                 [--file <path|glob|dir>] [--download-dir <dir>] [--no-stage] [--no-wait] [--no-cleanup] [--workspace <dir>]
   wfa cdp ask    --providers <chatgpt,gemini> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode background|visible|headless] [--serial] [--out-dir <dir>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
@@ -180,6 +180,13 @@ Options:
   --min-interval <ms>        Minimum interval between provider turns in milliseconds
   --no-stage                 Disable automatic file staging for code responses
   --no-wait                  Return the turn handle immediately after submission is confirmed; poll with wfa read
+  --no-cleanup               Item 6 (§五.2): keep the one-off conversation instead of
+                             auto-deleting it after a completed turn. Without this
+                             flag a one-off session (no --conversation-id) is
+                             deleted from the provider once the turn completed
+                             and the result is in hand; named sessions are
+                             always kept, as are non-completed turns. --no-wait
+                             runs never auto-delete (the result is not in hand yet).
   --url <url>                Conversation URL for wfa cdp read
   --task-id <id>             Broker turn ID for wfa cdp read
   --wait <seconds>           Read-only observation window (default: 0)
@@ -1109,6 +1116,48 @@ async function handleAsk(argv, deps) {
       const code = error?.code || error?.message || String(error);
       stderr.write(`[cdp] stage skipped: ${code}\n`);
       stagedResult = null;
+    }
+  }
+
+  // Item 6 (§五.2) — auto-delete the one-off session, but ONLY now: the
+  // turn is persisted (waitForTurn returned it), the answer is staged
+  // above, and the result is about to be printed, so a live-verification
+  // run still has the conversation alive until its report is written.
+  // Named sessions (conversationId given) are always kept, non-completed
+  // turns are kept, --no-cleanup keeps, and a cleanup failure never fails
+  // the ask — the answer is already in hand.
+  if (
+    result.status === "completed" &&
+    conversationId === null &&
+    !options["no-cleanup"] &&
+    typeof turn.conversationUrl === "string" &&
+    turn.conversationUrl
+  ) {
+    const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+    let autoCleanup;
+    try {
+      autoCleanup = await deleteFn({
+        home,
+        provider,
+        conversationUrl: turn.conversationUrl,
+        ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+        ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+        ...(deps.driver ? { driver: deps.driver } : {}),
+        ...(deps.adapters ? { adapters: deps.adapters } : {}),
+      });
+    } catch (error) {
+      autoCleanup = {
+        status: "failed",
+        provider,
+        conversationUrl: turn.conversationUrl,
+        reason: error?.message || String(error),
+      };
+    }
+    result.cleanup = autoCleanup;
+    if (autoCleanup.status === "deleted") {
+      stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${turn.conversationUrl}\n`);
+    } else if (autoCleanup.status === "failed") {
+      stderr.write(`[cdp] cleanup: auto-delete failed for ${turn.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
     }
   }
 

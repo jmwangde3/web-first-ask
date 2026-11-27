@@ -21,6 +21,7 @@ import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
 import { normalizeGeminiMode } from "../engines/cdp-engine.js";
+import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
 
 const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "download-dir", "file"]);
@@ -96,7 +97,7 @@ Commands:
   wfa broker wait <id> [--timeout <s>] [--json]
   wfa broker ask --provider <chatgpt|gemini> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
-                 [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...]
+                 [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...] [--no-cleanup]
 
 Options:
   --mode <mode>           Runner browser mode: background (default), visible, or headless
@@ -112,6 +113,11 @@ Options:
   --prompt-file <path>    Path to prompt file
   --request-id <id>       Optional idempotency key (auto-generated UUID if omitted)
   --wait                  Wait for turn completion
+  --no-cleanup            Item 6 (§五.2): keep the one-off conversation instead of
+                          auto-deleting it after a completed --wait turn.
+                          Broker asks name no conversation, so every broker
+                          turn is one-off; without --wait there is nothing
+                          to delete yet (the result is not in hand).
   --help, -h              Show this help message
 `);
 }
@@ -762,7 +768,7 @@ async function handleBrokerAsk(argv, deps) {
     return { code: 0, turn: created };
   }
 
-  return await waitForTurn({
+  const waited = await waitForTurn({
     record,
     turnId,
     home,
@@ -772,6 +778,47 @@ async function handleBrokerAsk(argv, deps) {
     stderr,
     deps,
   });
+
+  // Item 6 (§五.2) — same rule as `wfa cdp ask`, on the broker path: the
+  // turn is persisted and its result is in hand (waitForTurn returned it),
+  // so a completed one-off turn's conversation can go now. Broker asks
+  // name no conversation, so every broker turn is one-off. Without --wait
+  // this point is never reached. A cleanup failure never fails the ask.
+  if (
+    waited?.turn?.state === "completed" &&
+    !options["no-cleanup"] &&
+    typeof waited.turn.conversationUrl === "string" &&
+    waited.turn.conversationUrl
+  ) {
+    const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+    let cleanup;
+    try {
+      cleanup = await deleteFn({
+        home,
+        provider,
+        conversationUrl: waited.turn.conversationUrl,
+        ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+        ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+        ...(deps.driver ? { driver: deps.driver } : {}),
+        ...(deps.adapters ? { adapters: deps.adapters } : {}),
+      });
+    } catch (error) {
+      cleanup = {
+        status: "failed",
+        provider,
+        conversationUrl: waited.turn.conversationUrl,
+        reason: error?.message || String(error),
+      };
+    }
+    if (cleanup.status === "deleted") {
+      stderr.write(`[broker] cleanup: auto-deleted one-off conversation ${waited.turn.conversationUrl}\n`);
+    } else if (cleanup.status === "failed") {
+      stderr.write(`[broker] cleanup: auto-delete failed for ${waited.turn.conversationUrl}: ${cleanup.reason || "unknown"}\n`);
+    }
+    return { ...waited, cleanup };
+  }
+
+  return waited;
 }
 
 async function handleClearOrphan(argv, deps) {
