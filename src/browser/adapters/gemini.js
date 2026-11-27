@@ -309,8 +309,10 @@ export function buildUploadJs() {
 // 附件明明已上传却被判失败。匹配规则：全名出现即中；否则去掉扩展名后的
 // stem 出现、且同一文本里另有扩展名标签（不区分大小写）才算中——
 // 否则同 stem 不同扩展名的文件（foo.md 与 foo.txt）会互相冒充。无扩展名
-// 的文件只走全名分支。两处校验（上传前 chip、提交后 user turn）共用此段，
-// 各自以字符串内联进返回的 JS（页面内无共享作用域）。
+// 的文件只走全名分支。长文件名另有中间省略分支（R13 item 3，见
+// `nameMatches` 内注释）：chip 里的「前缀...后缀」须前后缀同时命中 stem
+// 的头尾、且扩展名标签仍在同一文本里。两处校验（上传前 chip、提交后
+// user turn）共用此段，各自以字符串内联进返回的 JS（页面内无共享作用域）。
 const attachmentNameMatchJs = `
   const stemOf = (b) => {
     const i = b.lastIndexOf(".");
@@ -324,8 +326,31 @@ const attachmentNameMatchJs = `
     if (t.includes(b)) return true;
     const stem = stemOf(b);
     const ext = extOf(b);
-    if (!stem || stem === b || !t.includes(stem)) return false;
-    return !ext || t.toLowerCase().includes(ext.toLowerCase());
+    if (!stem || stem === b) return false;
+    if (t.includes(stem)) {
+      return !ext || t.toLowerCase().includes(ext.toLowerCase());
+    }
+    // 中间省略（R13 item 3，2026-11-27，REPORT-98994776 §3 R2）：Gemini 把长
+    // 文件名在 chip 里截成「前缀...后缀」，如 d3-attachment-chat-r2.txt →
+    // d3-attachm...nt-chat-r2。含 "..."（或单字省略号 "…"）的 token 里，前后缀
+    // 同时命中 stem 的头尾、且中间确实省掉一段，才算中；扩展名标签仍须在同
+    // 一文本里，同 stem 不同扩展不能冒充。短文件名走上面两条分支，不变。
+    if (!t.toLowerCase().includes(ext.toLowerCase())) return false;
+    const tokens = String(t).split(/\\s+/);
+    for (const raw of tokens) {
+      const token = raw.split("…").join("...");
+      const dots = token.indexOf("...");
+      if (dots < 0) continue;
+      const pre = token.slice(0, dots);
+      let post = token.slice(dots + 3);
+      if (post.toLowerCase().endsWith("." + ext.toLowerCase())) {
+        post = post.slice(0, post.length - ext.length - 1);
+      }
+      if (pre.length < 3 || post.length < 3) continue;
+      if (pre.length + post.length >= stem.length) continue;
+      if (stem.startsWith(pre) && stem.endsWith(post)) return true;
+    }
+    return false;
   };
 `;
 
@@ -341,7 +366,8 @@ const attachmentNameMatchJs = `
 // D3（2026-11-26，fix round 7，真机 REPORT-c7ec2e6f.md）：chip 文本含文件名
 // 但不含扩展名（"TXT\nd3-attachment TXTd3-attachment close d3-attachment"），
 // 所以 `text.includes("d3-attachment.txt")` 恒为 false、matched=[false]。
-// 见 `attachmentNameMatchJs`：全名不中时退到 stem + 扩展名标签。
+// 见 `attachmentNameMatchJs`：全名不中时退到 stem + 扩展名标签，长文件名
+// 再退到中间省略（前缀...后缀同时命中）。
 export const attachmentChipSelector = '.attachment-preview-wrapper, [class*="attachment-preview"], gem-attachment-chip, [class*="file-chip"]';
 export function buildAttachmentVerifyJs(fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());

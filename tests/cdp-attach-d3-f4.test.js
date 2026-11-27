@@ -221,6 +221,83 @@ test("D3 r7 gemini post-submit verify JS: user turn with a different file -> not
   assert.deepEqual(res.matched, [false]);
 });
 
+// D3 R13 item 3 (2026-11-27, live REPORT-98994776.md §3 R2): Gemini
+// middle-truncates a long filename in the chip — d3-attachment-chat-r2.txt
+// renders as "TXT\nd3-attachm...nt-chat-r2", so neither the full basename
+// nor the stem+extension-label path matches and the upload fails closed on
+// a file that really uploaded. The matcher now also accepts a "prefix...
+// suffix" token whose two halves both anchor to the stem's head and tail,
+// with the extension label still required in the same chip text.
+test("D3 r13 gemini verify JS: live long-filename chip text (middle ellipsis) -> present, matched", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment-chat-r2.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "TXT\nd3-attachm...nt-chat-r2" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+  assert.equal(res.chipCount, 1);
+});
+
+test("D3 r13 gemini verify JS: same stem, different extension label, truncated -> no match", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment-chat-r2.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "MD\nd3-attachm...nt-chat-r2" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false]);
+});
+
+test("D3 r13 gemini verify JS: truncated chip with the right prefix but a different suffix -> no match", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment-chat-r2.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "TXT\nd3-attachm...nt-chat-r9" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false]);
+});
+
+test("D3 r13 gemini verify JS: truncated token with anchors too short to trust -> no match", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment-chat-r2.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "TXT\nd3...r2" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false]);
+});
+
+test("D3 r13 gemini verify JS: short filename keeps its existing behavior (live R3 chip text)", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/ok.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "TXT ok" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+});
+
+test("D3 r13 gemini verify JS: truncated token still carrying its extension -> matched", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-attachment-chat-r2.txt"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "TXT\nd3-attachm...nt-chat-r2.txt" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+});
+
+test("D3 r13 gemini post-submit verify JS: user turn renders the truncated name -> matched", () => {
+  const js = geminiAdapter.buildAttachmentPostSubmitVerifyJs(["/tmp/d3-attachment-chat-r2.txt"]);
+  const res = runPageJs(js, makePostSubmitDocument({
+    userTurns: [makeElement({ text: "read the attached file\nTXT\nd3-attachm...nt-chat-r2" })],
+  }));
+  assert.deepEqual(res.matched, [true]);
+  assert.equal(res.userTurns, 1);
+});
+
 test("D3 gemini attachmentChipSelector no longer matches the attach button", () => {
   assert.ok(!geminiAdapter.attachmentChipSelector.includes('[data-testid*="attachment"]'),
     "the [data-testid*=attachment] arm could match the attach button itself");
