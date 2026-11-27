@@ -68,15 +68,37 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     // logged in — `oai-asli` is not the login carrier. Restoring every historical tab
     // on launch (one launch restored 19 tabs, 9 Gemini) can trigger Google `/sorry`.
     "--no-default-browser-check",
-    // F13 (2026-11-27, round 13): the four --disable-background-*
-    // / --disable-renderer-backgrounding switches were removed. They
-    // are non-default flags that mark the browser as automation-managed
-    // and diverge from an ordinary user profile, while buying nothing
-    // wfa needs: background-tab liveness is already handled by
-    // Target.activateTarget (D8, src/browser/driver.js), and a normal
-    // browser throttles background tabs — matching that behaviour is
-    // the point. If live verification shows background tabs going
-    // stale more often, restore them one at a time with evidence.
+    // R14 item 1 (2026-11-27, round 14, P1): the four anti-throttling
+    // switches below are REQUIRED, not optional. F13 (round 13) removed
+    // them on the premise that background-tab liveness is already handled
+    // by Target.activateTarget (D8) and that matching a normal browser's
+    // throttling behaviour is the point. Round-13 live verification
+    // (REPORT-a48b0b53.md) refuted that premise: a tab in the background
+    // stayed throttled and the submit never executed within the 60 s
+    // window (3x `send_unconfirmed`, `userTurns` stuck at 0, editor still
+    // holding the text), while the same tab activated to the foreground
+    // completed in 35.8 s. Activation is not visibility — the default
+    // `background` mode parks the window off-screen (-2000,-2000), so the
+    // tab is occluded and backgrounded, and no tab activation inside that
+    // window makes Chrome treat it as visible. Without these switches
+    // the default mode is intermittently unusable, so do NOT remove them
+    // again without live evidence that background submits still execute.
+    // Each switch covers a distinct throttling vector, so all four stay:
+    // - --disable-renderer-backgrounding: the background tab's renderer
+    //   process is not deprioritised/suspended, so its JS keeps running.
+    // - --disable-background-timer-throttling: timers in the background
+    //   tab fire on schedule (the submit flow and ACK polling depend on
+    //   timers); throttled timers are what swallowed the submit.
+    // - --disable-backgrounding-occluded-windows: the background-mode
+    //   window is off-screen, i.e. occluded by definition — without this
+    //   Chrome backgrounds the whole window and the tab with it.
+    // - --disable-background-networking: the provider page's network
+    //   (submit request, streaming answer) is not throttled/paused while
+    //   the tab is in the background.
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-background-networking",
     // Cloudflare fingerprints the automation switch itself: both headless and a
     // plain headful launch land on the interstitial. Keep it in every mode.
     "--disable-blink-features=AutomationControlled",

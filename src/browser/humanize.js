@@ -265,3 +265,137 @@ export async function evaluatePage(cdp, sessionId, params, sendOptions) {
   }
   return cdp.send("Runtime.evaluate", params, sessionId, sendOptions);
 }
+
+// R14 (2026-11-27): per-provider short-window operation-density cap
+// (requirements §三.5: "对单 provider 的短时间窗口操作密度做平滑上限
+// 保护").
+//
+// The pacer (src/browser/pacer.js) spaces individual operations by a
+// random 1–2 s / 4–6 s; this is the layer above it: a sliding-window
+// cap on how many operations one provider may see in a short window.
+// When the cap is hit the operation is *delayed*, never dropped or
+// failed — the wait is exactly the time until the oldest operation in
+// the window expires, plus a small random jitter, so a burst is spread
+// across the freed slots instead of sleeping one fixed lump. Each
+// provider keeps its own window, so one provider hitting its cap never
+// slows another.
+//
+// Defaults (10 ops / 10 s per provider) sit well above normal use — a
+// turn is a few operations spaced 1–2 s apart — so ordinary work is
+// never delayed; only a machine-speed burst trips the cap. Time,
+// sleep and randomness are injectable (`now`, `sleep`, `random`), so
+// tests drive a fake clock and never really wait. Callers must pass a
+// `sleep` that lets `now()` advance (a real timer does); a frozen
+// clock with a no-op sleep would wait forever, by design — the cap
+// never silently drops an operation.
+
+export const DEFAULT_DENSITY_LIMIT = {
+  windowMs: 10_000,
+  maxOps: 10,
+  jitterMs: 500,
+};
+
+export function normalizeDensityLimit(input = {}) {
+  const windowMs = Number.isFinite(input.windowMs)
+    ? Math.max(0, Math.floor(input.windowMs))
+    : DEFAULT_DENSITY_LIMIT.windowMs;
+  const maxOps = Number.isFinite(input.maxOps)
+    ? Math.max(0, Math.floor(input.maxOps))
+    : DEFAULT_DENSITY_LIMIT.maxOps;
+  const jitterMs = Number.isFinite(input.jitterMs)
+    ? Math.max(0, Math.floor(input.jitterMs))
+    : DEFAULT_DENSITY_LIMIT.jitterMs;
+  return { windowMs, maxOps, jitterMs };
+}
+
+// Pure core: how long to wait before admitting one more operation,
+// given the timestamps (ms) of recent operations for this provider.
+// Returns 0 when under the cap or when the limit is disabled
+// (windowMs/maxOps <= 0). The wait is the time until the oldest
+// in-window operation expires, plus jitter in [0, jitterMs) — the
+// minimal wait, spread, never a fixed lump sum.
+export function densityWaitMs(timestamps, nowMs, {
+  windowMs = DEFAULT_DENSITY_LIMIT.windowMs,
+  maxOps = DEFAULT_DENSITY_LIMIT.maxOps,
+  jitterMs = DEFAULT_DENSITY_LIMIT.jitterMs,
+  random = Math.random,
+} = {}) {
+  if (!(windowMs > 0) || !(maxOps > 0)) return 0;
+  const now = Number(nowMs);
+  if (!Number.isFinite(now)) return 0;
+  const cutoff = now - windowMs;
+  let oldest = Infinity;
+  let count = 0;
+  for (const ts of timestamps ?? []) {
+    if (typeof ts !== "number" || !Number.isFinite(ts)) continue;
+    if (ts <= cutoff) continue;
+    count += 1;
+    if (ts < oldest) oldest = ts;
+  }
+  if (count < maxOps) return 0;
+  const base = oldest + windowMs - now;
+  const jitter = jitterMs > 0 ? random() * jitterMs : 0;
+  return Math.max(0, base + jitter);
+}
+
+function normalizeProvider(provider) {
+  const key = typeof provider === "string" ? provider.trim() : "";
+  return key || "default";
+}
+
+// Per-provider density limiter. `acquire(provider)` resolves once the
+// operation may proceed: immediately under the cap, after a smoothed
+// wait over it. The operation is always admitted eventually —
+// `acquire` never throws for density reasons and never drops the call.
+export function createDensityLimiter({
+  windowMs,
+  maxOps,
+  jitterMs,
+  now = () => Date.now(),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  random = Math.random,
+} = {}) {
+  const limit = normalizeDensityLimit({ windowMs, maxOps, jitterMs });
+  const recentByProvider = new Map();
+  const disabled = !(limit.windowMs > 0) || !(limit.maxOps > 0);
+
+  function prune(key, nowMs) {
+    const list = recentByProvider.get(key);
+    if (!list) return [];
+    const cutoff = nowMs - limit.windowMs;
+    const kept = list.filter((ts) => ts > cutoff);
+    if (kept.length === 0) recentByProvider.delete(key);
+    else recentByProvider.set(key, kept);
+    return kept;
+  }
+
+  return {
+    limit: { ...limit },
+    async acquire(provider) {
+      const key = normalizeProvider(provider);
+      if (disabled) return { provider: key, waitedMs: 0, delayed: false };
+      let waitedMs = 0;
+      for (;;) {
+        const nowMs = now();
+        const recent = prune(key, nowMs);
+        const wait = densityWaitMs(recent, nowMs, { ...limit, random });
+        if (wait <= 0) {
+          recent.push(nowMs);
+          recentByProvider.set(key, recent);
+          return { provider: key, waitedMs, delayed: waitedMs > 0 };
+        }
+        await sleep(wait);
+        waitedMs += wait;
+      }
+    },
+    // Introspection for tests / diagnostics: in-window op count.
+    opCount(provider) {
+      if (disabled) return 0;
+      return prune(normalizeProvider(provider), now()).length;
+    },
+    reset(provider) {
+      if (provider === undefined) recentByProvider.clear();
+      else recentByProvider.delete(normalizeProvider(provider));
+    },
+  };
+}

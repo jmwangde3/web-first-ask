@@ -231,7 +231,14 @@ test("openTab and submitTurn: standard CDP protocol execution", async () => {
     },
   };
 
-  const tab = await openTab(mockCdp, "https://chatgpt.com/");
+  // Inject a non-Tokyo host timezone so the Asia/Tokyo override path is
+  // exercised regardless of the machine running the suite: without it
+  // the host timezone comes from Intl (the OS timezone), and on a host
+  // already set to Asia/Tokyo attachTab skips the override by design
+  // (F13, requirements §三.4), which made the assertion below fail.
+  const tab = await openTab(mockCdp, "https://chatgpt.com/", { hostTimezone: "America/New_York" });
+  assert.equal(tab.hostTimezone, "America/New_York");
+  assert.equal(tab.timezoneOverridden, true);
   assert.equal(tab.targetId, "target-123");
   assert.equal(tab.sessionId, "session-456");
 

@@ -331,6 +331,8 @@ export function buildDeleteConversationJs(targetUrl) {
   // 三方审核合并实现（Gemini + agy，2026-11-24）：
   // 1) 目标绑定：location.pathname 必须匹配 targetUrl 的 path，否则拒绝。
   // 2) 入口：侧边栏当前会话项（aria-current=page，唯一可见），回退精确 href。
+  //    菜单按钮只在当前会话项自己的容器内找（r14 item 2：容器内除本会话
+  //    外不得有其他 a[href^="/c/"]），不做跨会话的祖先子树横扫。
   // 3) 菜单项：限定在打开的菜单容器内，按首行文本匹配（菜单项带换行快捷键后缀）。
   // 4) 确认框：aria-modal=true 且非 floating/quick-chat，文本含 删除聊天/Delete chat。
   // 5) 验证：路由离开 / 侧边栏条目消失 / not found 文案。
@@ -371,15 +373,47 @@ export function buildDeleteConversationJs(targetUrl) {
     }, 10000);
     if (!link) return { success: false, reason: "current_session_link_not_found" };
     const menuBtn = await waitFor(() => {
-      let node = link.parentElement;
-      for (let depth = 0; depth < 6 && node; depth += 1) {
-        if (node.tagName === "NAV" || node.tagName === "BODY") break;
-        const btns = [...node.querySelectorAll('button[aria-label="聊天操作"], button[aria-label="Chat actions"]')].filter(isVisible);
-        if (btns.length === 1) return btns[0];
-        if (btns.length > 1) return null;
+      // Item-scoped lookup (r14 item 2): the old walk swept the whole subtree
+      // of each ancestor, so once it climbed past the current item's wrapper
+      // into a date-group / list container it could return a lone *visible*
+      // button belonging to another item (stale hover, active item, or a
+      // section-level menu) — btns.length === 1 gave it full confidence.
+      // Clicking that opened a menu with no delete item, hence
+      // delete_menu_item_not_found (and, worse, another item's menu could
+      // have deleted the wrong conversation). The item root is therefore
+      // the widest ancestor whose subtree holds no conversation link other
+      // than this one; buttons are searched only inside it, never in a
+      // multi-item container. Several visible buttons inside one item fall
+      // back to the one nearest the link (shortest DOM distance via their
+      // lowest common ancestor).
+      let itemRoot = null;
+      let node = link;
+      while (node && node.tagName !== "NAV" && node.tagName !== "BODY") {
+        const others = [...node.querySelectorAll('a[href^="/c/"]')].filter((a) => a !== link);
+        if (others.length > 0) break;
+        itemRoot = node;
         node = node.parentElement;
       }
-      return null;
+      if (!itemRoot) return null;
+      const btns = [...itemRoot.querySelectorAll('button[aria-label="聊天操作"], button[aria-label="Chat actions"]')].filter(isVisible);
+      if (btns.length === 0) return null;
+      if (btns.length === 1) return btns[0];
+      const depthOf = (el) => { let d = 0; let n = el; while (n) { d += 1; n = n.parentElement; } return d; };
+      const distance = (btn) => {
+        const chain = new Set();
+        let n = btn;
+        while (n) { chain.add(n); n = n.parentElement; }
+        let lca = link;
+        while (lca && !chain.has(lca)) lca = lca.parentElement;
+        return depthOf(btn) + depthOf(link) - 2 * (lca ? depthOf(lca) : 0);
+      };
+      let best = btns[0];
+      let bestDist = distance(best);
+      for (const b of btns.slice(1)) {
+        const d = distance(b);
+        if (d < bestDist) { best = b; bestDist = d; }
+      }
+      return best;
     }, 4000);
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
     menuBtn.click();

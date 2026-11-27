@@ -2,6 +2,7 @@
 import { WfaError } from "../errors.js";
 import { createAliveStallPolicy, DEFAULT_CONTINUED_WAIT_BUDGET_MS } from "../stall-alive.js";
 import {
+  createDensityLimiter,
   dispatchTrustedClick,
   evaluatePage,
   randomApproachStart,
@@ -11,6 +12,17 @@ import {
   TARGET_TIMEZONE,
   typeHumanizedKeys,
 } from "./humanize.js";
+
+// R14 item 5 (2026-11-27): per-provider operation-density upper-limit
+// protection (requirements §三.5). One shared limiter for the driver:
+// a submit is the highest-risk operation (a burst of submits is the
+// high-density pulse the anti-risk-control rule forbids), so submitTurn
+// acquires one slot per provider before touching the page. Default limit
+// (10 ops / 10 s per provider) is far above the normal pace (one submit
+// per 20–90 s turn), so ordinary submits are never delayed; only a
+// pathological burst is smoothed. Injectable per call via the
+// `densityLimiter` option (tests inject a low-threshold limiter).
+const sharedDensityLimiter = createDensityLimiter();
 
 function buildEvidence(state, lastProgressAgoMs) {
   return {
@@ -997,7 +1009,16 @@ export async function submitTurn(cdp, sessionId, adapter, {
   // restores the straight F13 move. Kill-switch:
   // WFA_MOUSE_TRAJECTORY=direct, or pass mouseTrajectory explicitly.
   mouseTrajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier",
+  // R14 item 5: per-provider density limiter (requirements §三.5).
+  // Injectable so tests can use a low threshold + fake clock.
+  densityLimiter = sharedDensityLimiter,
 } = {}) {
+  // R14 item 5: gate the submit on the per-provider density limiter
+  // before any page interaction. A submit is the operation that must
+  // never fire as a high-density pulse; the limiter only delays when
+  // the provider's short-window op count is over the cap, never drops
+  // the submit and never throws.
+  const density = await densityLimiter.acquire(adapter?.id ?? "unknown");
   // Post-submit ACK, via the adapter's page-state read when it has one.
   // Adapters without buildReadStateJs (e.g. test legacy adapters) cannot
   // be verified: submitTurn keeps the old return-on-dispatch behaviour

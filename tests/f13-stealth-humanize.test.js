@@ -19,15 +19,17 @@ import {
 import { runCdpCleanup } from "../src/engines/cdp-cleanup.js";
 
 // --- Chrome launch flags ---
+// R14 item 1 (2026-11-27, round 14): the four background anti-throttling
+// switches are restored — round-13 live verification showed removing them
+// lets Chrome throttle background tabs and swallow submits, so they are
+// required in every mode. Their presence is asserted in
+// tests/r14-item1-background-throttling.test.js; only --restore-last-session
+// (D10) stays absent here.
 
-test("F13 launch: background automation flags are gone, kept switches stay", () => {
+test("F13 launch: --restore-last-session gone, kept switches stay", () => {
   for (const mode of ["background", "visible", "headless", "headful"]) {
     const args = buildChromeArgs({ userDataDir: "/tmp/profile", mode });
     for (const flag of [
-      "--disable-background-networking",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
       "--restore-last-session",
     ]) {
       assert.ok(!args.includes(flag), `${mode} must not include ${flag}`);

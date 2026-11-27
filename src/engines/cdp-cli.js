@@ -1274,6 +1274,15 @@ async function handleAsk(argv, deps) {
     ...(repoFallback ? { repoFallback } : {}),
     ...(codeTask ? { codeTask } : {}),
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
+    // Round 14, item 3: the engine (round 13, item 4) records the Gemini
+    // mode on the turn as a string ("task"/"chat"), but this reassembly
+    // copied only evidence/sendCommittedAt, so the CLI JSON top level
+    // lost it. Copy it the same conditional-spread way as
+    // sendCommittedAt: only when the turn actually carries a valid
+    // mode — never emit null for turns that carry none (non-Gemini
+    // turns). Note turn.geminiMode is the mode string; the object form
+    // lives only inside evidence.geminiMode and is left untouched.
+    ...(turn.geminiMode === "chat" || turn.geminiMode === "task" ? { geminiMode: turn.geminiMode } : {}),
     elapsedMs,
   };
 
