@@ -319,3 +319,29 @@ test("F7 cleanup: a failed delete is reported as partial and the pre-existing se
     assert.equal((await listCreatedConversations(home, "chatgpt", "partial")).length, 1);
   });
 });
+
+// R21 item 2 (coordinator integration): the bulk cleanup path used to drop
+// the delete outcome's diagnostics, so a bulk failure was unlocatable even
+// though the one-off path (r18) already passed them through. Diagnostics
+// must ride along in both the failed entry and the onResult entry, and only
+// when present.
+test("R21 bulk cleanup passes delete diagnostics through on failed entries", async () => {
+  await withHome(async (home) => {
+    await saveSession(home, "chatgpt", "diag", {
+      conversationUrl: CHATGPT_URL,
+      turnCount: 1,
+      createdByRun: true,
+      createdRunId: "run-d",
+    });
+    const diag = { detail: "按钮已点击但无可见菜单", visibilityState: "hidden", hasFocus: false };
+    const seen = [];
+    const result = await cleanupCreatedConversations(home, "chatgpt", "diag", {
+      runId: "run-d",
+      deleteConversation: async () => ({ success: false, reason: "delete_menu_not_opened", diagnostics: diag }),
+      onResult: async (entry) => { seen.push(entry); },
+    });
+    assert.equal(result.status, "partial");
+    assert.deepEqual(result.failed, [{ conversationUrl: CHATGPT_URL, reason: "delete_menu_not_opened", diagnostics: diag }]);
+    assert.deepEqual(seen, [{ conversationUrl: CHATGPT_URL, status: "failed", reason: "delete_menu_not_opened", diagnostics: diag }]);
+  });
+});

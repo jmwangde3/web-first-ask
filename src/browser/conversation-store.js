@@ -471,9 +471,18 @@ export async function cleanupCreatedConversations(home, provider, conversationId
     } else {
       const reason = outcome?.reason || "delete_failed";
       await markDeleted(home, provider, conversationId, url, "failed").catch(() => {});
-      result.failed.push({ conversationUrl: url, reason });
+      // R21 item 2 (coordinator integration): the delete outcome may carry
+      // diagnostics (r18 passthrough, r21 tab state); the bulk path used to
+      // drop them, so a bulk cleanup failure was unlocatable from its
+      // output. Pass them through only when present — no new key when
+      // absent (the existing partial test asserts the bare shape).
+      const diagnostics = outcome?.diagnostics;
+      const failedEntry = { conversationUrl: url, reason };
+      if (diagnostics) failedEntry.diagnostics = diagnostics;
+      result.failed.push(failedEntry);
       entry.status = "failed";
       entry.reason = reason;
+      if (diagnostics) entry.diagnostics = diagnostics;
     }
     if (typeof onResult === "function") {
       try { await onResult(entry); } catch {}

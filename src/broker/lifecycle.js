@@ -80,12 +80,21 @@ export async function isInstanceAlive(record) {
   if (!record || !pidAlive(record.pid) || record.host !== "127.0.0.1" ||
       !Number.isInteger(record.port) || record.port < 1 || record.port > 65535 ||
       typeof record.token !== "string") return false;
-  for (const timeoutMs of [300, 600]) {
+  // R21 item 3: the probe used to declare a live broker dead after two
+  // short /status attempts (300 ms + 600 ms). Under full-suite parallel
+  // load a loopback /status round trip was observed at 900-1210 ms and
+  // twice exceeded the whole 900 ms budget, so discoverBroker returned
+  // null and the next request() threw INVALID_ARGUMENT (client.js:382)
+  // for a broker that was alive and listening. A pid that is alive but
+  // slow to answer is starting up or loaded, not dead — the dead-pid
+  // case already returns false immediately above — so give the probe a
+  // 1 s + 2 s budget before declaring the instance dead.
+  for (const timeoutMs of [1000, 2000]) {
     try {
       const result = await fetchStatusOnce(record, timeoutMs);
       return result.ok;
     } catch {
-      if (timeoutMs === 600 || !pidAlive(record.pid)) return false;
+      if (timeoutMs === 2000 || !pidAlive(record.pid)) return false;
     }
   }
   return false;

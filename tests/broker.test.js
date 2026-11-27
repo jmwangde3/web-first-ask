@@ -399,12 +399,15 @@ test("isInstanceAlive retries once after single fetch timeout and returns true",
       return;
     }
     if (hits === 1) {
+      // R21: first attempt budget is now 1000 ms, so the delay must
+      // exceed it to still exercise the retry path (was 450 ms against
+      // the old 300 ms budget).
       setTimeout(() => {
         if (!res.writableEnded) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ instanceId: "retry-inst", pid: process.pid }));
         }
-      }, 450);
+      }, 1200);
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });

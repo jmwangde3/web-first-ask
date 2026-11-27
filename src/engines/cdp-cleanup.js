@@ -107,14 +107,37 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         }, tab.sessionId);
         return evalResult?.result?.value;
       };
-      const failResult = (value) => ({
-        success: false,
-        reason: value?.reason || "delete_eval_failed",
+      // R21 item 2 — foreground-hypothesis tab state (visibilityState /
+      // hasFocus) as reported by phase 1. Only real (string / boolean)
+      // values are kept: the adapter reports null when the page has no
+      // such API, and nulls must not mint a diagnostics object on
+      // failures that never had tab state.
+      const pickTabState = (value) => {
+        if (!value || typeof value !== "object") return null;
+        const out = {};
+        if (typeof value.visibilityState === "string") out.visibilityState = value.visibilityState;
+        if (typeof value.hasFocus === "boolean") out.hasFocus = value.hasFocus;
+        return Object.keys(out).length ? out : null;
+      };
+      // Captured from phase 1 (set below); failResult reuses it for
+      // phase-2 failures, which carry no tab state of their own.
+      let phase1TabState = null;
+      const failResult = (value) => {
         // Round 18, item 1: the adapter's delete diagnostics (button info,
         // visible menu item texts) pass through so the failure is locatable
         // from the cleanup output instead of only the reason code.
-        ...(value?.diagnostics ? { diagnostics: value.diagnostics } : {}),
-      });
+        // R21 item 2: the phase-1 tab state merges into the same
+        // diagnostics object — a value's own tab state wins, otherwise the
+        // phase-1 capture is reused (so delete_menu_not_opened from phase
+        // 2 still carries the pre-click tab state).
+        const tabState = pickTabState(value) || phase1TabState;
+        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}) };
+        return {
+          success: false,
+          reason: value?.reason || "delete_eval_failed",
+          ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
+        };
+      };
       const runLegacy = async () => {
         if (!legacyScript) return { success: false, reason: "adapter_delete_not_supported" };
         const value = await evalJs(legacyScript);
@@ -132,6 +155,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         } catch {
           phase1 = null;
         }
+        // R21 item 2: capture the pre-click tab state before anything
+        // else can overwrite it; failResult merges it into every
+        // failure below.
+        phase1TabState = pickTabState(phase1);
         if (phase1 && phase1.success === false) {
           // The button/link lookup failed with a reason: the legacy path
           // runs the same lookup and would fail identically, so return
@@ -149,6 +176,21 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
           const point = randomPointInRect(phase1.rect, random);
           if (point) {
             const trajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier";
+            // R21 item 2 — activate the delete tab to the foreground
+            // before the trusted click, once. del never activated the tab
+            // and openTab creates it in the background, so the click
+            // landed on a background tab in one-off runs while fan-out
+            // tabs happened to be foreground — the prime suspect for the
+            // r20 one-off/fan-out split. Same best-effort shape as the
+            // driver.js call sites (try { activate } catch {}): a failed
+            // activation is never a delete failure, so it is swallowed and
+            // the click still goes ahead. A driver without activateTab
+            // (older mocks) simply skips it.
+            if (typeof driver?.activateTab === "function" && tab?.targetId) {
+              try {
+                await driver.activateTab(cdp, tab.targetId);
+              } catch {}
+            }
             try {
               await driver.dispatchTrustedClick(cdp, tab.sessionId, point, {
                 from: trajectory === "bezier" ? randomApproachStart(point, random) : null,
@@ -172,7 +214,14 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               phase2 = await evalJs(adapter.buildDeleteMenuPollJs(conversationUrl, phase1.preClickMenuToken, phase1.menuButton));
             } catch (error) {
               stats.deletes += 1;
-              return { success: false, reason: error?.message || String(error) };
+              // R21 item 2: the pre-click tab state rides along so a
+              // phase-2 evaluate failure is still diagnosable for the
+              // foreground hypothesis; the reason is unchanged.
+              return {
+                success: false,
+                reason: error?.message || String(error),
+                ...(phase1TabState ? { diagnostics: { ...phase1TabState } } : {}),
+              };
             }
             stats.deletes += 1;
             return phase2?.success ? { success: true } : failResult(phase2);

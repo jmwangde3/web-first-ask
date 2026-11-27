@@ -200,9 +200,13 @@ ${attachmentNameMatchJs}
 }
 
 // D3 提交后确认（2026-11-26）：与 gemini.js 同形——提交后 composer chip 已
-// 消失，文件名必须在最新一条 user turn（article[data-message-author-role="user"]）
-// 里复核。提交前 verify 通过、提交后附件被丢的形态，在 ChatGPT 历史上同样
+// 消失，文件名必须在最新一条 user turn 里复核。提交前 verify 通过、提交后附件被丢的形态，在 ChatGPT 历史上同样
 // 出现过（"No file is attached"），因此同一确认也适用于 ChatGPT。
+// R21 item 1 — user turn 容器已变：第 20 轮真机（目标 a9fae08）探针证实 ChatGPT
+// 会话 DOM 里用户消息是 `div.group/user-message`，页面 0 个 <article>；
+// article-only 计数返回 userTurns=0，报 user_turn_not_rendered，R20 的省略
+// 容忍匹配根本没机会跑。类名含斜杠，须用属性 token 选择器
+// ([class~=...]) 而非 class 选择器；article 保留作旧 DOM 回退。
 // R20 item 1：匹配改用与提交前 chip 校验共用的 `nameMatches`
 // （`attachmentNameMatchJs`，省略容忍）——裸 `text.includes(全名)` 在渲染后
 // 的 user turn 里对中间省略的长文件名恒为 false，是第 19 轮
@@ -214,7 +218,15 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
   return `(() => {
   const bases = ${JSON.stringify(bases)};
-  const turns = [...document.querySelectorAll('article[data-message-author-role="user"]')];
+  // R21 item 1: new DOM first (div.group/user-message, R20 live target
+  // a9fae08 — page had ZERO <article> elements), article kept as the
+  // legacy-DOM fallback. Matching logic (R20 ellipsis-tolerant
+  // nameMatches) and text reading (innerText/textContent + aria-label/
+  // title) are unchanged; only turn counting / latest-turn selection moved.
+  let turns = [...document.querySelectorAll('div[class~="group/user-message"]')];
+  if (!turns.length) {
+    turns = [...document.querySelectorAll('article[data-message-author-role="user"]')];
+  }
   const latest = turns[turns.length - 1] || null;
   const textOf = (el) => {
     if (!el) return "";
@@ -304,6 +316,34 @@ const ANSWER_BODY_READER_JS = String.raw`  const getAnswerBody = (container) => 
     return clone;
   };`;
 
+// R21 item 1 — assistant 容器类名尚未经真机确认：第 20 轮探针（目标 a9fae08）
+// 只捕获了用户容器 `div.group/user-message`，assistant 容器没有被捕获；
+// 不要把猜测的 class（如 `div.group/assistant-message`）硬编进产品代码。
+// 下面是 buildAnswerTextJs 与 buildReadStateJs 共用的最后兜底（不要各写一份
+// 会漂移的副本）：当 h4 与 article 都没解析出任何 assistant 容器时，取最后
+// 一条 user-message div 之后、最后一个非 user 且有文本的兄弟块作答案体。
+// 它只能把日期分隔、横幅等非消息 chrome 误认成答案，所以只在没有真实容器
+// 时运行；下一轮验证者抓到真实 assistant class 后，须用选择器替换这段启发式。
+function assistantSiblingFallbackJs(target) {
+  return `  if (!${target}) {
+    const userBlocks = [...document.querySelectorAll('div[class~="group/user-message"]')];
+    const lastUser = userBlocks[userBlocks.length - 1];
+    const parent = lastUser && lastUser.parentElement;
+    if (parent && parent.children) {
+      const sibs = [...parent.children];
+      const idx = sibs.indexOf(lastUser);
+      if (idx >= 0) {
+        const after = sibs.slice(idx + 1).filter((el) => {
+          if (!el || userBlocks.includes(el)) return false;
+          return String((el.innerText || el.textContent) || "").trim().length > 0;
+        });
+        const lastAfter = after[after.length - 1];
+        if (lastAfter) ${target} = typeof lastAfter.cloneNode === "function" ? getAnswerBody(lastAfter) : lastAfter;
+      }
+    }
+  }`;
+}
+
 export function buildAnswerTextJs() {
   return `(() => {
   const hs = [...document.querySelectorAll("h4")].filter((h) => {
@@ -328,6 +368,9 @@ ${ANSWER_BODY_READER_JS}
     const fb = lastH.nextElementSibling;
     body = typeof fb.cloneNode === "function" ? getAnswerBody(fb) : fb;
   }
+  // R21 item 1: assistant class unconfirmed (see assistantSiblingFallbackJs
+  // header) — last resort only, after the T1 fallback above.
+${assistantSiblingFallbackJs("body")}
   return body ? String((body.innerText || body.textContent) || "").trim() : "";
 })()`;
 }
@@ -340,6 +383,11 @@ export function buildReadStateJs() {
     return /(说\\s*[:：]|said\\s*[:：]?)\\s*$/i.test(t) && /^(你|You)/i.test(t);
   });
   let userTurns = userHs.length;
+  // R21 item 1: h4 优先的顺序不变；h4 为 0 时先数新 DOM 的
+  // div.group/user-message（R20 live, target a9fae08），再回退旧 DOM 的 article。
+  if (userTurns === 0) {
+    userTurns = document.querySelectorAll('div[class~="group/user-message"]').length;
+  }
   if (userTurns === 0) {
     userTurns = document.querySelectorAll('article[data-message-author-role="user"]').length;
   }
@@ -351,6 +399,28 @@ export function buildReadStateJs() {
   let answerTurns = assistantHs.length;
   if (answerTurns === 0) {
     answerTurns = document.querySelectorAll('article[data-message-author-role="assistant"]').length;
+  }
+  // R21 item 1: assistant 容器类名尚未经真机确认（见 assistantSiblingFallbackJs
+  // 注释），h4 与 article 都为 0 时的最后兜底——统计每条 user-message div 之后
+  // 的非 user、非空文本兄弟块（去重后计数）。它可能把日期分隔、横幅等非消息
+  // chrome 多算成一轮，所以只在两路选择器都为 0 时运行；下一轮验证者抓到
+  // 真实 assistant class 后须用选择器替换这段启发式。
+  if (answerTurns === 0) {
+    const userBlocks = [...document.querySelectorAll('div[class~="group/user-message"]')];
+    const seen = new Set();
+    for (const ub of userBlocks) {
+      const parent = ub.parentElement;
+      if (!parent || !parent.children) continue;
+      const sibs = [...parent.children];
+      const idx = sibs.indexOf(ub);
+      if (idx < 0) continue;
+      for (const sib of sibs.slice(idx + 1)) {
+        if (userBlocks.includes(sib)) continue;
+        if (!String((sib.innerText || sib.textContent) || "").trim()) continue;
+        seen.add(sib);
+      }
+    }
+    answerTurns = seen.size;
   }
 
   // 真机核实（2026-11-24）：DOM innerText 不包含代码围栏, 导致 native CDP
@@ -399,6 +469,9 @@ ${ANSWER_BODY_READER_JS}
     const fb = lastH.nextElementSibling;
     answerBody = typeof fb.cloneNode === "function" ? getAnswerBody(fb) : fb;
   }
+  // R21 item 1: assistant class unconfirmed (see assistantSiblingFallbackJs
+  // header) — last resort only, after the T1 fallback above.
+${assistantSiblingFallbackJs("answerBody")}
   // Text remains available for progress observation; waitForCompletion still requires the action-bar signal.
   if (answerBody) answerText = withCodeFences(answerBody);
 
@@ -497,6 +570,8 @@ ${ANSWER_BODY_READER_JS}
 //   阶段一 buildDeleteMenuButtonJs: 只找菜单按钮 (与旧单次 evaluate 完全
 //   同一套查找: 容器、标签、hover 兜底、fail-closed 护栏), 返回其 rect 与
 //   按钮信息, 绝不在这里点按钮; 同时给点击前已可见的菜单打上当轮 token.
+//   R21 item 2: 阶段一同时返回点击前标签页的 visibilityState / hasFocus
+//   (前台假说诊断, 供 del 透传到 cleanup 输出).
 //   阶段二 buildDeleteMenuPollJs: 从“轮询可见菜单”开始的旧逻辑原样保留
 //   (r18 的 5 秒轮询、错误区分、delete_menu_item_not_found 附项列表、点删
 //   除项、确认框、验证), 只去掉找按钮与点按钮的部分; 菜单内项目与确认按钮
@@ -831,6 +906,22 @@ export function buildDeleteMenuButtonJs(targetUrl) {
   };
   const label = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
   const firstLine = (el) => label(el).split(String.fromCharCode(10))[0].trim();
+  // R21 item 2 — foreground-hypothesis diagnostics: record the tab state
+  // BEFORE the trusted click (phase 1 runs before del activates the tab),
+  // so the next live verification can tell "tab was hidden / unfocused"
+  // from "tab was foreground and still failed". Defensive reads: a page
+  // without these APIs reports null instead of throwing.
+  const tabVisibilityState = (typeof document !== "undefined" && typeof document.visibilityState === "string")
+    ? document.visibilityState
+    : null;
+  let tabHasFocus = null;
+  try {
+    tabHasFocus = (typeof document !== "undefined" && typeof document.hasFocus === "function")
+      ? document.hasFocus()
+      : null;
+  } catch (e) {
+    tabHasFocus = null;
+  }
   try {
   ${deleteMenuButtonLookupHeadJs(targetUrl)}
   ${deleteMenuButtonLookupBodyJs()}
@@ -850,9 +941,12 @@ export function buildDeleteMenuButtonJs(targetUrl) {
         text: firstLine(menuBtn),
       },
       preClickMenuToken,
+      // R21 item 2: pre-click tab state (see the reads above the try).
+      visibilityState: tabVisibilityState,
+      hasFocus: tabHasFocus,
     };
   } catch (err) {
-    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), visibilityState: tabVisibilityState, hasFocus: tabHasFocus };
   }
 })()`;
 }
