@@ -10,7 +10,7 @@ import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import { WfaError } from "../errors.js";
 import { sha256, sleep as defaultSleep, uuid } from "../util.js";
-import { archiveRepository, createGitBundle } from "../repository-archive.js";
+import { archiveRepository, createGitBundle, createTextBundle } from "../repository-archive.js";
 import * as defaultConversationStore from "../browser/conversation-store.js";
 import { DEFAULT_MIN_INTERVAL_MS, enforceCooldown, recordLastTurn } from "../browser/cooldown.js";
 import { acquireTurnLock } from "../broker/turn-lock.js";
@@ -72,11 +72,11 @@ export function resolveGeminiMode(provider, value) {
 // (createGitBundle: `git bundle create --all`), not the tracked-sources zip:
 // a provider with git clones the bundle and verifies in the clone.
 // The zip survives as the per-provider default where a bundle cannot be
-// read (Gemini Chat has no git; Claude has no verified git capability),
-// as the fallback when bundle creation fails, and — round 16 item 2 —
-// as the ChatGPT default, where the web uploader rejects the .bundle
-// extension at attach even though the sandbox could read one; plus the
-// explicit --code-task-format zip opt-out.
+// read (Gemini Chat has no git; Claude has no verified git capability)
+// and as the fallback when bundle creation fails; round 17 adds the
+// single concatenated text file as the ChatGPT default, where the web
+// uploader rejects both .bundle and .zip at attach — plus the explicit
+// --code-task-format text opt-out for any provider.
 //
 // --code-task auto-packages the working tree and appends verification
 // instructions scoped by what the chosen provider can actually run
@@ -97,22 +97,24 @@ export function resolveGeminiMode(provider, value) {
 // ---------------------------------------------------------------------------
 
 // Round 15, item 4 — which package --code-task ships. An explicit
-// --code-task-format bundle|zip always wins. Otherwise the default follows
-// what the provider's sandbox can actually read: ChatGPT builds a clone
-// from a git bundle, Gemini Task has git, but Gemini Chat has no git and
-// Claude has no verified git capability, so those two keep the
-// tracked-sources zip they can read.
+// --code-task-format bundle|zip|text always wins. Otherwise the default follows
+// what the provider's page can actually receive and its sandbox can read:
+// ChatGPT gets the concatenated text file (round 17 — live verification
+// 2026-11-28, REPORT-4f8f8db5.md, showed the web uploader rejects BOTH
+// .bundle and .zip at attach, 2/2 each, while .txt attaches fine in D3),
+// Gemini Task keeps the live-verified git bundle, and Gemini Chat and
+// Claude keep the tracked-sources zip they can read.
 export function resolveCodeTaskFormat({ provider, geminiMode = "task", format = null } = {}) {
   if (format !== undefined && format !== null && String(format).trim() !== "") {
     const normalized = String(format).trim().toLowerCase();
-    if (normalized !== "bundle" && normalized !== "zip") {
-      throw new WfaError("INVALID_ARGUMENT", `Invalid --code-task-format: ${format}. Must be bundle or zip.`);
+    if (normalized !== "bundle" && normalized !== "zip" && normalized !== "text") {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid --code-task-format: ${format}. Must be bundle, zip, or text.`);
     }
     return normalized;
   }
   const normalizedProvider = String(provider ?? "").toLowerCase();
   const mode = normalizeGeminiMode(geminiMode);
-  if (normalizedProvider === "chatgpt") return "bundle";
+  if (normalizedProvider === "chatgpt") return "text";
   if (normalizedProvider === "gemini" && mode === "task") return "bundle";
   return "zip";
 }
@@ -122,54 +124,24 @@ export function resolveCodeTaskFormat({ provider, geminiMode = "task", format = 
 // and appends buildCodeTaskInstructions to the prompt. Bundle first: when
 // bundle creation fails (no git binary, no commits, oversize) the
 // tracked-sources zip is used instead — never silently, the reason travels
-// in `warnings` and `fallback`. If the zip also fails (e.g. not a Git tree
-// at all) its error propagates unchanged.
+// in `warnings` and `fallback`. The text bundle degrades the same way
+// (text -> zip). If the zip also fails (e.g. not a Git tree at all) its
+// error propagates unchanged.
 //
-// Round 16, item 2 — the same degrade, for a different failure: on
-// ChatGPT the bundle is not even deliverable. Live verification
-// 2026-11-28 (REPORT-e586357d.md) had the .bundle attach fail 2/2 with
-// ATTACH_UPLOAD_FAILED — DOM.setFileInputFiles found the input
-// (setterInputFound=true) but the page consumed the file and dropped it
-// without rendering a composer-attachment chip (chipCount=0), while the
-// same input attaches .txt fine (round-15 item 1, 3/3) and Gemini clones
-// the same bundle. The gate is ChatGPT's own file-type check on the
-// extension (.bundle is not among the "common extensions for text files,
-// spreadsheets, presentations, and documents"): not the input's accept
-// attribute — the document input carries none, and DOM.setFileInputFiles
-// writes File objects straight onto the input, bypassing the picker the
-// accept filter serves — and not size (1.2 MB << the 512 MB per-file
-// limit). The failure is deterministic, so a reactive retry at attach
-// time would burn a doomed ~9.5 s attach on every ChatGPT run (and would
-// need the fallback zip carried through the broker turn plus a prompt
-// rewrite in the engine); the degrade is therefore applied here, where
-// the format is chosen, on the known attach evidence, in the same
-// warnings/fallback shape. It applies to the DEFAULT only: an explicit
-// --code-task-format bundle is still respected (and will fail at attach
-// the same way), and Gemini Task keeps its live-verified bundle default.
-export async function prepareCodeTask({ workspace, prompt = "", requestId = null, provider = null, geminiMode = "task", format = null, buildArchive = archiveRepository, buildBundle = createGitBundle } = {}) {
+// Round 17, item 1 — the round-16 ChatGPT bundle -> zip pre-degrade is
+// gone: the ChatGPT default is now the text bundle itself, because live
+// verification 2026-11-28 (REPORT-4f8f8db5.md) showed the .zip attach
+// fail 2/2 with ATTACH_UPLOAD_FAILED just like .bundle did — the
+// uploader's file-type gate rejects archives, not one extension. The
+// degrade chain keeps its general shape (bundle -> zip on creation
+// failure, text -> zip on creation failure) so no failure is ever
+// silent. An explicit --code-task-format bundle|zip on ChatGPT is still
+// respected as-is (and will fail at attach the same way); Gemini Task
+// keeps its live-verified bundle default.
+export async function prepareCodeTask({ workspace, prompt = "", requestId = null, provider = null, geminiMode = "task", format = null, buildArchive = archiveRepository, buildBundle = createGitBundle, buildText = createTextBundle } = {}) {
   const workspaceRoot = path.resolve(workspace || process.cwd());
   const outDir = path.join(workspaceRoot, ".wfa");
   const effectiveFormat = resolveCodeTaskFormat({ provider, geminiMode, format });
-  const explicitFormat = format !== undefined && format !== null && String(format).trim() !== "";
-  const normalizedProvider = String(provider ?? "").toLowerCase();
-  if (normalizedProvider === "chatgpt" && !explicitFormat && effectiveFormat === "bundle") {
-    const reason = "ChatGPT rejects .bundle attachments (live verification 2026-11-28: ATTACH_UPLOAD_FAILED 2/2, setter found the input but no composer-attachment chip appeared)";
-    const warning = `ChatGPT cannot attach .bundle files (${reason}); falling back to the tracked-sources zip.`;
-    const archive = await buildArchive({
-      cwd: workspaceRoot,
-      prompt,
-      requestId,
-      outDir,
-    });
-    return {
-      archiveFile: archive.file,
-      archiveName: path.basename(archive.file),
-      stats: archive.stats,
-      format: "zip",
-      warnings: [warning],
-      fallback: { from: "bundle", reason },
-    };
-  }
   if (effectiveFormat === "zip") {
     const archive = await buildArchive({
       cwd: workspaceRoot,
@@ -185,6 +157,44 @@ export async function prepareCodeTask({ workspace, prompt = "", requestId = null
       fallback: null,
       warnings: [],
     };
+  }
+  if (effectiveFormat === "text") {
+    try {
+      const textBundle = await buildText({
+        cwd: workspaceRoot,
+        prompt,
+        requestId,
+        outDir,
+      });
+      return {
+        archiveFile: textBundle.file,
+        archiveName: path.basename(textBundle.file),
+        stats: textBundle.stats,
+        format: "text",
+        head: textBundle.head,
+        branch: textBundle.branch,
+        dirty: textBundle.dirty,
+        warnings: textBundle.warnings ?? [],
+        fallback: null,
+      };
+    } catch (error) {
+      const reason = error?.message || String(error);
+      const warning = `text bundle failed (${reason}); falling back to the tracked-sources zip.`;
+      const archive = await buildArchive({
+        cwd: workspaceRoot,
+        prompt,
+        requestId,
+        outDir,
+      });
+      return {
+        archiveFile: archive.file,
+        archiveName: path.basename(archive.file),
+        stats: archive.stats,
+        format: "zip",
+        warnings: [warning],
+        fallback: { from: "text", reason },
+      };
+    }
   }
   try {
     const bundle = await buildBundle({ cwd: workspaceRoot, outDir, requestId });
@@ -230,7 +240,10 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
   const mode = normalizeGeminiMode(geminiMode);
   // Explicit format wins; otherwise the extension decides, so callers that
   // only pass archiveName (e.g. the round-12 tests with "repo.zip") keep
-  // the exact zip wording they already assert.
+  // the exact zip wording they already assert. A .txt attachment is the
+  // round-17 text bundle, never a git bundle: isBundle must not match it.
+  const isText = String(format ?? "").toLowerCase() === "text" ||
+    String(archiveName).toLowerCase().endsWith(".txt");
   const isBundle = String(format ?? "").toLowerCase() === "bundle" ||
     String(archiveName).toLowerCase().endsWith(".bundle");
   const zipLine = `The attached file ${archiveName} is a zip of this repository's tracked sources (paths inside are repository-relative). Extract it and read the files you need from there. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the archive, name that exact path instead of guessing what it contains.`;
@@ -239,8 +252,9 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
     head ? `commit ${String(head).slice(0, 12)}` : null,
   ].filter(Boolean).join(" at ");
   const bundleLine = `The attached file ${archiveName} is a git bundle of this repository${refText ? ` (${refText})` : ""}. Create a clone from it with \`git clone ${archiveName} repo\` and read the files you need from the clone. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the clone, name that exact path instead of guessing what it contains.${dirty ? ` Note: the working tree had uncommitted changes when the bundle was created, so they are NOT in the bundle — the clone reflects the committed state${head ? ` at ${String(head).slice(0, 12)}` : ""} only.` : ""}`;
-  const archiveLine = isBundle ? bundleLine : zipLine;
-  const sourceNoun = isBundle ? "the cloned sources" : "the extracted sources";
+  const textLine = `The attached file ${archiveName} is a single text file concatenating this repository's tracked sources${refText ? ` (${refText})` : ""}. Each file starts with a header line of the form "===== <path> ====="; split the file on those header lines to recover the individual files (write them out under their paths) and read the ones you need from there. There is no repository to clone and nothing to unzip. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the text file, name that exact path instead of guessing what it contains.${dirty ? ` Note: the working tree had uncommitted changes when the text file was created, so the recovered files may differ from the committed state${head ? ` at ${String(head).slice(0, 12)}` : ""}.` : ""}`;
+  const archiveLine = isBundle ? bundleLine : isText ? textLine : zipLine;
+  const sourceNoun = isBundle ? "the cloned sources" : isText ? "the sources recovered from the text file" : "the extracted sources";
   if (normalizedProvider === "chatgpt") {
     return [
       "CODE TASK — VERIFICATION (you CAN verify):",

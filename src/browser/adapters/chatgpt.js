@@ -408,6 +408,11 @@ export function buildDeleteConversationJs(targetUrl) {
       // still reports delete_menu_item_not_found, suspect (b) next and
       // capture the live menu DOM (roles/texts/visibility after the
       // click) before changing anything else.
+      // r17 item 2 — (b) is now CONFIRMED by the live menu DOM captured
+      // in REPORT-4f8f8db5.md §4 (see the menu-item lookup below): the
+      // items are <button>s, not [role="menuitem"], so that lookup never
+      // matched. The (a) button-side hardening above is kept as-is; only
+      // the item lookup changed.
       // The r14 container test also has a latent hole it never hit live:
       // in a flat DOM (links as direct children of one multi-link list,
       // buttons as their siblings) the item root collapses to the link
@@ -503,18 +508,40 @@ export function buildDeleteConversationJs(targetUrl) {
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
     menuBtn.click();
     const deleteItem = await waitFor(() => {
-      const menus = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper], [data-state="open"]')].filter(isVisible);
-      const pool = [];
-      for (const m of menus) {
-        for (const it of m.querySelectorAll('[role="menuitem"]')) {
-          if (isVisible(it)) pool.push(it);
-        }
-      }
-      const all = pool.length ? pool : [...document.querySelectorAll('[role="menuitem"]')].filter(isVisible);
-      return all.find((el) => {
+      // r17 item 2 — menu items are BUTTONs, not menuitems. Live DOM
+      // captured by the verifier after opening the menu (REPORT-4f8f8db5.md
+      // §4): the page holds 31 [role="menu"] nodes, almost all invisible;
+      // the visible menu's container class starts with
+      // "flex max-h-[min(350px,calc(100dvh_-_16px))] flex-col overflo…";
+      // its 7 items, in order, are 置顶 P / 重命名 R / 分享 / 锁定 /
+      // 移至项目 / 归档 A / 删除, each a <button> with role "button" and
+      // class "no-drag rounded-xl text-start select-none itemBase". The
+      // old [role="menuitem"] lookup therefore never matched anything —
+      // r16 hypothesis (b), now confirmed, is the direct cause of
+      // delete_menu_item_not_found. (The r16 (a) hardening of the
+      // menu-button side above is untouched.)
+      //
+      // Guardrails (r16, unchanged): search ONLY inside a visible menu
+      // container — never document-wide and never outside a menu, so a
+      // delete item from another session's menu can never be picked up.
+      // [data-state="open"] is no longer a container selector: it can sit
+      // on triggers and other non-menu nodes. If several menus are
+      // visible, the last in document order wins (the just-opened menu is
+      // appended last); if no visible menu holds a delete item, fail
+      // closed with delete_menu_item_not_found. Text stays first-line
+      // exact match: "删除对话" is not a delete item (it is not among
+      // the 7 live items) and must not match.
+      const isDeleteText = (el) => {
         const t = firstLine(el);
         return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
-      }) || null;
+      };
+      const menus = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible);
+      for (let i = menus.length - 1; i >= 0; i -= 1) {
+        const items = [...menus[i].querySelectorAll('[role="menuitem"], [role="button"], button')].filter(isVisible);
+        const hit = items.find(isDeleteText);
+        if (hit) return hit;
+      }
+      return null;
     }, 4000);
     if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found" };
     deleteItem.click();

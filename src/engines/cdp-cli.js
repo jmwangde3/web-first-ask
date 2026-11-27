@@ -202,8 +202,11 @@ Options:
   --prompt-file <path>       Path to prompt file
   --file <path|glob|dir>     Repeatable attachment; native CDP uploads via DOM.setFileInputFiles
   --code-task                Item 9 (§二.4): package the working tree (round
-                             15: a real git bundle by default — ChatGPT and
-                             Gemini Task clone it; Gemini Chat and Claude keep
+                             17: a single concatenated text file by default
+                             for ChatGPT — the web uploader rejects .bundle
+                             and .zip at attach, live-verified 2026-11-28;
+                             a real git bundle for Gemini Task, which
+                             clones it; Gemini Chat and Claude keep
                              the tracked-sources zip, see --code-task-format),
                              attach it, and instruct the provider to verify
                              per its sandbox ability (item 11): ChatGPT runs
@@ -211,13 +214,14 @@ Options:
                              Gemini/Claude deliver a diff -u patch for the
                              local agent to apply, check and test. Not for
                              fan-out runs; requires a Git working tree.
-  --code-task-format <bundle|zip>
-                             Round 15: which package --code-task ships.
-                             Default bundle for ChatGPT and Gemini Task, zip
-                             for Gemini Chat and Claude; an explicit value
-                             wins. If bundle creation fails (no git, no
-                             commits, oversize) the zip is used instead and
-                             the fallback is reported, never silent.
+  --code-task-format <bundle|zip|text>
+                             Round 17: which package --code-task ships.
+                             Default text for ChatGPT, bundle for Gemini
+                             Task, zip for Gemini Chat and Claude; an
+                             explicit value wins. If bundle/text creation
+                             fails (no git, no commits, oversize) the zip
+                             is used instead and the fallback is reported,
+                             never silent.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
   --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
@@ -1111,9 +1115,8 @@ async function handleAsk(argv, deps) {
       // when prepareCodeTask itself is injected (tests). The resolved value
       // is deliberately NOT passed through: prepareCodeTask receives the raw
       // option and resolves the default itself, so it can tell an explicit
-      // --code-task-format from the default (round 16 item 2: the ChatGPT
-      // bundle->zip attach degrade applies to the default only, never to an
-      // explicit bundle).
+      // --code-task-format from the default (round 17: the ChatGPT text
+      // default applies to the default only, never to an explicit bundle).
       resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
       archive = await prepareFn({
         workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
@@ -1145,7 +1148,9 @@ async function handleAsk(argv, deps) {
     };
     const packageSummary = archive.format === "bundle"
       ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
-      : `${archive.stats.files} files`;
+      : archive.format === "text"
+        ? `${archive.stats.files} files, ${archive.stats?.textBytes ?? "?"} bytes`
+        : `${archive.stats.files} files`;
     stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
     for (const warning of archive.warnings ?? []) {
       stderr.write(`[cdp] code-task: warning: ${warning}\n`);

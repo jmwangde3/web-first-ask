@@ -141,8 +141,8 @@ test("Round 15 item 4: a missing git binary maps to GIT_UNAVAILABLE (injectable 
 
 // --- resolveCodeTaskFormat: provider-aware default, explicit override ---
 
-test("Round 15 item 4: format default is bundle for ChatGPT and Gemini Task, zip otherwise", () => {
-  assert.equal(resolveCodeTaskFormat({ provider: "chatgpt" }), "bundle");
+test("Round 15 item 4 / round 17 item 1: format default is text for ChatGPT, bundle for Gemini Task, zip otherwise", () => {
+  assert.equal(resolveCodeTaskFormat({ provider: "chatgpt" }), "text");
   assert.equal(resolveCodeTaskFormat({ provider: "gemini", geminiMode: "task" }), "bundle");
   assert.equal(resolveCodeTaskFormat({ provider: "gemini", geminiMode: "chat" }), "zip");
   assert.equal(resolveCodeTaskFormat({ provider: "claude" }), "zip");
@@ -160,17 +160,15 @@ test("Round 15 item 4: an explicit --code-task-format wins; anything else is rej
 
 // --- prepareCodeTask: bundle first, zip fallback ---
 
-test("Round 15 item 4 / round 16 item 2: prepareCodeTask ships a zip (degraded from bundle) for ChatGPT by default and a zip for Gemini Chat", async () => {
-  await withRepo(async ({ dir }) => {
+test("Round 15 item 4 / round 17 item 1: prepareCodeTask ships a text bundle for ChatGPT by default and a zip for Gemini Chat", async () => {
+  await withRepo(async ({ dir, head }) => {
     const chatgpt = await prepareCodeTask({ workspace: dir, prompt: "fix it", requestId: "req-r15-3", provider: "chatgpt" });
-    assert.equal(chatgpt.format, "zip");
-    assert.match(chatgpt.archiveFile, /\.zip$/);
-    assert.match(chatgpt.archiveName, /\.zip$/);
-    assert.equal(chatgpt.fallback.from, "bundle");
-    assert.match(chatgpt.fallback.reason, /ChatGPT rejects \.bundle attachments/);
-    assert.equal(chatgpt.warnings.length, 1);
-    assert.match(chatgpt.warnings[0], /ChatGPT cannot attach \.bundle files/);
-    assert.match(chatgpt.warnings[0], /falling back to the tracked-sources zip/);
+    assert.equal(chatgpt.format, "text");
+    assert.match(chatgpt.archiveFile, /\.txt$/);
+    assert.match(chatgpt.archiveName, /\.txt$/);
+    assert.equal(chatgpt.head, head);
+    assert.equal(chatgpt.fallback, null);
+    assert.deepEqual(chatgpt.warnings, []);
     await access(chatgpt.archiveFile);
 
     const geminiChat = await prepareCodeTask({ workspace: dir, prompt: "fix it", requestId: "req-r15-4", provider: "gemini", geminiMode: "chat" });

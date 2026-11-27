@@ -121,17 +121,21 @@ Options:
   --code-task             Item 9 (§二.4): package the working tree as a
                           repository archive, attach it, and instruct the
                           provider to verify per its sandbox ability
-                          (item 11). Round 15: a real git bundle by default
-                          for ChatGPT and Gemini Task, tracked-sources zip
-                          for Gemini Chat and Claude; see --code-task-format.
+                          (item 11). Round 17: a single concatenated text
+                          file by default for ChatGPT (the web uploader
+                          rejects .bundle and .zip at attach,
+                          live-verified 2026-11-28), a real git bundle
+                          for Gemini Task, tracked-sources zip for
+                          Gemini Chat and Claude; see --code-task-format.
                           Requires a Git working tree.
-  --code-task-format <bundle|zip>
-                          Round 15: which package --code-task ships.
-                          Default bundle for ChatGPT and Gemini Task, zip
-                          for Gemini Chat and Claude; an explicit value
-                          wins. If bundle creation fails (no git, no
-                          commits, oversize) the zip is used instead and
-                          the fallback is reported, never silent.
+  --code-task-format <bundle|zip|text>
+                          Round 17: which package --code-task ships.
+                          Default text for ChatGPT, bundle for Gemini
+                          Task, zip for Gemini Chat and Claude; an
+                          explicit value wins. If bundle/text creation
+                          fails (no git, no commits, oversize) the zip
+                          is used instead and the fallback is reported,
+                          never silent.
   --help, -h              Show this help message
 `);
 }
@@ -509,6 +513,14 @@ async function waitForTurn({
   stdout = process.stdout,
   stderr = process.stderr,
   deps = {},
+  // Round 17, item 4: extra fields merged into the printed JSON (the
+  // caller-owned result detail the raw turn record does not carry — e.g.
+  // the --code-task package info). handleWait passes none, so its output
+  // is unchanged; handleBrokerAsk passes { codeTask } so an attach
+  // failure (or any terminal state) still reports the degrade in the
+  // JSON the user actually sees, instead of only in the returned object
+  // and stderr.
+  extra = null,
 }) {
   const waitFn = deps.waitForTurn || clientWaitForTurn;
   let turn;
@@ -531,7 +543,7 @@ async function waitForTurn({
   const state = turn.state;
   if (state === "completed") {
     if (json) {
-      stdout.write(`${JSON.stringify(turn, null, 2)}\n`);
+      stdout.write(`${JSON.stringify({ ...turn, ...(extra ?? {}) }, null, 2)}\n`);
     } else {
       const text = turn.text || "";
       stdout.write(`${text}${text.endsWith("\n") ? "" : "\n"}`);
@@ -540,7 +552,7 @@ async function waitForTurn({
   }
 
   if (json) {
-    stdout.write(`${JSON.stringify(turn, null, 2)}\n`);
+    stdout.write(`${JSON.stringify({ ...turn, ...(extra ?? {}) }, null, 2)}\n`);
   } else {
     const warning = turn.sendCommittedAt ? " (prompt was already sent; do not resend)" : "";
     stderr.write(`[broker] turn ${turnId} ended with state=${state} reason=${turn.reason || ""}${warning}\n`);
@@ -728,9 +740,8 @@ async function handleBrokerAsk(argv, deps) {
       // when prepareCodeTask itself is injected (tests). The resolved value
       // is deliberately NOT passed through: prepareCodeTask receives the raw
       // option and resolves the default itself, so it can tell an explicit
-      // --code-task-format from the default (round 16 item 2: the ChatGPT
-      // bundle->zip attach degrade applies to the default only, never to an
-      // explicit bundle).
+      // --code-task-format from the default (round 17: the ChatGPT text
+      // default applies to the default only, never to an explicit bundle).
       resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
       archive = await prepareFn({ workspace: process.cwd(), prompt, requestId, provider, geminiMode, format: options["code-task-format"] ?? null });
     } catch (error) {
@@ -757,7 +768,9 @@ async function handleBrokerAsk(argv, deps) {
     };
     const packageSummary = archive.format === "bundle"
       ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
-      : `${archive.stats.files} files`;
+      : archive.format === "text"
+        ? `${archive.stats.files} files, ${archive.stats?.textBytes ?? "?"} bytes`
+        : `${archive.stats.files} files`;
     stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
     for (const warning of archive.warnings ?? []) {
       stderr.write(`[broker] code-task: warning: ${warning}\n`);
@@ -854,6 +867,11 @@ async function handleBrokerAsk(argv, deps) {
     stdout,
     stderr,
     deps,
+    // Round 17, item 4: the printed JSON is the turn record; without
+    // this the --code-task degrade (warnings/fallback/format) never
+    // reaches it — live verification 2026-11-28 saw exactly that loss
+    // on an ATTACH_UPLOAD_FAILED turn (degrade only in stderr).
+    ...(codeTask ? { extra: { codeTask } } : {}),
   });
 
   // Item 6 (§五.2) — same rule as `wfa cdp ask`, on the broker path: the

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { prepareCodeTask } from "../src/engines/cdp-engine.js";
@@ -56,18 +56,17 @@ function createMockStream() {
 
 // --- prepareCodeTask: ChatGPT default degrades bundle -> zip (attach gate) ---
 
-test("Round 16 item 2: ChatGPT default degrades bundle to zip with fallback + warning (attach gate)", async () => {
-  await withRepo(async ({ dir }) => {
+test("Round 16 item 2 / round 17 item 1: ChatGPT default is the text bundle (zip is rejected at attach too, so the bundle->zip degrade is gone)", async () => {
+  await withRepo(async ({ dir, head }) => {
     const result = await prepareCodeTask({ workspace: dir, prompt: "fix it", requestId: "req-r16-1", provider: "chatgpt" });
-    assert.equal(result.format, "zip");
-    assert.match(result.archiveFile, /\.zip$/);
-    assert.match(result.archiveName, /\.zip$/);
-    assert.equal(result.fallback.from, "bundle");
-    assert.match(result.fallback.reason, /ChatGPT rejects \.bundle attachments/);
-    assert.match(result.fallback.reason, /ATTACH_UPLOAD_FAILED 2\/2/);
-    assert.equal(result.warnings.length, 1);
-    assert.match(result.warnings[0], /ChatGPT cannot attach \.bundle files/);
-    assert.match(result.warnings[0], /falling back to the tracked-sources zip/);
+    assert.equal(result.format, "text");
+    assert.match(result.archiveFile, /\.txt$/);
+    assert.match(result.archiveName, /\.txt$/);
+    assert.equal(result.head, head);
+    assert.equal(result.fallback, null);
+    assert.deepEqual(result.warnings, []);
+    const text = await readFile(result.archiveFile, "utf8");
+    assert.match(text, /===== a\.txt =====/);
     await access(result.archiveFile);
   });
 });
@@ -181,7 +180,7 @@ test("Round 16 item 2: cdp ask --code-task on ChatGPT passes the raw default and
   }
 });
 
-test("Round 16 item 2: cdp ask --code-task on ChatGPT with the real packager degrades to a zip end to end", async () => {
+test("Round 16 item 2 / round 17 item 1: cdp ask --code-task on ChatGPT with the real packager ships text end to end", async () => {
   await withRepo(async ({ dir }) => {
     const home = await mkdtemp(path.join(os.tmpdir(), "wfa-r16-cli-"));
     try {
@@ -193,13 +192,12 @@ test("Round 16 item 2: cdp ask --code-task on ChatGPT with the real packager deg
         { home, stdout: createMockStream(), stderr, ...deps },
       );
       assert.equal(res.code, 0);
-      assert.equal(res.result.codeTask.format, "zip");
-      assert.equal(res.result.codeTask.fallback.from, "bundle");
-      assert.match(res.result.codeTask.warnings[0], /ChatGPT cannot attach \.bundle files/);
-      assert.match(deps.captured().files[0], /\.zip$/);
-      assert.match(deps.captured().prompt, /zip of this repository's tracked sources/);
+      assert.equal(res.result.codeTask.format, "text");
+      assert.equal(res.result.codeTask.fallback, undefined);
+      assert.match(deps.captured().files[0], /\.txt$/);
+      assert.match(deps.captured().prompt, /===== <path> =====/);
       assert.doesNotMatch(deps.captured().prompt, /git clone .*\.bundle repo/);
-      assert.match(stderr.output, /attached .*\.zip \(2 files\)/);
+      assert.match(stderr.output, /attached .*\.txt \(2 files, \d+ bytes\)/);
       await access(deps.captured().files[0]);
     } finally {
       await rm(home, { recursive: true, force: true });

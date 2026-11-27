@@ -128,7 +128,13 @@ async function pruneArchives(directory, keep, now = Date.now()) {
   const names = await readdir(directory).catch(() => []);
   const archives = [];
   for (const name of names) {
-    if (!name.endsWith(".zip") && !name.endsWith(".bundle")) continue;
+    const isArchive = name.endsWith(".zip") || name.endsWith(".bundle");
+    // Round 17: a text bundle is a code package too, but .txt is a
+    // common extension and .wfa holds other files (e.g. active-brief.md),
+    // so only prune names the text bundler itself mints:
+    // <slug>-<15 hex>.txt.
+    const isTextBundle = /^[A-Za-z0-9._-]{1,4}-[0-9a-f]{15}\.txt$/.test(name);
+    if (!isArchive && !isTextBundle) continue;
     const info = await lstat(path.join(directory, name)).catch(() => null);
     if (info?.isFile()) archives.push({ name, mtime: info.mtimeMs });
   }
@@ -137,12 +143,14 @@ async function pruneArchives(directory, keep, now = Date.now()) {
   for (const item of stale) await rm(path.join(directory, item.name), { force: true }).catch(() => {});
 }
 
-export async function archiveRepository({ cwd = process.cwd(), excludes = [], outDir, prompt = "",
-  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024, keepArchives = 5, requestId = null } = {}) {
-  const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
-  if (!selected.length) {
-    throw new WfaError("BUNDLE_REPO_EMPTY", "--bundle-repo=zip found no eligible tracked files. Select paths with --file or adjust --exclude.");
-  }
+// Shared by the zip archive and the round-17 text bundle: read the
+// selected tracked sources off disk (prompt-mentioned files first so a
+// size cap drops unrelated code), secret-scan the text entries, and
+// report what was skipped. Callers differ only in how they pack the
+// entries (zip vs one concatenated .txt), so selection, caps and scan
+// live here once.
+async function readSelectedSources({ root, selected, prompt = "",
+  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024 } = {}) {
   const taskText = String(prompt);
   // Put the files the request names first so a size cap drops unrelated code
   // rather than the sources the task is about.
@@ -154,6 +162,7 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
     else rest.push(relative);
   }
   const entries = [];
+  const skipped = [];
   const secretFindings = [];
   let scannedFiles = 0;
   let totalBytes = 0;
@@ -176,6 +185,21 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
     totalBytes += data.length;
     if (entries.length > MAX_ENTRIES) throw new WfaError("BUNDLE_REPO_TOO_LARGE", `--bundle-repo=zip selected more than ${MAX_ENTRIES} files. Narrow it with --file or --exclude.`);
   }
+  return { entries, skipped, secretFindings, scannedFiles, totalBytes };
+}
+
+export async function archiveRepository({ cwd = process.cwd(), excludes = [], outDir, prompt = "",
+  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024, keepArchives = 5, requestId = null } = {}) {
+  const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
+  if (!selected.length) {
+    throw new WfaError("BUNDLE_REPO_EMPTY", "--bundle-repo=zip found no eligible tracked files. Select paths with --file or adjust --exclude.");
+  }
+  const read = await readSelectedSources({ root, selected, prompt, maxFileBytes, maxTotalBytes });
+  skipped.push(...read.skipped);
+  const entries = read.entries;
+  const secretFindings = read.secretFindings;
+  const scannedFiles = read.scannedFiles;
+  const totalBytes = read.totalBytes;
   if (!entries.length) {
     throw new WfaError("BUNDLE_REPO_EMPTY", "--bundle-repo=zip found no readable tracked files. Select paths with --file or adjust --exclude.");
   }
@@ -206,6 +230,93 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
       sourceBytes: totalBytes,
       archiveBytes: zip.length,
       ratio: totalBytes ? Number((zip.length / totalBytes).toFixed(3)) : 1,
+      skipped: skipped.length,
+    },
+    skipped,
+  };
+}
+
+// Round 17, item 1 — a single concatenated text file for --code-task.
+//
+// ChatGPT's web uploader rejects both .bundle and .zip attachments at
+// attach (live verification 2026-11-28, REPORT-4f8f8db5.md: 2/2
+// ATTACH_UPLOAD_FAILED each), while the same input attaches .txt fine
+// (D3, 3/3). So ChatGPT now gets the tracked sources as one .txt: every
+// file under a `===== <path> =====` header, sorted by path, with a
+// one-line summary up front (file count, HEAD/branch). The provider
+// splits on the headers and writes the files out under their paths —
+// no clone, no unzip. Selection, caps and secret scanning are the same
+// readSelectedSources the zip uses; only the packing differs. Binary
+// entries cannot be concatenated as text, so they are skipped and named
+// instead of embedded (the zip keeps them). Over 5 MiB the bundle is
+// still produced whole, with a warning naming its size and file count —
+// never silently truncated. The 50 MiB attachment ceiling still applies.
+const TEXT_BUNDLE_WARN_BYTES = 5 * 1024 * 1024;
+
+export async function createTextBundle({ cwd = process.cwd(), excludes = [], outDir, prompt = "",
+  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024, keepArchives = 5, requestId = null } = {}) {
+  const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
+  if (!selected.length) {
+    throw new WfaError("BUNDLE_REPO_EMPTY", "--code-task=text found no eligible tracked files. Select paths with --file or adjust --exclude.");
+  }
+  const read = await readSelectedSources({ root, selected, prompt, maxFileBytes, maxTotalBytes });
+  skipped.push(...read.skipped);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const textEntries = [];
+  for (const entry of read.entries) {
+    let text = null;
+    try { text = decoder.decode(entry.data); } catch { text = null; }
+    if (text === null) {
+      skipped.push({ path: entry.name, reason: "binary file (not included in the text bundle)" });
+      continue;
+    }
+    textEntries.push({ name: entry.name, text });
+  }
+  if (!textEntries.length) {
+    throw new WfaError("BUNDLE_REPO_EMPTY", "--code-task=text found no readable text files. Select paths with --file or adjust --exclude.");
+  }
+  textEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const head = await git(root, "rev-parse", "HEAD").catch(() => null);
+  const branch = await git(root, "rev-parse", "--abbrev-ref", "HEAD").catch(() => "HEAD");
+  const status = await git(root, "status", "--porcelain", "--untracked-files=no").catch(() => "");
+  const dirty = status.trim().length > 0;
+  const headRef = head
+    ? `HEAD ${head.slice(0, 12)}${branch && branch !== "HEAD" ? ` (branch ${branch})` : ""}`
+    : "HEAD unknown";
+  const header = `This file concatenates ${textEntries.length} tracked source file(s) from this repository at ${headRef}${dirty ? "; the working tree had uncommitted changes when it was packed, so the contents may differ from that commit" : ""}. Each file starts with a header line of the form "===== <path> ====="; split the file on those header lines to recover the individual files.`;
+  const parts = [header, ""];
+  for (const entry of textEntries) {
+    parts.push(`===== ${entry.name} =====`);
+    parts.push(entry.text.endsWith("\n") ? entry.text : `${entry.text}\n`);
+  }
+  const text = parts.join("\n");
+  const textBytes = Buffer.byteLength(text, "utf8");
+  if (textBytes > MAX_ARCHIVE_BYTES) {
+    throw new WfaError("BUNDLE_REPO_TOO_LARGE", `--code-task text bundle is ${(textBytes / 1024 / 1024).toFixed(1)} MiB, over the 50 MiB attachment limit. Use --code-task-format zip instead.`);
+  }
+  const sourceBytes = textEntries.reduce((sum, entry) => sum + Buffer.byteLength(entry.text, "utf8"), 0);
+  const warnings = textBytes > TEXT_BUNDLE_WARN_BYTES
+    ? [`The text bundle is ${(textBytes / 1024 / 1024).toFixed(1)} MiB (${textEntries.length} files), over the 5 MiB guideline; it is still attached whole — if the provider cannot read it, narrow it with --exclude or --file.`]
+    : [];
+  const directory = outDir ?? path.join(process.cwd(), ".wfa");
+  await mkdir(directory, { recursive: true });
+  const slug = (path.basename(root).replace(/[^A-Za-z0-9._-]/g, "_") || "repo").slice(0, 4);
+  const file = path.join(directory, `${slug}-${sha256(`${sha256(text)}:${requestId ?? uuid()}`).slice(0, 15)}.txt`);
+  if (!(await lstat(file).catch(() => null))?.isFile()) await writeFile(file, text);
+  await pruneArchives(directory, keepArchives);
+  return {
+    file,
+    secretFindings: read.secretFindings,
+    scannedFiles: read.scannedFiles,
+    head,
+    branch,
+    dirty,
+    warnings,
+    stats: {
+      files: textEntries.length,
+      listed: selected.length,
+      sourceBytes,
+      textBytes,
       skipped: skipped.length,
     },
     skipped,
