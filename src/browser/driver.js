@@ -1115,7 +1115,15 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // the fallback, not a change to the ACK detection logic:
           // isAcked is exactly "editor empty OR a new user turn OR
           // stop visible", and its negation is the still-unsent
-          // condition below.
+          // condition below. Exception (user decision 2026-11-27):
+          // when the re-check read itself fails, the landing is
+          // unknown, but Enter still fires — the prompt was typed
+          // once, so if the click sent it the editor is empty and
+          // Enter is a no-op, and if the editor still holds it the
+          // click did not send it and Enter sends it once. The root
+          // fix is (1) ensuring the send succeeds and (2) an accurate
+          // confirmation; until those land, Enter on an unknown
+          // landing cannot duplicate the prompt.
           const recheckState = await readAckState();
           pushAckSample(recheckState);
           if (recheckState != null && isAcked(recheckState, baselineUserTurns)) {
@@ -1123,21 +1131,11 @@ export async function submitTurn(cdp, sessionId, adapter, {
             // success on the click and never dispatch Enter.
             return { submittedAt: now(), method: "click", ackSamples };
           }
-          if (recheckState == null) {
-            // The re-check read itself failed, so the landing is
-            // unknown and the fallback cannot prove the prompt is
-            // still unsent. Fail closed WITHOUT firing Enter; the
-            // samples show the reads failing. submitAttempts is
-            // ["click"] alone so the next live report can tell this
-            // path apart from "click + Enter, both no-op".
-            const err = new WfaError(
-              "SEND_UNCONFIRMED",
-              "Send button clicked but the submit-ACK reads failed, so the send outcome is unknown; Enter fallback not fired; automatic retry forbidden"
-            );
-            err.submitAttempts = ["click"];
-            err.ackSamples = ackSamples;
-            throw err;
-          }
+          // recheckState == null means the re-check read itself
+          // failed, so the landing is unknown. Fall through to the
+          // Enter fallback (user decision 2026-11-27, see above):
+          // the samples record the failed read, and the Enter is
+          // safe because the prompt was typed once.
           // The click dispatched but the page shows no landing: the
           // editor still holds the prompt and no new user turn
           // appeared within the bound. That is positive evidence of a

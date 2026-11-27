@@ -2194,14 +2194,16 @@ test("R12 item 4: a genuinely unsent prompt still gets exactly one Enter and fai
   }
 });
 
-test("R12 item 4: guard re-check read fails — fail closed with no Enter, submitAttempts [click]", async () => {
-  // Edge of the guard rule: the re-check read itself throws, so the
-  // landing is unknown and the fallback cannot prove the prompt is
-  // still unsent. Enter must NOT fire (firing it would risk a double
-  // submit on a prompt that may already have landed); the turn fails
-  // closed with submitAttempts ["click"] alone, and the samples show
-  // the failed read (readOk false) so the next live report can tell
-  // this apart from "click + Enter, both no-op".
+test("R12 item 4: guard re-check read fails — Enter still fires (user decision 2026-11-27), submitAttempts [click, enter-fallback]", async () => {
+  // Edge of the guard rule, decided by the user 2026-11-27: the
+  // re-check read itself throws, so the landing is unknown — but
+  // Enter still fires, because the prompt was typed once: if the
+  // click sent it the editor is empty and Enter is a no-op, and if
+  // the editor still holds it the click did not send it and Enter
+  // sends it once. The turn then fails closed with submitAttempts
+  // ["click", "enter-fallback"] (the second ACK wait also sees no
+  // landing), and the samples show the failed reads so the next live
+  // report can tell this apart from "click + Enter, both no-op".
   let fakeNow = 0;
   let clicks = 0;
   let keyEvents = 0;
@@ -2237,12 +2239,12 @@ test("R12 item 4: guard re-check read fails — fail closed with no Enter, submi
     (err) => { caught = err; return err.code === "SEND_UNCONFIRMED"; }
   );
   assert.equal(clicks, 1, "exactly one click attempt");
-  assert.equal(keyEvents, 0, "no Enter when the re-check cannot prove still-unsent");
-  assert.deepEqual(caught.submitAttempts, ["click"]);
+  assert.equal(keyEvents, 2, "one Enter keyDown + keyUp fallback");
+  assert.deepEqual(caught.submitAttempts, ["click", "enter-fallback"]);
   assert.ok(Array.isArray(caught.ackSamples), "samples attached to the error");
-  assert.equal(caught.ackSamples.length, 7, "6 polls + the failed guard re-check");
+  assert.equal(caught.ackSamples.length, 13, "6 polls + the failed guard re-check + 6 polls of the second ACK wait");
   const last = caught.ackSamples[caught.ackSamples.length - 1];
-  assert.equal(last.readOk, false, "the failed re-check read is recorded");
+  assert.equal(last.readOk, false, "the failed reads are recorded");
   assert.equal(last.userTurns, null);
 });
 
