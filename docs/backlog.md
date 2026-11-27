@@ -129,6 +129,22 @@ Recorded on this branch only (REPORT-7ca35df0.md round 1/3, REPORT-fc684681.md r
 | D3 conclusions | **ACK false negative is the primary blocker; round-9 fix live-confirmed** | `send_unconfirmed` is a false negative in the ACK confirmation, not a send failure: 2/2 rounds delivered and answered correctly. The round-9 change-event fix is thereby live-confirmed (1 success on `078f7bd` + 2 deliveries on `b1e1e4a`). The pending-nodes probe worked as designed (completed case: `pendingCount=0`, `actionsPresent=true`, no stuck pending nodes). The original `078f7bd` TIMEOUT-despite-answer shape remains a separate, rarer case (1 sample) — its completion gate stays open. **Fix (2026-11-26, fix round 11):** see the D3 status line — the ACK bound and signals, not the send itself. |
 | Other items | not run this round | — |
 
+## Live verification — muse @ `4f6577c` (2026-11-27, Windows / Node v26.13.1 / Chrome 158)
+
+Recorded on this branch only (D3-VERIFY-2026-11-27-muse-4f6577c.md, local agent). Worktree `wt-muse-4f6577c`, test branch `test/d3-4f6577c-p18` (local test branch, NOT for landing). Chrome 158.0.8127.37, alt profile (new Gemini account), CDP 8566, UI `zh-CN`. Full suite on Windows: **766/766 pass**.
+
+| Item | Live result | Detail |
+|---|---|---|
+| D3 round 1/1 | **FAIL — false negative persists** | `cdp ask --provider gemini --prompt "read the attached file and reply with its exact content" --file <EV>\d3-attachment.txt --json --timeout 900`: CLI `needs_human` / `send_unconfirmed` at **74,754 ms**, `submitAttempts=["click","enter-fallback"]`, `typedChars=55`, `sendCommittedAt=null`, `conversationUrl` still `https://gemini.google.com/app`. But a read-only read of the tab showed the submission DID happen and answered correctly: `/app/fac1160ac79563ac`, `userTurns=1` (attachment chip + full prompt), `modelTurns=1`, answer `D3_TOKEN_MUSE_4F6577C_P18_R1D` (39 chars), `stopVisible=false`, `restriction=false`. Round 11's two changes (30 s ACK bound, `stopVisible` as submission evidence) did NOT eliminate the false negative on this path. |
+| D3 rounds 2–3 | **not run** | Protocol requires 3 rounds ≥30 min apart; the user limited short-time bulk operations. Only 1 valid round exists, so the test is incomplete. |
+| D3 root cause | **not established** | The shape is consistent with "after submission the tab navigates to `/app/<convId>` and the ACK poll cannot read the new state", but there was no per-poll sampling during the ACK wait, so it is unproven. The `SUBMITTED_WITH_UNVERIFIED_ATTACHMENT` branch was not triggered and is unverified. |
+| D3 pass items | pass | Attachment upload chain works (chip 1.9 s, filename match 3.4 s); isolated `driver.attachFiles` repro `ok:true`, 3.6 s; prompt delivered with the attachment; Gemini answered correctly. |
+| Chinese UI selectors | **BLOCKING — pristine `4f6577c` cannot run D3 on a Chinese UI** | `uploadTriggerSelector` only has English `Upload & tools`; the Chinese UI shows `上传和工具` → `buildUploadJs` returns `upload_trigger_not_found`. After fixing that, the send button is actually `button[aria-label="发送"]` while `sendSelector` only matches `Send message` / `发送消息` → `sendReady=false` → `ATTACH_UPLOAD_FAILED`. Temporary overlay on the test branch only (76b7dee: neon `c14af7b` patch 18's two upload selectors + menu-item text fallback; e8abce9: add `button[aria-label="发送"]`; 6cad467: failure diagnostics, read-only). The verdict above is therefore for **`4f6577c` + Chinese UI selector patches**; the D3 ACK decision code itself was NOT modified. See F12. |
+| Enter double-submit | **new risk, unfiled** | After a successful click submit, Enter is still dispatched at 30 s (`submitAttempts=[click, enter-fallback]`). This round `userTurns=1`, no duplicate, but the path itself has double-submit risk — a business bottom-line issue. The Enter fallback fires because the ACK was not seen within 30 s even though the click succeeded. |
+| Broker stale code | **procedure, not code** | The broker auto-started by `cdp ask` (pid 25672, started 16:45) kept using old in-memory modules after the code update, causing misleading diagnostics (`sendReady=false`). `broker stop` + re-run fixed it. Every future live verification must stop the broker first. |
+| Environment | not wfa | Before verification the alt profile's Gemini tab was CDP-connected but `Runtime.evaluate` returned nothing while the ChatGPT tab in the same browser was normal; no wfa process was running; probes were read-only. The user clicked the tab and it refreshed itself — consistent with Chrome tab freezing/discarding. No evidence points at wfa; the Chrome-side mechanism is unverified. |
+| Next (report's suggestion) | adjudication, then re-run | Give "ACK false negative (delivered but `send_unconfirmed`)" and "Chinese send label" separately to three-party adjudication (each side locates the root cause and produces a fix design; do not adopt a single-party design). After finalizing, change `muse` and re-run 3 rounds (≥30 min apart, broker stopped first). The Chinese send-label fix should also land on `neon`, otherwise Chinese accounts' attachment feature is unusable on both branches. |
+
 ## How to validate a fix
 
 ```bash
@@ -732,6 +748,20 @@ calibrated against a measured lag instead of an unbounded one. A
 conversation ever appears is still a genuine send failure, not this
 bug — paste the full diagnostics.
 
+**Re-verification result (2026-11-27, D3-VERIFY-2026-11-27-muse-4f6577c.md):
+FAIL, 1 valid round.** The CLI still reported `send_unconfirmed`
+(74,754 ms) while the tab had delivered and answered correctly
+(`/app/fac1160ac79563ac`, `userTurns=1`, `modelTurns=1`, answer
+`D3_TOKEN_MUSE_4F6577C_P18_R1D`). Round 11's 30 s bound +
+`stopVisible` did NOT eliminate the false negative on this path.
+Root cause NOT established (consistent with "the tab navigates to
+`/app/<convId>` and the ACK poll cannot read the new state", but no
+per-poll sampling). Rounds 2–3 not run. The report recommends
+three-party adjudication for the ACK false negative (and separately
+for the Chinese send label) before another fix round, then a 3-round
+re-run (≥30 min apart, broker stopped first). See the live
+verification section for `muse` @ `4f6577c` above.
+
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered
 "No file is attached".
@@ -1026,6 +1056,85 @@ that still restored 19 tabs, and `ask` runs at 15:25:5x / 15:30:5x plus probes a
 
 ---
 
+### D11 — `wfa cdp cleanup` opens one new tab per conversation (P1, 2026-11-26)
+
+Filed on `main` @ `aff0446`; recorded here for round 12. **Status: not started on `muse`.**
+
+**Symptom.** Bulk cleanup of wfa-created conversations opens a fresh tab for every URL
+(`handleCleanup` → `driver.openTab(cdp, targetUrl)`), evaluates the delete script, then closes it. Deleting N
+conversations therefore creates N transient tabs. That is not how a real user deletes chats, and it produces a
+large number of useless tabs while the batch runs.
+
+**Expected.** A bulk mode should open one provider tab (conversation list / sidebar) and perform the deletions
+sequentially inside that same tab, with randomized 4–6 s spacing between actions and a longer pause between
+batches. It must still delete only conversations created by wfa (`createdByWfa === true`) and never touch
+pre-existing chats.
+
+**Code fact (2026-11-26).** `src/engines/cdp-cli.js` `handleCleanup` supports only `--task-id` or `--url`; there is
+no batch/`--all` mode. The F7 status row above and the Skill line mention `--all` / `--keep-unfinished` /
+`--keep-named`, but those flags are not implemented in the current `neon` tree — verify before relying on them.
+
+**Evidence.** Live cleanup test on 2026-11-26: each `wfa cdp cleanup --url ...` opened a new tab, returned
+`status=attempted`, and the conversation was gone afterwards (read-back `userTurns=0`). Candidate list for a full
+cleanup: 109 Gemini + 113 ChatGPT wfa conversations.
+`reverdict/live-tests/20261126-cleanup-batch1/` (candidate list, pacing script, logs).
+
+**Note (2026-11-27, verified on `main` @ `25db73c`).** Main's status-table F7 row says "Live pass" listing
+`--task-id` / `--all` / `--keep-unfinished` / `--keep-named` and "one-shot asks auto-clean on `completed`",
+while D11's text says those flags are not implemented in the `neon` tree — the two disagree. Round 12 must
+verify per-branch reality on `muse` before touching cleanup code.
+
+---
+
+### D12 — `wfa cdp login` off-origin redirect interrupts manual login (P2, 2026-11-26)
+
+Filed on `main` @ `c30a5d6`; recorded here for round 12. **Status: not started on `muse`.**
+
+**Symptom.** `wfa cdp login` opens the provider URL and polls. If the tab stays off the provider origin (for
+example Google's sign-in or 2FA pages) for 45 seconds, the command navigates it back to the provider URL
+(`Page.navigate`), up to two times. A human login can easily take longer than 45 seconds (password manager, 2FA,
+phone approval), so the redirect destroys an in-progress login.
+
+**Expected.** Manual/interactive login must never be interrupted. The redirect should be opt-in (for example
+`--recover-off-origin`), or only fire after a much longer idle window (5–10 minutes) with no page changes, and it
+must not fire while a sign-in / 2FA form is present. The default should be to leave the tab alone.
+
+**Code fact (2026-11-26).** `src/engines/cdp-cli.js` `handleLogin`: `offOriginThresholdMs` defaults to 45 s and
+calls `Page.navigate` back to the provider URL, max 2 attempts. The behavior is codified in
+`tests/cdp-cli.test.js` ("off-origin ticks ..."), so a fix must update that test. There is no CLI flag to disable it.
+Verified on `muse` (`cdp-cli.js:345`, `:438`; `tests/cdp-cli.test.js:1280`, `:1340`).
+
+**Evidence.** Manual login attempt on 2026-11-26: the command was interrupted while the user was signing in; the
+45 s redirect path is the designed behavior. A separate issue (the command closing the Chrome it launched on exit)
+is not covered by this item.
+
+---
+
+### D13 — Windows concurrent lock publication fails with `fs.rename` `EPERM (-4048)` (P1, 2026-11-27)
+
+Filed on `main` @ `57bc092`; recorded here, not yet assigned to a round. **Status: not started on `muse`.**
+
+**Symptom.** Under 8-way concurrent contention (`tests/instance-lock-stale.test.js` and `tests/broker.test.js`),
+`fs.rename('.../*.lock.ready', '.../*.lock')` in `src/broker/turn-lock.js` (and `broker.lock` overwrite-rename in
+`src/broker/lifecycle.js`) intermittently fails on Windows with `EPERM (-4048)`. Changing `TEMP`/`TMP` drive
+does not eliminate the failure.
+
+**Expected.** Concurrent lock acquisition on Windows must preserve strict single-owner exclusivity and atomic
+complete JSON publication without intermittent `EPERM` failures, without ignoring `EPERM`, without unbounded
+retries, and without global serialization.
+
+**Code fact (2026-11-27).** `src/broker/turn-lock.js` creates an empty `.lock` placeholder and then overwrites
+it via `fs.rename(readyPath, lockPath)` while competing contenders poll `fs.readFile(lockPath)`. On Windows
+NTFS, overwriting an existing file that another handle or scanner has open returns `EPERM`. `src/broker/lifecycle.js`
+similarly overwrites `broker.lock` via `fs.rename(temp, lockPath)` while unguarded optimistic reads occur.
+
+**Note (2026-11-27).** This is the likely root cause of the Windows flakes already seen on `muse` builds:
+`turn-lock-scope.test.js` EPERM rename (2 pass / 1 fail isolated) and `tests/broker.test.js` "8 concurrent
+different turns complete without cross-talk" → `INVALID_ARGUMENT` (isolated 1 fail / 1 pass on Windows; 5/5 pass
+on this Linux VM). Both were recorded as watch items; D13 now names the mechanism.
+
+---
+
 ## Planned work
 
 ### F1 — Gemini "Task" mode over CDP (P1)
@@ -1220,6 +1329,40 @@ says code is written via `wfa apply --confirm`, but `wfa apply` is in the
 
 The packaged Skill carries a large instruction document. Reduce it to what changes behaviour, and stop the agent
 from over-thinking when the user explicitly names `wfa`.
+
+### F10 — Humanized keystroke timing & curved mouse trajectories (P3, deferred)
+
+Filed on `main` @ `57bc092`. Add optional human-like per-keystroke timing distributions (hold duration /
+rollover) for short inputs and curved mouse trajectories (Fitts' law / Bezier path) before CDP clicks. Deferred
+as lower priority than randomized CDP mouse clicks, isolated-world evaluation, and inter-batch pacing.
+
+### F11 — Default-ON debug issue logging & repro-only Skill rule (P2)
+
+Filed on `main` @ `57bc092` (requirements §一.4). Enable a default-ON debug mode (opt-out via CLI flag or env
+var) that records failed `wfa` commands with bounded log size/rotation and provides a command for local agents
+to append reproduction steps. Update the Skill so local agents only record how to reproduce `wfa` issues and
+never modify or fix `wfa` itself.
+
+### F12 — Bilingual EN/ZH web UI support for ChatGPT and Gemini (P2)
+
+Filed on `main` @ `57bc092` (requirements §三.6). Ensure all core interactions on ChatGPT and Gemini (send,
+stop, readback, file upload, Gemini Chat/Task mode switching, login detection, and conversation deletion) work
+consistently on both English and Chinese web UIs.
+
+**Note (2026-11-27, live verification of `4f6577c`).** Pristine `4f6577c` cannot run D3 on a Chinese UI at
+all: `uploadTriggerSelector` only has English `Upload & tools` (Chinese UI shows `上传和工具`) and
+`sendSelector` only matches `Send message` / `发送消息` while the button is actually
+`button[aria-label="发送"]`. The verification ran on temporary patches taken from `neon` `c14af7b` (patch 18),
+which are NOT in `muse`'s code. A `muse`-native bilingual implementation is still missing; see
+`BUG-2026-11-27-GEMINI-ZH-SEND-SELECTOR.md`.
+
+### F13 — Stealth & humanization hardening (P2)
+
+Filed on `main` @ `57bc092` (requirements §三.4, §三.5). Reduce automation detection surface while keeping
+`background` mode non-intrusive: auto-detect host timezone (skip timezone override when host is already
+`Asia/Tokyo`), subtract unnecessary Chrome launch flags, use trusted CDP mouse clicks with randomized target
+points, evaluate DOM probes in isolated worlds where possible, and add randomized inter-batch long pauses for
+bulk operations.
 
 ---
 
