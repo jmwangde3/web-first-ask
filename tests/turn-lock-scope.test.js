@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { promises as fs } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,51 @@ function runChild(home, script) {
     });
   });
 }
+
+test("turn-lock: publication never renames onto an existing target (Windows rename semantics)", async (t) => {
+  await withTempHome(async (home) => {
+    // Model the Windows failure shape (D13): on Windows, renaming over an
+    // existing file that another contender has open for reading fails with
+    // EPERM (-4048). The old empty-`.lock`-placeholder + overwrite-rename
+    // hit this under contention; the `.ready`-marker protocol must never
+    // rename onto an existing destination, so it passes under these
+    // semantics while the old code fails.
+    const originalRename = fs.rename.bind(fs);
+    const originalStat = fs.stat.bind(fs);
+    t.mock.method(fs, "rename", async (source, destination) => {
+      let destinationExists = false;
+      try {
+        await originalStat(destination);
+        destinationExists = true;
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      if (destinationExists) {
+        throw Object.assign(
+          new Error(`EPERM: operation not permitted, rename '${source}' -> '${destination}'`),
+          { code: "EPERM", errno: -4048, syscall: "rename", path: String(source), dest: String(destination) },
+        );
+      }
+      return originalRename(source, destination);
+    });
+
+    let active = 0;
+    let peak = 0;
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      const lock = await acquireTurnLock(home, "chatgpt", opts("same"));
+      try {
+        active++;
+        peak = Math.max(peak, active);
+        await delay(10);
+      } finally {
+        active--;
+        await lock.release();
+      }
+    }));
+    assert.equal(peak, 1);
+    assert.deepEqual(await readdir(path.join(home, "cdp-turn-locks-v2")), []);
+  });
+});
 
 test("turn-lock: simultaneous same-conversation callers are serialized", async () => {
   await withTempHome(async (home) => {

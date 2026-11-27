@@ -176,6 +176,23 @@ export async function acquireInstanceLock(home) {
     // Therefore the absent/dead owner cannot be replaced by another
     // contender between this check and the atomic publication.
     await fs.writeFile(temp, payload, { flag: "wx", mode: 0o600 });
+
+    // Publish onto a pathname that does not exist. `broker.lock` is a
+    // singleton pathname, so the turn-lock pattern (rename onto an absent
+    // target) needs the stale record removed first — under the guard, the
+    // current record can only be absent or a dead owner's, never live.
+    // On Windows, renaming over an existing file that a concurrent reader
+    // has open fails with EPERM; unlinking the stale record first avoids
+    // the overwrite entirely. The unlink itself succeeds even while a
+    // transient Node reader holds the file (FILE_SHARE_DELETE). A failure
+    // here is not swallowed: the acquisition fails loudly instead of
+    // publishing over a live owner's record. Between the unlink and the
+    // rename the pathname is briefly absent; that is safe because only a
+    // guard holder may publish, and every reader treats "absent" as
+    // "re-read under the guard", never as authorization to publish.
+    if (current !== undefined) {
+      await fs.rm(lockPath, { force: true });
+    }
     await fs.rename(temp, lockPath);
 
     let released = false;

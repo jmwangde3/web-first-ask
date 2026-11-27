@@ -77,6 +77,76 @@ function pauseOwnerRead(t, lockPath, ordinal) {
   };
 }
 
+test("instance-lock: stale-owner publication never renames onto an existing target (Windows rename semantics)", {
+  timeout: 10000,
+}, async (t) => {
+  const { home, lockPath } = await createStaleLock(t);
+
+  // Model the Windows failure shape (D13): on Windows, renaming over an
+  // existing file that another contender has open for reading fails with
+  // EPERM (-4048). Publication must unlink the stale record first and
+  // rename onto the then-absent pathname, so it passes under these
+  // semantics while the old overwrite-rename fails.
+  const originalRename = fs.rename.bind(fs);
+  const originalStat = fs.stat.bind(fs);
+  t.mock.method(fs, "rename", async (source, destination) => {
+    let destinationExists = false;
+    try {
+      await originalStat(destination);
+      destinationExists = true;
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    if (destinationExists) {
+      throw Object.assign(
+        new Error(`EPERM: operation not permitted, rename '${source}' -> '${destination}'`),
+        { code: "EPERM", errno: -4048, syscall: "rename", path: String(source), dest: String(destination) },
+      );
+    }
+    return originalRename(source, destination);
+  });
+
+  const results = await Promise.all(
+    Array.from(
+      { length: 8 },
+      () => acquireInstanceLock(home)
+    )
+  );
+
+  const winners = results.filter(Boolean);
+
+  try {
+    assert.equal(
+      winners.length,
+      1,
+      "Exactly one contender may own the broker instance lock"
+    );
+
+    assert.equal(
+      results.filter((result) => result === null).length,
+      7
+    );
+
+    const owner = JSON.parse(
+      await fs.readFile(lockPath, "utf8")
+    );
+
+    assert.deepEqual(owner, {
+      pid: process.pid,
+      instanceId: winners[0].instanceId,
+    });
+  } finally {
+    await Promise.all(
+      winners.map((lock) => lock.release())
+    );
+  }
+
+  await assert.rejects(
+    fs.access(lockPath),
+    { code: "ENOENT" }
+  );
+});
+
 test("instance-lock: eight simultaneous contenders for one stale lock produce exactly one owner", {
   timeout: 10000,
 }, async (t) => {

@@ -19,16 +19,37 @@ function coded(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-// Each contender owns a unique file for its entire lifetime. An empty record
-// means "choosing a ticket"; a complete record is published by atomic rename.
-// This is a filesystem-backed bakery lock on a local filesystem. No contender
-// ever deletes a reusable shared pathname based on a stale read.
+// Each contender owns a unique file for its entire lifetime. The `.ready`
+// file is the choosing marker: it is visible to contenders from creation,
+// the complete record is written into it, and publication renames it onto
+// a `.lock` pathname that does not exist. Renaming onto a nonexistent
+// target is atomic on Windows and cannot fail with EPERM for overwriting
+// a file another contender (or scanner) has open for reading — the
+// failure mode of the old empty-`.lock`-placeholder + overwrite-rename.
+// Visibility is continuous (`.ready` -> `.lock`, no invisible window) and
+// the `.ready` file is never parsed, so filling it in place cannot tear
+// a read. This is a filesystem-backed bakery lock on a local filesystem.
+// No contender ever deletes a reusable shared pathname based on a stale read.
 async function readClaim(dir, name, pid) {
   const file = path.join(dir, name);
+  const readyFile = `${file}.ready`;
   if (!pidAlive(pid)) {
     await fs.rm(file, { force: true });
-    await fs.rm(`${file}.ready`, { force: true });
+    await fs.rm(readyFile, { force: true });
     return null;
+  }
+  // Probe the choosing marker FIRST: a claim moves `.ready` -> `.lock`
+  // exactly once, so observing `.ready` absent means the published record
+  // (if any) is already in `.lock`. Probing in the other order could miss
+  // a claim whose rename lands between the two probes. A `.ready` file is
+  // choosing regardless of its content — the ticket inside it is not
+  // published yet, and contenders must wait for the owner to finish
+  // choosing before comparing tickets.
+  try {
+    await fs.access(readyFile);
+    return { choosing: true };
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
   }
   let raw;
   try {
@@ -85,15 +106,25 @@ export async function acquireTurnLock(home, provider = "default", {
   async function contenders({ reapOtherKeys = false } = {}) {
     const names = await fs.readdir(dir);
     const claims = [];
+    const seen = new Set();
     for (const name of names) {
-      if (name === ownName) continue;
-      const match = /^([0-9a-f]{64})-(\d+)-[0-9a-f-]{36}\.lock$/i.exec(name);
+      // The own claim is visible as `.ready` while choosing and as `.lock`
+      // once published; never treat either form as a competitor.
+      if (name === ownName || name === `${ownName}.ready`) continue;
+      // A claim is either a published `.lock` or a choosing `.lock.ready`.
+      // Canonicalize to the `.lock` name so the (ticket, name) tie-break
+      // compares the same name every contender sees; a claim is never
+      // listed twice if both forms exist (crash leftover).
+      const match = /^([0-9a-f]{64})-(\d+)-[0-9a-f-]{36}\.lock(\.ready)?$/i.exec(name);
       if (!match) continue;
+      const canonical = match[3] ? name.slice(0, -".ready".length) : name;
+      if (seen.has(canonical)) continue;
+      seen.add(canonical);
       const pid = Number(match[2]);
-      if (name.startsWith(prefix)) claims.push({ name, pid });
+      if (canonical.startsWith(prefix)) claims.push({ name: canonical, pid });
       else if (reapOtherKeys && !pidAlive(pid)) {
         // Also reap dead anonymous/retired keys that may never recur.
-        const file = path.join(dir, name);
+        const file = path.join(dir, canonical);
         await fs.rm(file, { force: true });
         await fs.rm(`${file}.ready`, { force: true });
       }
@@ -104,12 +135,15 @@ export async function acquireTurnLock(home, provider = "default", {
   try {
     check();
     await fs.mkdir(dir, { recursive: true });
-    const handle = await fs.open(lockPath, "wx", 0o600);
+    // Publish choosing before taking a ticket: the `.ready` file itself is
+    // the choosing marker. Ties are broken by the immutable contender name,
+    // not clock time or filesystem timestamps. No `.lock` file exists until
+    // the record is complete, so the publication rename below never
+    // overwrites a target another contender has open for reading.
+    const handle = await fs.open(readyPath, "wx", 0o600);
     created = true;
     await handle.close();
 
-    // Publish choosing before taking a ticket. Ties are broken by the
-    // immutable contender name, not clock time or filesystem timestamps.
     let highest = 0;
     for (const { name, pid } of await contenders({ reapOtherKeys: true })) {
       check();
@@ -120,10 +154,13 @@ export async function acquireTurnLock(home, provider = "default", {
       throw coded("TURN_LOCK_CORRUPT", "Turn lock ticket exhausted");
     }
     const ticket = highest + 1;
+    // Fill in the choosing marker in place: no contender ever parses the
+    // `.ready` file, so this cannot tear a read. The rename then publishes
+    // the complete record atomically onto a pathname that does not exist.
     await fs.writeFile(readyPath, JSON.stringify({
       pid: process.pid, lockId, turnId, conversationId: convId,
       provider: providerKey, ticket, acquiredAt: Date.now(),
-    }) + "\n", { flag: "wx", mode: 0o600 });
+    }) + "\n", { mode: 0o600 });
     await fs.rename(readyPath, lockPath);
 
     for (;;) {
