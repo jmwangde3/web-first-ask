@@ -506,7 +506,48 @@ export function buildDeleteConversationJs(targetUrl) {
       return null;
     }, 4000);
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
+    // Snapshot the menus already visible BEFORE this click: a menu that
+    // was open before the click cannot be the one this click opened — it
+    // is a stale menu (e.g. another session's), and its delete item must
+    // never be taken (clicking it would open the wrong session's confirm
+    // dialog). Only menus that become visible after the click are
+    // candidates. A menu node that exists before the click but is
+    // invisible (the usual Radix shape — 31 [role="menu"] nodes, almost
+    // all invisible) is unaffected: it only counts once it turns visible.
+    const preVisibleMenus = new Set(
+      [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible)
+    );
     menuBtn.click();
+    // r18 item 1 — Radix menus render asynchronously: the menu (and its
+    // items) may not exist yet when menuBtn.click() returns, so the old
+    // one-shot lookup raced the render and reported
+    // delete_menu_item_not_found even when the menu would have appeared a
+    // few hundred ms later (r17 live: the menu items DO have
+    // role="menuitem", so the r17 selector fix was not the point — timing
+    // is the remaining suspect (a)). Poll up to ~5 s at ~250 ms for a
+    // visible menu holding a delete item instead of looking once.
+    // Two failures are distinguished, so the next live round can tell
+    // them apart without a fresh DOM capture:
+    //  - no visible menu appears at all within the window:
+    //    delete_menu_not_opened — the button was clicked but the menu
+    //    never rendered (timing/rendering, not a missing item);
+    //  - a visible menu appears but holds no delete item:
+    //    delete_menu_item_not_found, with the visible menu's item texts
+    //    in diagnostics so the next round can see which menu opened.
+    // Guardrails unchanged (r16/r17): only inside a visible menu
+    // container, last in document order wins, never outside a menu.
+    // One addition: menus already visible before the click are excluded
+    // (preVisibleMenus below) — a stale menu from another session must
+    // never supply the delete item, even if the just-opened menu renders
+    // late and the stale one is the only visible menu for the first
+    // polls; the poll keeps waiting for the menu this click opened.
+    let menuSeen = false;
+    let seenMenuItems = [];
+    const describeBtn = (btn) => ({
+      tag: btn ? btn.tagName : null,
+      ariaLabel: btn && typeof btn.getAttribute === "function" ? btn.getAttribute("aria-label") : null,
+      text: firstLine(btn),
+    });
     const deleteItem = await waitFor(() => {
       // r17 item 2 — menu items are BUTTONs, not menuitems. Live DOM
       // captured by the verifier after opening the menu (REPORT-4f8f8db5.md
@@ -535,15 +576,44 @@ export function buildDeleteConversationJs(targetUrl) {
         const t = firstLine(el);
         return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
       };
-      const menus = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')].filter(isVisible);
+      const menus = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')]
+        .filter(isVisible)
+        .filter((m) => !preVisibleMenus.has(m));
+      if (menus.length > 0) {
+        menuSeen = true;
+        // Latest snapshot of what the visible menu(s) hold, for the
+        // delete_menu_item_not_found diagnostics below.
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"], [role="button"], button')]
+            .filter(isVisible)
+            .map((it) => firstLine(it))
+        );
+      }
       for (let i = menus.length - 1; i >= 0; i -= 1) {
         const items = [...menus[i].querySelectorAll('[role="menuitem"], [role="button"], button')].filter(isVisible);
         const hit = items.find(isDeleteText);
         if (hit) return hit;
       }
       return null;
-    }, 4000);
-    if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found" };
+    }, 5000, 250);
+    if (!deleteItem) {
+      if (!menuSeen) {
+        return {
+          success: false,
+          reason: "delete_menu_not_opened",
+          diagnostics: {
+            detail: "按钮已点击但无可见菜单",
+            menuButton: describeBtn(menuBtn),
+            waitedMs: 5000,
+          },
+        };
+      }
+      return {
+        success: false,
+        reason: "delete_menu_item_not_found",
+        diagnostics: { menuItems: seenMenuItems },
+      };
+    }
     deleteItem.click();
     const confirmBtn = await waitFor(() => {
       const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"]')].filter((d) => {

@@ -452,6 +452,10 @@ async function performSessionCleanup({
       status: "failed",
       reason: res?.reason || "delete_eval_failed",
       url: cleanupTargetUrl,
+      // Round 18, item 1: pass the adapter's delete diagnostics through so
+      // evidence.sessionCleanup carries them (menu-not-opened vs
+      // item-not-found) instead of only the reason code.
+      ...(res?.diagnostics ? { diagnostics: res.diagnostics } : {}),
     };
   } catch (error) {
     try {

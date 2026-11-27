@@ -548,6 +548,44 @@ test("cleanup failure does not affect turn completion status", async () => {
   });
 });
 
+test("r18: cleanup failure diagnostics reach evidence.sessionCleanup", async () => {
+  await withHome(async (home) => {
+    await conversationStore.saveSession(home, "chatgpt", "thread-fail-diag", {
+      conversationUrl: CHATGPT_URL,
+      turnCount: 1,
+      invalidated: true,
+    });
+
+    const openUrls = [];
+    const deps = createEngineDeps({
+      actualUrls: [chatgptAdapter.url, CHATGPT_NEW_URL],
+      evalResults: [{
+        success: false,
+        reason: "delete_menu_not_opened",
+        diagnostics: {
+          detail: "按钮已点击但无可见菜单",
+          menuButton: { tag: "BUTTON", ariaLabel: "聊天操作", text: "" },
+          waitedMs: 5000,
+        },
+      }],
+      adapters: {
+        chatgpt: {
+          ...chatgptAdapter,
+          buildDeleteConversationJs: () => "/* menuitem mock delete */",
+        },
+      },
+      openUrls,
+    });
+
+    const result = await runEngine(home, "thread-fail-diag", deps);
+    assert.equal(result.status, "completed");
+    assert.equal(result.evidence.sessionCleanup?.status, "failed");
+    assert.equal(result.evidence.sessionCleanup?.reason, "delete_menu_not_opened");
+    assert.equal(result.evidence.sessionCleanup?.diagnostics?.detail, "按钮已点击但无可见菜单");
+    assert.equal(result.evidence.sessionCleanup?.diagnostics?.menuButton?.ariaLabel, "聊天操作");
+  });
+});
+
 test("aborted signal skips cleanup execution", async () => {
   await withHome(async (home) => {
     await conversationStore.saveSession(home, "chatgpt", "thread-abort", {

@@ -95,7 +95,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       stats.deletes += 1;
       return value?.success
         ? { success: true }
-        : { success: false, reason: value?.reason || "delete_eval_failed" };
+        // Round 18, item 1: the adapter's delete diagnostics (button info,
+        // visible menu item texts) pass through so the failure is locatable
+        // from the cleanup output instead of only the reason code.
+        : { success: false, reason: value?.reason || "delete_eval_failed", ...(value?.diagnostics ? { diagnostics: value.diagnostics } : {}) };
     } catch (error) {
       return { success: false, reason: error?.message || String(error) };
     }
@@ -171,7 +174,9 @@ export async function deleteOneOffConversation({
     const outcome = await deleteConversation({ provider, conversationUrl });
     return outcome?.success
       ? { status: "deleted", provider, conversationUrl }
-      : { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed" };
+      // Round 18, item 1: pass the adapter's delete diagnostics through so
+      // result.cleanup carries them (menu-not-opened vs item-not-found).
+      : { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed", ...(outcome?.diagnostics ? { diagnostics: outcome.diagnostics } : {}) };
   } finally {
     if (deleteConversation && typeof deleteConversation.close === "function") {
       try { await deleteConversation.close(); } catch {}

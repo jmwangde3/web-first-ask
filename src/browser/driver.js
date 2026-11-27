@@ -660,6 +660,206 @@ export async function typePrompt(cdp, sessionId, adapter, text, {
 }
 
 /**
+ * R18 (2026-11-28): describe every `input[type="file"]` on the page, for
+ * ATTACH_UPLOAD_FAILED diagnostics. The setter's protocol success says
+ * nothing about whether the files landed in the page's upload state, and
+ * the r17 live failure (`setterInputFound=true`, `setterInputFiles=[]`,
+ * `chipCount=0` on ChatGPT) cannot distinguish "setter hit a dead input",
+ * "React consumed and rejected the file" and "chip rendered under a
+ * different class". This snapshot is taken BEFORE the setter (the exact
+ * node the setter will target) and again at failure time (is it still in
+ * the DOM, did its files change). It reports, per input: tag/type/accept/
+ * multiple/disabled, visibility + rect, whether it lives inside an open
+ * shadow root (and its host tag — `document.querySelector` cannot see
+ * there, while the CDP DOM domain may return such a node), and
+ * `files.length` at capture time. `matchedCount` counts inputs matching
+ * the adapter selector (via `el.matches`, so shadow-DOM matches count
+ * too); `totalFileInputs` counts all file inputs, so a wrong-first-match
+ * shows up as `matchedCount > 1` or as a target whose description does
+ * not look like the composer's input. Iframes are censused (same-origin
+ * only; cross-origin frames report `iframeFileInputs: null`). The
+ * evaluate is best-effort: any failure returns null and never changes
+ * the attach outcome.
+ */
+export function buildFileInputDescribeJs(selector) {
+  return `(() => {
+  // __wfaFileInputDescribe__
+  const sel = ${JSON.stringify(selector)};
+  const describeOne = (el, inShadow, shadowHost) => {
+    let rect = null;
+    try { const r = el.getBoundingClientRect(); rect = { width: Math.round(r.width), height: Math.round(r.height) }; } catch {}
+    let visible = false;
+    try {
+      const cs = (typeof window.getComputedStyle === "function") ? window.getComputedStyle(el) : null;
+      visible = Boolean(rect && rect.width > 0 && rect.height > 0) && (!cs || (cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0"));
+    } catch {}
+    let filesCount = null;
+    let filesNames = [];
+    try { if (el.files) { filesCount = el.files.length; filesNames = [...el.files].map((f) => f.name).slice(0, 3); } } catch {}
+    return {
+      tag: el.tagName || null,
+      type: (typeof el.getAttribute === "function") ? el.getAttribute("type") : null,
+      accept: (typeof el.getAttribute === "function") ? el.getAttribute("accept") : null,
+      multiple: Boolean(el.multiple),
+      disabled: Boolean(el.disabled),
+      visible,
+      rect,
+      inShadowRoot: Boolean(inShadow),
+      shadowHost: shadowHost || null,
+      filesCount,
+      filesNames,
+    };
+  };
+  const els = [];
+  const seen = new Set();
+  const collect = (root, inShadow, host) => {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    for (const el of root.querySelectorAll('input[type="file"]')) {
+      if (!seen.has(el)) { seen.add(el); els.push({ el, inShadow, host }); }
+    }
+    for (const el of root.querySelectorAll("*")) {
+      try { if (el.shadowRoot) collect(el.shadowRoot, true, el.tagName || null); } catch {}
+    }
+  };
+  try { collect(document, false, null); } catch (e) { return { error: "collect_failed:" + String((e && e.message) || e) }; }
+  let matchedCount = 0;
+  let target = null;
+  for (const item of els) {
+    let hit = false;
+    try { hit = (typeof item.el.matches === "function") && item.el.matches(sel); } catch {}
+    if (hit) {
+      matchedCount += 1;
+      if (!target) target = describeOne(item.el, item.inShadow, item.host);
+    }
+  }
+  let iframeCount = 0;
+  let iframeFileInputs = null;
+  try {
+    const frames = [...document.querySelectorAll("iframe")];
+    iframeCount = frames.length;
+    let accessible = false;
+    let n = 0;
+    for (const f of frames) {
+      try { const d = f.contentDocument; if (d) { accessible = true; n += d.querySelectorAll('input[type="file"]').length; } } catch {}
+    }
+    iframeFileInputs = iframeCount === 0 ? 0 : (accessible ? n : null);
+  } catch {}
+  return {
+    selector: sel,
+    matchedCount,
+    totalFileInputs: els.length,
+    target,
+    inputs: els.slice(0, 5).map((item) => describeOne(item.el, item.inShadow, item.host)),
+    iframeCount,
+    iframeFileInputs,
+  };
+})()`;
+}
+
+export async function describeFileInputs(cdp, sessionId, adapter) {
+  const selector = adapter?.fileInputSelector || 'input[type="file"]';
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: buildFileInputDescribeJs(selector),
+      returnByValue: true,
+    }, sessionId);
+    const result = res?.result;
+    if (!result || result.exceptionDetails || !("value" in result)) return null;
+    const v = result.value;
+    if (!v || typeof v !== "object" || !("matchedCount" in v)) return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * R18 (2026-11-28): one-shot page-state snapshot taken AFTER the chip
+ * verify loop fails, so the next live run can tell "page rejected the
+ * file" from "chip rendered where the verify selector does not look".
+ * Reports: whether the file basename appears anywhere in the page text
+ * (a chip under a different class still shows the name), how many
+ * `*attachment*`-class nodes exist and their classes, whether any
+ * uploading/processing indicator text is visible (a slow server-side
+ * upload still in flight when the 7 s verify window expired), and the
+ * file inputs' `files.length` at failure time. Best-effort only; a
+ * failed snapshot returns null and never changes the outcome.
+ */
+export function buildAttachPageStateJs(fileNames) {
+  const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  return `(() => {
+  // __wfaAttachPageState__
+  const bases = ${JSON.stringify(bases)};
+  let fileNameSeenCount = 0;
+  const fileNameSeenTexts = [];
+  try {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const seenSnippets = new Set();
+    let node;
+    while ((node = walker.nextNode())) {
+      const t = node.nodeValue || "";
+      for (const b of bases) {
+        if (b && t.indexOf(b) !== -1) {
+          fileNameSeenCount += 1;
+          const snippet = t.trim().slice(0, 120);
+          if (snippet && !seenSnippets.has(snippet) && fileNameSeenTexts.length < 3) { seenSnippets.add(snippet); fileNameSeenTexts.push(snippet); }
+        }
+      }
+      if (fileNameSeenCount > 50) break;
+    }
+  } catch {}
+  let attachmentLikeCount = 0;
+  const attachmentLikeClasses = [];
+  try {
+    const like = [...document.querySelectorAll('[class*="attachment"], [class*="Attachment"]')];
+    attachmentLikeCount = like.length;
+    const seenCls = new Set();
+    for (const el of like.slice(0, 8)) {
+      const rawCls = (el && el.className && el.className.baseVal !== undefined) ? el.className.baseVal : el.className;
+      const c = String(rawCls || "").slice(0, 100);
+      if (c && !seenCls.has(c)) { seenCls.add(c); attachmentLikeClasses.push(c); }
+      if (attachmentLikeClasses.length >= 5) break;
+    }
+  } catch {}
+  let uploadIndicators = [];
+  try {
+    const bodyText = (document.body && (document.body.innerText || document.body.textContent || "")) || "";
+    const pats = ["Uploading", "uploading", "正在上传", "上传中", "处理中", "Processing"];
+    uploadIndicators = pats.filter((p) => bodyText.indexOf(p) !== -1);
+  } catch {}
+  let fileInputs = [];
+  try {
+    fileInputs = [...document.querySelectorAll('input[type="file"]')].map((el) => ({ filesCount: (el.files ? el.files.length : null) }));
+  } catch {}
+  return {
+    fileNameSeenCount,
+    fileNameSeenTexts,
+    attachmentLikeCount,
+    attachmentLikeClasses,
+    uploadIndicators,
+    fileInputs,
+    inputStillPresent: fileInputs.length > 0,
+  };
+})()`;
+}
+
+export async function snapshotAttachPageState(cdp, sessionId, fileNames) {
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: buildAttachPageStateJs(fileNames),
+      returnByValue: true,
+    }, sessionId);
+    const result = res?.result;
+    if (!result || result.exceptionDetails || !("value" in result)) return null;
+    const v = result.value;
+    if (!v || typeof v !== "object" || !("fileNameSeenCount" in v)) return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 批次 D 新增：为 native CDP 附加文件到 Provider 界面
  * @param {object} cdp CDP 客户端连接
  * @param {string} sessionId 当前页面的 Target Session ID
@@ -750,8 +950,22 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     }
   }
 
+  // R18: describe the input(s) before the setter runs, so a failure can
+  // say which node the setter targeted (tag/type/accept/visibility,
+  // shadow-DOM/iframe, files already held). Best-effort only.
+  let inputDesc = null;
+  try {
+    inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+  } catch {
+    inputDesc = null;
+  }
+
   if (!fileNodeId && !backendNodeId) {
-    throw new WfaError("ATTACH_UPLOAD_FAILED", `File input element not found for selector: ${selector}`);
+    throw new WfaError(
+      "ATTACH_UPLOAD_FAILED",
+      `File input element not found for selector: ${selector}` +
+        (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc })}` : "")
+    );
   }
 
   if (signal?.aborted) {
@@ -775,7 +989,11 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
       }, sessionId);
     }
   } catch (err) {
-    throw new WfaError("ATTACH_UPLOAD_FAILED", `CDP DOM.setFileInputFiles failed: ${err.message || String(err)}`);
+    throw new WfaError(
+      "ATTACH_UPLOAD_FAILED",
+      `CDP DOM.setFileInputFiles failed: ${err.message || String(err)}` +
+        (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc })}` : "")
+    );
   }
 
   // D3（2026-11-26，r3 排查）：setter 自身的成败在此之前是不可观测的——
@@ -874,6 +1092,26 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     intervalMs: attachmentVerifyIntervalMs,
   });
   if (diag && !diag.present) {
+    // R18: re-describe the input(s) and snapshot the page at failure time,
+    // so the next live run can distinguish "setter hit a dead/wrong input"
+    // (inputDesc.target vs inputDescAfter.target, filesCount), "page
+    // rejected the file" (no filename anywhere, no attachment-like node)
+    // and "chip rendered where the verify selector does not look"
+    // (pollState.fileNameSeenCount > 0 or attachmentLikeCount > 0 while
+    // chipCount stayed 0). Both snapshots are best-effort; a null only
+    // means that snapshot itself failed, never a pass/fail signal.
+    let inputDescAfter = null;
+    let pollState = null;
+    try {
+      inputDescAfter = await describeFileInputs(cdp, sessionId, adapter);
+    } catch {
+      inputDescAfter = null;
+    }
+    try {
+      pollState = await snapshotAttachPageState(cdp, sessionId, absolutePaths);
+    } catch {
+      pollState = null;
+    }
     // D3（2026-11-26，r3 排查）：旧消息只带 inputFiles / chipCount，丢掉了
     // 恰好能区分失败原因的字段——matched（chip 里有无文件名）、chipTexts
     // （命中的 chip 是不是空壳）、sendReady（chip 对了但发送按钮未就绪）。
@@ -891,6 +1129,11 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           setterInputFiles,
           setterInputFound,
           changeEventDispatched,
+          pollCount: diag?.pollCount ?? null,
+          maxChipCount: diag?.maxChipCount ?? null,
+          inputDesc,
+          inputDescAfter,
+          pollState,
         })}`
     );
   }
@@ -922,6 +1165,11 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
     : null;
   if (!verifyJs) return null;
   let diag = null;
+  // R18: how many polls ran and the highest chipCount ever seen — a chip
+  // that flickered and vanished (maxChipCount > 0 with a final 0) is a
+  // different failure from one that never rendered at all.
+  let pollCount = 0;
+  let maxChipCount = 0;
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     if (signal?.aborted) {
@@ -933,11 +1181,16 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
       expression: verifyJs,
       returnByValue: true,
     }, sessionId);
+    pollCount += 1;
     diag = res?.result?.value || null;
+    if (diag && Number.isFinite(diag.chipCount)) {
+      maxChipCount = Math.max(maxChipCount, diag.chipCount);
+    }
     if (diag?.present) break;
     await sleep(intervalMs);
   }
-  return diag;
+  if (!diag) return null;
+  return { ...diag, pollCount, maxChipCount };
 }
 
 // D3 提交后确认（2026-11-26 真机复现）：prompt 发出后，在会话里按文件名
