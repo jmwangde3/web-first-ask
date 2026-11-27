@@ -1,5 +1,6 @@
 import { getHomeDir } from "../paths.js";
 import { WfaError } from "../errors.js";
+import { sleep as defaultSleep } from "../util.js";
 import { recoverBrowser } from "../browser/recovery.js";
 import { connectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
@@ -7,6 +8,8 @@ import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import * as defaultConversationStore from "../browser/conversation-store.js";
+import * as defaultTurnStore from "../broker/turn-store.js";
+import { TERMINAL_STATES } from "../broker/turns.js";
 
 // F7 — explicit cleanup trigger (`wfa cdp cleanup`).
 //
@@ -28,46 +31,77 @@ const DEFAULT_ADAPTERS = {
 
 const CLEANUP_PROVIDERS = ["chatgpt", "gemini", "claude"];
 
-// One delete attempt over CDP: open the conversation URL, evaluate the
-// adapter's delete script, close the tab. Returns the { success, reason }
-// shape cleanupCreatedConversations expects from its deleteConversation hook.
+// D11 — bulk mode: ONE provider tab for the whole sweep.
 //
-// The returned function keeps no tab between calls yet (D11 bulk mode in
-// makeDeleteConversation below reuses one tab); callers that hold a hook
-// across several deletes should call `hook.close()` when done so a shared
-// tab is not left open.
-export function makeDeleteConversation({ cdp, driver, adapters }) {
+// The adapters' buildDeleteConversationJs is URL-specific: it refuses
+// with target_url_mismatch unless location.pathname matches the target
+// URL, so the single tab is NAVIGATED to each conversation URL in turn
+// (Page.navigate) instead of opening a new tab per URL. A failed
+// navigate falls back to opening a fresh tab for that URL, so one stale
+// tab cannot fail the whole sweep. Between deletes the hook waits a
+// randomized 4–6 s (requirements §三.5 batch pace); the longer
+// inter-batch pause lives in runCdpCleanup, which closes the shared tab
+// between sessions. Callers must call `hook.close()` when done.
+// `hook.stats` reports { tabsOpened, navigations, deletes } for the run.
+export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultSleep, random = Math.random } = {}) {
+  const stats = { tabsOpened: 0, navigations: 0, deletes: 0 };
+  let tab = null; // { targetId, sessionId }
+  let tabProvider = null;
+
+  const closeTab = async () => {
+    if (tab?.targetId) {
+      try {
+        await cdp.send("Target.closeTarget", { targetId: tab.targetId });
+      } catch {}
+    }
+    tab = null;
+    tabProvider = null;
+  };
+
   const del = async ({ provider, conversationUrl }) => {
     const adapter = adapters?.[provider];
     const script = typeof adapter?.buildDeleteConversationJs === "function"
       ? adapter.buildDeleteConversationJs(conversationUrl)
       : null;
     if (!script) return { success: false, reason: "adapter_delete_not_supported" };
-    let tab = null;
+    // Randomized 4–6 s spacing between deletes, never before the first.
+    if (stats.deletes > 0) {
+      await sleep(4000 + random() * 2000);
+    }
     try {
-      tab = await driver.openTab(cdp, conversationUrl, { timeoutMs: 15000 });
+      if (tab && tabProvider === provider) {
+        try {
+          await cdp.send("Page.navigate", { url: conversationUrl }, tab.sessionId);
+          stats.navigations += 1;
+        } catch {
+          // Stale tab: drop it and open a fresh one for this URL.
+          await closeTab();
+          tab = await driver.openTab(cdp, conversationUrl, { timeoutMs: 15000 });
+          tabProvider = provider;
+          stats.tabsOpened += 1;
+        }
+      } else {
+        if (tab) await closeTab();
+        tab = await driver.openTab(cdp, conversationUrl, { timeoutMs: 15000 });
+        tabProvider = provider;
+        stats.tabsOpened += 1;
+      }
       const evalResult = await cdp.send("Runtime.evaluate", {
         expression: script,
         awaitPromise: true,
         returnByValue: true,
       }, tab.sessionId);
       const value = evalResult?.result?.value;
+      stats.deletes += 1;
       return value?.success
         ? { success: true }
         : { success: false, reason: value?.reason || "delete_eval_failed" };
     } catch (error) {
       return { success: false, reason: error?.message || String(error) };
-    } finally {
-      if (tab?.targetId) {
-        try {
-          await cdp.send("Target.closeTarget", { targetId: tab.targetId });
-        } catch {}
-      }
     }
   };
-  // No shared tab to close for the one-tab-per-delete shape; present so
-  // callers can close unconditionally once the hook grows a shared tab.
-  del.close = async () => {};
+  del.close = closeTab;
+  del.stats = stats;
   return del;
 }
 
@@ -148,12 +182,33 @@ export async function deleteOneOffConversation({
   }
 }
 
+// D11 — bulk cleanup flags (verified per-branch reality on `muse`:
+// none of --all / --keep-unfinished / --keep-named existed here; the F7
+// status row's "Live pass" listing them describes another branch, not
+// this one):
+// - --all: delete every wfa-created conversation in scope. That is also
+//   the default when no --conversation-id / --run-id narrows the scope,
+//   so --all only makes the bulk intent explicit.
+// - --keep-unfinished: keep a session that still has a non-terminal turn
+//   (queued / running / needs_human / takeover in the turn store). The
+//   turn store is read once, read-only; if it cannot be read the session
+//   is kept with reason turn_store_unreadable (fail-closed toward keeping).
+// - --keep-named: keep named continue-chat sessions. On this branch every
+//   stored session IS named: one-off runs never write a store record
+//   (runCdpTurn saves a session only when a conversationId exists), so
+//   with --keep-named the store-based delete set is empty and the command
+//   reports each URL skipped with reason named_session_kept.
+const BATCH_PAUSE_MIN_MS = 10000;
+const BATCH_PAUSE_MAX_MS = 20000;
+
 export async function runCdpCleanup({
   home,
   provider,
   conversationId,
   runId,
   dryRun = false,
+  keepUnfinished = false,
+  keepNamed = false,
   chromePath,
   adapters,
   recover,
@@ -161,6 +216,9 @@ export async function runCdpCleanup({
   driver,
   conversationStore,
   cleanupFn,
+  turnStore,
+  sleep = defaultSleep,
+  random = Math.random,
 } = {}) {
   const effectiveHome = home || getHomeDir();
   const store = conversationStore || defaultConversationStore;
@@ -179,9 +237,31 @@ export async function runCdpCleanup({
         ...(provider !== undefined ? { providers: [provider] } : {}),
       });
 
+  // --keep-unfinished needs the turn store once for the whole sweep.
+  // Read lazily: only when the flag is on. A read failure keeps every
+  // session in this run (fail-closed toward keeping, per session).
+  let turnsByConversation = null;
+  let turnStoreError = null;
+  if (keepUnfinished) {
+    try {
+      const readTurnsFn = turnStore?.readTurns || defaultTurnStore.readTurns;
+      const turns = await readTurnsFn(effectiveHome);
+      turnsByConversation = new Map();
+      for (const turn of turns) {
+        if (!turn?.conversationId) continue;
+        if (!turnsByConversation.has(turn.conversationId)) turnsByConversation.set(turn.conversationId, []);
+        turnsByConversation.get(turn.conversationId).push(turn);
+      }
+    } catch (error) {
+      turnStoreError = error;
+    }
+  }
+
   // Phase one: list what would be deleted, without a browser. Dry runs stop
   // here; real runs reuse this list so Chrome only starts when there is
-  // something to delete.
+  // something to delete. The --keep-* filters apply here, once: a filtered
+  // session is never passed to phase two, so the decision cannot drift
+  // between preview and delete.
   const sessions = [];
   let totalWouldDelete = 0;
   for (const identity of identities) {
@@ -189,14 +269,32 @@ export async function runCdpCleanup({
       ...(runId !== undefined ? { runId } : {}),
       dryRun: true,
     });
-    totalWouldDelete += preview.wouldDelete.length;
+    let wouldDelete = [...preview.wouldDelete];
+    let skipped = [];
+    if (keepNamed && wouldDelete.length) {
+      skipped = wouldDelete.map((url) => ({ conversationUrl: url, reason: "named_session_kept" }));
+      wouldDelete = [];
+    } else if (keepUnfinished && wouldDelete.length) {
+      if (turnStoreError) {
+        skipped = wouldDelete.map((url) => ({ conversationUrl: url, reason: "turn_store_unreadable" }));
+        wouldDelete = [];
+      } else {
+        const turns = turnsByConversation?.get(identity.conversationId) ?? [];
+        const unfinished = turns.some((t) => !TERMINAL_STATES.includes(t.state));
+        if (unfinished) {
+          skipped = wouldDelete.map((url) => ({ conversationUrl: url, reason: "unfinished_turn" }));
+          wouldDelete = [];
+        }
+      }
+    }
+    totalWouldDelete += wouldDelete.length;
     sessions.push({
       provider: identity.provider,
       conversationId: identity.conversationId,
-      wouldDelete: preview.wouldDelete,
+      wouldDelete,
       deleted: [],
       failed: [],
-      skipped: [],
+      skipped,
     });
   }
 
@@ -206,8 +304,9 @@ export async function runCdpCleanup({
     sessions,
     deleted: [],
     failed: [],
-    skipped: [],
+    skipped: sessions.flatMap((s) => s.skipped),
     wouldDelete: sessions.flatMap((s) => s.wouldDelete),
+    bulk: { tabsOpened: 0, navigations: 0, deletes: 0 },
   };
   if (dryRun || totalWouldDelete === 0) return aggregate;
 
@@ -240,10 +339,14 @@ export async function runCdpCleanup({
   }
 
   let cdp = null;
+  let deleteConversation = null;
   try {
     cdp = await connectFn(recovery.chrome.port);
-    const deleteConversation = makeDeleteConversation({ cdp, driver: driverImpl, adapters: adaptersImpl });
-    for (const session of sessions) {
+    deleteConversation = makeDeleteConversation({
+      cdp, driver: driverImpl, adapters: adaptersImpl, sleep, random,
+    });
+    for (let i = 0; i < sessions.length; i++) {
+      const session = sessions[i];
       if (!session.wouldDelete.length) continue;
       const result = await cleanup(effectiveHome, session.provider, session.conversationId, {
         ...(runId !== undefined ? { runId } : {}),
@@ -257,13 +360,26 @@ export async function runCdpCleanup({
       aggregate.failed.push(...result.failed);
       aggregate.skipped.push(...result.skipped);
       if (result.status === "partial") aggregate.status = "partial";
+      // Longer pause between batches (requirements §三.5): close the
+      // shared tab and wait 10–20 s before the next session's deletes.
+      const laterHasWork = sessions.slice(i + 1).some((s) => s.wouldDelete.length);
+      if (laterHasWork) {
+        if (typeof deleteConversation.close === "function") {
+          try { await deleteConversation.close(); } catch {}
+        }
+        await sleep(BATCH_PAUSE_MIN_MS + random() * (BATCH_PAUSE_MAX_MS - BATCH_PAUSE_MIN_MS));
+      }
     }
     // Targets are either deleted or failed-and-still-pending (a failed delete
     // keeps its URL in the target set for a later retry); nothing else
     // remains that "would" be deleted.
     aggregate.wouldDelete = aggregate.failed.map((f) => f.conversationUrl);
+    aggregate.bulk = { ...(deleteConversation.stats ?? { tabsOpened: 0, navigations: 0 }) };
     return aggregate;
   } finally {
+    if (deleteConversation && typeof deleteConversation.close === "function") {
+      try { await deleteConversation.close(); } catch {}
+    }
     if (cdp) {
       try {
         cdp.close();

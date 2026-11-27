@@ -149,6 +149,10 @@ test("F7 cleanup deletes exactly the created set, is idempotent, never touches p
       home,
       stdout: createMockStream(),
       stderr: createMockStream(),
+      // D11: the bulk hook paces 4–6 s between deletes and 10–20 s
+      // between batches for real; tests inject an instant sleep.
+      sleep: async () => {},
+      random: () => 0,
       recoverBrowser: async () => {
         recoverCalls += 1;
         return { chrome: { port: 9222 } };
@@ -204,6 +208,213 @@ test("F7 cleanup deletes exactly the created set, is idempotent, never touches p
     assert.equal(pre.createdByRun, false);
     assert.equal(pre.conversationUrl, CHATGPT_PREEXISTING);
     assert.deepEqual(pre.retired, []);
+  });
+});
+
+// --- D11: bulk mode + --all / --keep-unfinished / --keep-named ---
+
+const CHATGPT_MULTI_OLD = "https://chatgpt.com/c/multi-old";
+const CHATGPT_MULTI_NEW = "https://chatgpt.com/c/multi-new";
+
+async function seedMultiUrlSession(home) {
+  // One chatgpt session holding TWO created URLs (current + retired):
+  // the second save retires the first URL, both flagged createdByRun.
+  await saveSession(home, "chatgpt", "multi", {
+    conversationUrl: CHATGPT_MULTI_OLD,
+    turnCount: 1,
+    createdByRun: true,
+    createdRunId: "run-1",
+  });
+  await saveSession(home, "chatgpt", "multi", {
+    conversationUrl: CHATGPT_MULTI_NEW,
+    turnCount: 2,
+    createdByRun: true,
+    createdRunId: "run-1",
+  });
+  await saveSession(home, "gemini", "g-created", {
+    conversationUrl: GEMINI_CREATED,
+    turnCount: 1,
+    createdByRun: true,
+    createdRunId: "run-1",
+  });
+}
+
+function bulkDeps({ sleepCalls = [], openTabCalls = [], navigateCalls = [], navigateThrows = false } = {}) {
+  const fakeCdp = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { success: true } } };
+      }
+      if (method === "Page.navigate") {
+        navigateCalls.push(params?.url);
+        if (navigateThrows) throw new Error("stale tab");
+        return {};
+      }
+      if (method === "Target.closeTarget") return {};
+      throw new Error(`unexpected CDP ${method}`);
+    },
+    close: () => {},
+  };
+  return {
+    fakeCdp,
+    sleepCalls,
+    openTabCalls,
+    navigateCalls,
+    recoverBrowser: async () => ({ chrome: { port: 9222 } }),
+    connectCdp: async () => fakeCdp,
+    driver: {
+      openTab: async (_cdp, url) => {
+        openTabCalls.push(url);
+        return { targetId: `tab-${openTabCalls.length}`, sessionId: "s1" };
+      },
+    },
+    adapters: {
+      chatgpt: { buildDeleteConversationJs: (url) => `delete(${JSON.stringify(url)})` },
+      gemini: { buildDeleteConversationJs: (url) => `delete(${JSON.stringify(url)})` },
+      claude: { buildDeleteConversationJs: (url) => `delete(${JSON.stringify(url)})` },
+    },
+    sleep: async (ms) => { sleepCalls.push(ms); },
+    random: () => 0,
+  };
+}
+
+test("D11 bulk: one tab per provider, navigated between URLs, 4-6 s spacing + 10-20 s batch pause", async () => {
+  await withHome(async (home) => {
+    await seedMultiUrlSession(home);
+    const openTabCalls = [];
+    const navigateCalls = [];
+    const sleepCalls = [];
+    const deps = bulkDeps({ openTabCalls, navigateCalls, sleepCalls });
+    const stdout = createMockStream();
+    const res = await runCdpCommand(["cleanup", "--json"], {
+      home, stdout, stderr: createMockStream(), ...deps,
+    });
+    assert.equal(res.code, 0);
+    const parsed = JSON.parse(stdout.output);
+    assert.deepEqual([...parsed.deleted].sort(), [CHATGPT_MULTI_OLD, CHATGPT_MULTI_NEW, GEMINI_CREATED].sort());
+    assert.deepEqual(parsed.failed, []);
+    // One tab opened per provider (chatgpt opened once for its two URLs,
+    // gemini once for its one); the chatgpt tab is navigated from the
+    // current URL to the retired one (listCreatedConversations yields the
+    // current URL first, retired entries after).
+    assert.equal(openTabCalls.length, 2, `openTab calls: ${JSON.stringify(openTabCalls)}`);
+    assert.deepEqual(navigateCalls, [CHATGPT_MULTI_OLD]);
+    assert.deepEqual(parsed.bulk, { tabsOpened: 2, navigations: 1, deletes: 3 });
+    // Inter-delete spacing (4000 ms with random() = 0) before the 2nd and
+    // 3rd deletes, one 10000 ms batch pause between the sessions.
+    assert.deepEqual(sleepCalls, [4000, 10000, 4000]);
+  });
+});
+
+test("D11 bulk: a failed navigate falls back to a fresh tab and still deletes", async () => {
+  await withHome(async (home) => {
+    await seedMultiUrlSession(home);
+    const openTabCalls = [];
+    const navigateCalls = [];
+    const deps = bulkDeps({ openTabCalls, navigateCalls, navigateThrows: true });
+    const stdout = createMockStream();
+    const res = await runCdpCommand(["cleanup", "--provider", "chatgpt", "--json"], {
+      home, stdout, stderr: createMockStream(), ...deps,
+    });
+    assert.equal(res.code, 0);
+    const parsed = JSON.parse(stdout.output);
+    assert.deepEqual([...parsed.deleted].sort(), [CHATGPT_MULTI_OLD, CHATGPT_MULTI_NEW].sort());
+    assert.equal(openTabCalls.length, 2, "one fresh tab per URL when navigate fails");
+    assert.equal(navigateCalls.length, 1);
+  });
+});
+
+test("D11 flags: --keep-unfinished keeps a session with a running turn, deletes finished ones", async () => {
+  await withHome(async (home) => {
+    await seedCleanupSessions(home);
+    const { recordTurn } = await import("../src/broker/turn-store.js");
+    await recordTurn(home, {
+      id: "turn-running-1",
+      requestId: "req-running-1",
+      provider: "chatgpt",
+      conversationId: "run-created",
+      state: "running",
+      conversationUrl: CHATGPT_CREATED_1,
+    });
+
+    const dryOut = createMockStream();
+    const dry = await runCdpCommand(["cleanup", "--keep-unfinished", "--dry-run", "--json"], {
+      home, stdout: dryOut, stderr: createMockStream(), recoverBrowser: throwingBrowser(),
+    });
+    assert.equal(dry.code, 0);
+    const dryParsed = JSON.parse(dryOut.output);
+    assert.ok(!dryParsed.wouldDelete.includes(CHATGPT_CREATED_1), "running session is not a delete target");
+    assert.ok(dryParsed.wouldDelete.includes(CHATGPT_CREATED_2));
+    assert.ok(dryParsed.wouldDelete.includes(GEMINI_CREATED));
+    assert.deepEqual(dryParsed.skipped, [{ conversationUrl: CHATGPT_CREATED_1, reason: "unfinished_turn" }]);
+
+    const openTabCalls = [];
+    const deps = bulkDeps({ openTabCalls });
+    const out = createMockStream();
+    const real = await runCdpCommand(["cleanup", "--keep-unfinished", "--json"], {
+      home, stdout: out, stderr: createMockStream(), ...deps,
+    });
+    assert.equal(real.code, 0);
+    const parsed = JSON.parse(out.output);
+    assert.deepEqual([...parsed.deleted].sort(), [CHATGPT_CREATED_2, GEMINI_CREATED].sort());
+    assert.deepEqual(parsed.skipped, [{ conversationUrl: CHATGPT_CREATED_1, reason: "unfinished_turn" }]);
+    const kept = await loadSession(home, "chatgpt", "run-created");
+    assert.equal(kept.conversationUrl, CHATGPT_CREATED_1);
+    assert.deepEqual(kept.retired, []);
+  });
+});
+
+test("D11 flags: --keep-named keeps every stored (named) session and never launches a browser", async () => {
+  await withHome(async (home) => {
+    await seedCleanupSessions(home);
+    const dryOut = createMockStream();
+    const dry = await runCdpCommand(["cleanup", "--keep-named", "--dry-run", "--json"], {
+      home, stdout: dryOut, stderr: createMockStream(), recoverBrowser: throwingBrowser(),
+    });
+    assert.equal(dry.code, 0);
+    const dryParsed = JSON.parse(dryOut.output);
+    assert.deepEqual(dryParsed.wouldDelete, []);
+    assert.deepEqual(
+      [...dryParsed.skipped].sort((a, b) => a.conversationUrl.localeCompare(b.conversationUrl)),
+      [CHATGPT_CREATED_1, CHATGPT_CREATED_2, GEMINI_CREATED].map((url) => ({ conversationUrl: url, reason: "named_session_kept" })),
+    );
+
+    let recoverCalls = 0;
+    const out = createMockStream();
+    const real = await runCdpCommand(["cleanup", "--keep-named", "--json"], {
+      home,
+      stdout: out,
+      stderr: createMockStream(),
+      recoverBrowser: async () => {
+        recoverCalls += 1;
+        return { chrome: { port: 9222 } };
+      },
+    });
+    assert.equal(real.code, 0);
+    assert.deepEqual(JSON.parse(out.output).deleted, []);
+    assert.equal(recoverCalls, 0, "no browser launch when nothing is left to delete");
+  });
+});
+
+test("D11 flags: --all lists the whole created set; --all with --conversation-id is rejected", async () => {
+  await withHome(async (home) => {
+    await seedCleanupSessions(home);
+    const allOut = createMockStream();
+    const all = await runCdpCommand(["cleanup", "--all", "--dry-run", "--json"], {
+      home, stdout: allOut, stderr: createMockStream(), recoverBrowser: throwingBrowser(),
+    });
+    assert.equal(all.code, 0);
+    assert.deepEqual(
+      [...JSON.parse(allOut.output).wouldDelete].sort(),
+      [CHATGPT_CREATED_1, CHATGPT_CREATED_2, GEMINI_CREATED].sort(),
+    );
+
+    const bad = await runCdpCommand(
+      ["cleanup", "--all", "--provider", "chatgpt", "--conversation-id", "run-created", "--dry-run", "--json"],
+      { home, stdout: createMockStream(), stderr: createMockStream() },
+    );
+    assert.equal(bad.code, 1);
+    assert.equal(bad.error?.code, "INVALID_ARGUMENT");
   });
 });
 
