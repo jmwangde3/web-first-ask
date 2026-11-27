@@ -762,6 +762,8 @@ for the Chinese send label) before another fix round, then a 3-round
 re-run (≥30 min apart, broker stopped first). See the live
 verification section for `muse` @ `4f6577c` above.
 
+**Fix round 12 (2026-11-27, items 3–4 + follow-up): ACK diagnostics, Enter guard, engine surfacing.** No blind fix — root cause is still unestablished. (a) Per-poll diagnostics: `waitForAck` now records each poll as `{ t, userTurns, editorEmpty, stopVisible, readOk, conversationUrl, url }`, bounded to 60 samples (first 10 pinned + most recent 50), attached as `ackSamples` on every `SEND_UNCONFIRMED` error and every success return (`src/browser/driver.js`); the engine now surfaces them in the terminal evidence (`src/engines/cdp-engine.js` — success evidence and the `send_unconfirmed` evidence). The tab URL is NOT yet available from the read state (samples carry `url: null` until a read-state/adapter change provides it). (b) Enter guard: after the first ACK wait fails, one fresh read runs immediately before firing Enter; Enter fires only when the re-check proves still-unsent, otherwise the click is returned as success with zero Enter dispatches. Judgment call: a failed re-check read fails closed WITHOUT firing Enter (`submitAttempts: ["click"]`). Live verification (broker stopped first, English UI until F12 lands): the D3 ask 3× (≥30 min apart); if `send_unconfirmed` recurs, capture the full `ackSamples` array and check whether `readOk` went false mid-wait, whether `userTurns`/`editorEmpty` flickered, and what the last samples show; `submitAttempts ["click"]` alone means the guard held.
+
 **Symptom.** `wfa cdp ask --file <archive>` passes the attachment check, the prompt is submitted, but the
 provider receives no file. Gemini answers `REPO_UNREADABLE`; ChatGPT has historically answered
 "No file is attached".
@@ -1058,7 +1060,7 @@ that still restored 19 tabs, and `ask` runs at 15:25:5x / 15:30:5x plus probes a
 
 ### D11 — `wfa cdp cleanup` opens one new tab per conversation (P1, 2026-11-26)
 
-Filed on `main` @ `aff0446`; recorded here for round 12. **Status: not started on `muse`.**
+Filed on `main` @ `aff0446`; recorded here for round 12. **Status (2026-11-27, fix round 12): done in code, awaiting live verification.** Bulk mode reuses ONE provider tab — navigating it to each conversation URL (the adapters' delete scripts are URL-specific, with a fresh-tab fallback if a navigate fails) — with randomized 4–6 s spacing between deletes and a 10–20 s pause between sessions; `--all` / `--keep-unfinished` / `--keep-named` implemented (`src/engines/cdp-cli.js` → `src/engines/cdp-cleanup.js`). `--keep-unfinished` consults the turn store (fail-closed toward keeping); `--keep-named` keeps stored sessions, which on this branch are all named continue-chat sessions. Per-branch reality was verified on `muse` before the change: the flags did NOT exist here either (same gap as `neon`), so this round implemented them rather than assuming main's F7 row. Live verification: bulk-delete a set of wfa-created conversations and confirm exactly one tab is used, only `createdByWfa === true` sessions are deleted, and the counts (deleted/failed/skipped) are reported honestly.
 
 **Symptom.** Bulk cleanup of wfa-created conversations opens a fresh tab for every URL
 (`handleCleanup` → `driver.openTab(cdp, targetUrl)`), evaluates the delete script, then closes it. Deleting N
@@ -1088,7 +1090,7 @@ verify per-branch reality on `muse` before touching cleanup code.
 
 ### D12 — `wfa cdp login` off-origin redirect interrupts manual login (P2, 2026-11-26)
 
-Filed on `main` @ `c30a5d6`; recorded here for round 12. **Status: not started on `muse`.**
+Filed on `main` @ `c30a5d6`; recorded here for round 12. **Status (2026-11-27, fix round 12): done in code, awaiting live verification.** Default leaves the tab alone — manual login is never interrupted. With `--recover-off-origin` the 45 s / max-2 redirect still runs, but only after an in-page check finds no sign-in/2FA form (a probe failure fails closed, i.e. no redirect). The Chrome-close-on-exit issue is untouched (out of scope for D12). Live verification: start `wfa cdp login`, go through a slow manual login (password manager + 2FA, >45 s off-origin) and confirm the tab is never navigated back; then repeat with `--recover-off-origin` and confirm the redirect only fires off-form.
 
 **Symptom.** `wfa cdp login` opens the provider URL and polls. If the tab stays off the provider origin (for
 example Google's sign-in or 2FA pages) for 45 seconds, the command navigates it back to the provider URL
@@ -1112,7 +1114,7 @@ is not covered by this item.
 
 ### D13 — Windows concurrent lock publication fails with `fs.rename` `EPERM (-4048)` (P1, 2026-11-27)
 
-Filed on `main` @ `57bc092`; recorded here, not yet assigned to a round. **Status: not started on `muse`.**
+Filed on `main` @ `57bc092`; recorded here for round 12. **Status (2026-11-27, fix round 12): done in code, awaiting Windows live verification.** The `.ready` file is now the choosing marker itself (`src/broker/turn-lock.js`): the complete record is written into `.ready` and renamed onto a `.lock` pathname that does not exist — atomic on Windows, structurally incapable of the EPERM-from-overwriting-an-open-file failure. Contenders treat `*.lock.ready` as choosing (never parsed); the `.ready`-first probe order closes the straddle hole. `broker.lock` (`src/broker/lifecycle.js`) is unlinked under the reclamation guard first, then the temp file is renamed onto the absent pathname. No EPERM swallowed, no unbounded retries, no global serialization; exclusivity preserved. This Linux VM cannot reproduce the Windows EPERM — proof is the mechanism + Windows-semantics mock tests (fail on pre-fix) + repeated concurrency runs. Live verification (Windows, repeated 5× each): `node --test --test-concurrency=1 --test-timeout=20000 tests\turn-lock-scope.test.js tests\instance-lock-stale.test.js` plus the broker 8-concurrent test; expect no `EPERM (-4048)` and no `INVALID_ARGUMENT`.
 
 **Symptom.** Under 8-way concurrent contention (`tests/instance-lock-stale.test.js` and `tests/broker.test.js`),
 `fs.rename('.../*.lock.ready', '.../*.lock')` in `src/broker/turn-lock.js` (and `broker.lock` overwrite-rename in
@@ -1196,6 +1198,8 @@ instance (count `rich-textarea` / `[contenteditable="true"]` elements); the Task
 composer's submit control if any with a different label; editor `innerText`,
 `user-query` count, and whether a real Enter keypress in the focused editor
 submits.
+
+**Fix round 12 (2026-11-27): default is now Task.** Per requirements §一.3, `wfa cdp ask` and `wfa broker ask` now default `geminiMode` to `task` for new Gemini sessions; `--gemini-mode chat` is the opt-out and is now forwarded explicitly. Non-Gemini and fan-out runs are unaffected (the mode is never forwarded there). The engine default (`runCdpTurn`) stays `chat` for turns created without a mode — direct API turns without `geminiMode` still run Chat. One test update outside the mode files (`tests/broker-turn-fields-f1-f4.test.js:245`). Live re-verification: the same `TASKMODE_OK_2026` ask WITHOUT `--gemini-mode` must now run in Task mode.
 
 **Fix round 7 (2026-11-26): live-verified PASS, F1 fully done.** Live run on
 `muse` @ `613c099` (REPORT-c7ec2e6f.md §6.1): `status=completed`,
@@ -1291,10 +1295,7 @@ that set (never pre-existing; idempotent; dry-run/missing-hook report
 `wfa cdp cleanup` command (`src/engines/cdp-cli.js` → `src/engines/cdp-cleanup.js`,
 `--provider`/`--conversation-id`/`--run-id`/`--dry-run`/`--json`); a dry run
 lists `wouldDelete` without opening a browser, a real run opens Chrome once
-only when there is something to delete. No automatic post-run deletion is
-wired anywhere. Live-browser verification still outstanding. A run that opens
-a conversation but does not complete records no flag; its URL stays on the
-turn record.
+only when there is something to delete. **Fix round 12 (2026-11-27, item 6 — #22 auto-cleanup): automatic post-run deletion is now wired.** A one-off session (no `--conversation-id`) is deleted from the provider and its tab closed once the turn `completed` and the result is persisted; named continue-chat sessions, non-completed turns, `--no-wait` runs, and `--no-cleanup` are always kept, and a cleanup failure never fails the ask. One-off runs never write a conversation-store record, so the delete goes by the turn's own `conversationUrl`. Works on both `wfa cdp ask` and `wfa broker ask --wait`. Live verification: run a one-off ask to `completed`, confirm the conversation is deleted and the tab closed; repeat with `--no-cleanup` and with `--conversation-id` and confirm both are kept.
 
 Delete only the conversations this tool created, never pre-existing ones. Requires the adapter to track the
 conversation it opened.
@@ -1313,6 +1314,8 @@ new request id, attached archive or inline bundle). The broker POST /turns
 allowlist now forwards `files` (`src/broker/server.js`, `src/broker/turns.js`) so
 the attached archive actually reaches the runner. The ask-bridge path still only records
 the manual command. Live-run validation still outstanding.
+
+**Fix round 12 (2026-11-27, items 9 + 11): `--code-task` and the verification fallback.** `wfa cdp ask --code-task` (and `wfa broker ask --code-task`) auto-packages the working tree with the existing `--bundle-repo=zip` path (`archiveRepository`), attaches the archive, and appends verification instructions scoped to the provider's verified sandbox ability: ChatGPT runs `git apply --check` + full `npm test` itself; Gemini Chat (no git/node) and Claude (unverified) deliver a `diff -u` patch for the local agent to apply, check and test; Gemini Task (Node 18 < >=22.15) checks what it can and still hands over a patch. The local apply/check/test is execution, not thinking (rule #11). Rule recorded in `docs/provider-capabilities.md` (§验证兜底). Live verification: run a `--code-task` ask on ChatGPT and confirm the bundle attaches and the provider reports apply-check + full test results; run the same on Gemini Chat and confirm a `diff -u` patch is delivered with no claim of having run checks.
 
 When a provider cannot read the referenced repository, fall back to an inline source bundle or an attached
 archive automatically instead of returning `REPO_UNREADABLE` and stopping.
@@ -1343,6 +1346,8 @@ var) that records failed `wfa` commands with bounded log size/rotation and provi
 to append reproduction steps. Update the Skill so local agents only record how to reproduce `wfa` issues and
 never modify or fix `wfa` itself.
 
+**Status (2026-11-27, fix round 12): done in code.** Default-ON debug log (`<WFA_HOME>/debug.log`, JSONL, max 200 entries / 256 KiB, atomic temp-file + rename, oldest pruned first) records failed `wfa` commands automatically; opt-out via `--no-debug-log` or `WFA_DEBUG_LOG=0`. `wfa debug show [--limit N] [--json]` views entries; `wfa debug repro --task-id <id> --step "..."` appends reproduction steps. The log never records prompt/response contents (argv sanitized to flag names + an allowlist of values). Skill gained one line (32 → 33 lines): local agents only record how to reproduce a `wfa` issue and never modify or fix `wfa` itself. Caveat (by design): concurrent `wfa` processes appending simultaneously can lose an entry (read-modify-write race); the store lock was deliberately not reused.
+
 ### F12 — Bilingual EN/ZH web UI support for ChatGPT and Gemini (P2)
 
 Filed on `main` @ `57bc092` (requirements §三.6). Ensure all core interactions on ChatGPT and Gemini (send,
@@ -1355,6 +1360,8 @@ all: `uploadTriggerSelector` only has English `Upload & tools` (Chinese UI shows
 `button[aria-label="发送"]`. The verification ran on temporary patches taken from `neon` `c14af7b` (patch 18),
 which are NOT in `muse`'s code. A `muse`-native bilingual implementation is still missing; see
 `BUG-2026-11-27-GEMINI-ZH-SEND-SELECTOR.md`.
+
+**Status (2026-11-27, fix round 12): done in code, awaiting live verification on a zh-CN UI.** Implemented natively on `muse` (no neon port): Gemini `sendSelector` gained `button[aria-label="发送"]` (`gemini.js:22`); `uploadTriggerSelector` gained `button[aria-label="上传和工具"]` (`gemini.js:235`); the upload menu lookup gained a text fallback (`Upload files` or `上传`); the Gemini login probe gained `Google Account` / `Profile` variants (`gemini.js:460,462`). Audit: Gemini stop/Task/download/challenge/read-state/delete selectors and ChatGPT's selectors were already bilingual — no change there. Two gaps remain: (1) the `cdp login` fallback probe in `src/engines/cdp-cli.js` (used only when an adapter lacks `buildLoginProbeJs`) gained the same two EN variants in a follow-up commit, but the live EN-UI login path still needs a real check; (2) ChatGPT `fileInputSelector` is Chinese-only (`input[type="file"][aria-label="附加文件"]`) — the English literal is ungrounded, so it needs a live EN-UI probe before it can be fixed. Live verification (zh-CN UI, `broker stop` first): the D3 ask must reach `completed` with no `upload_trigger_not_found` / `ATTACH_UPLOAD_FAILED`; also capture the exact live Gemini upload-menu text (if it is `上传文件`, add it as a literal).
 
 ### F13 — Stealth & humanization hardening (P2)
 
