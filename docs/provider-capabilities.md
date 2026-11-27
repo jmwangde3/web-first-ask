@@ -22,3 +22,14 @@ wfa 默认设置：需要修改的代码，必须以代码包（git bundle 或�
 ## Gemini 网页端解压
 
 - Gemini 网页端**能解压 `.zip`**（用户 2026-11-26 纠正；早前 "T2 只看到文件名列表" 的说法是错的）。D3 的 zip 测试设计（传 zip、让 Gemini 读里面仓库）成立；`REPO_UNREADABLE` 说明上传本身失败，不是 Gemini 解不开 zip。
+
+## 验证兜底（round 12，2026-11-27）
+
+默认规则“改代码必须让 provider 跑 `git apply --check` 和完整 `npm test`”只对能跑它的 provider 生效；跑不了的 provider 改走补丁交接：
+
+- **ChatGPT**：沙箱有 Git 2.47.3 + Node 22.16.0，可跑 `git apply --check` / `--stat` 与完整 `npm test`。`--code-task` 的提示词要求它在沙箱内验证并汇报确切结果（包括 Node/npm 版本与失败）。
+- **Gemini Chat 模式**：沙箱只有 Python 3.10，无 git/node/npm/patch，跑不了 `npm test`。提示词要求它交付完整的 `diff -u` 补丁，**不得声称跑过任何检查或测试**；本地 Agent 收到补丁后应用、跑 `git apply --check` 与完整 `npm test`。
+- **Gemini Task 模式**：有 git 与 Node 18.20.4 + npm 9.2.0，可跑 `git apply --check` 并尝试测试，但 Node 18 低于本仓库要求的 >=22.15.0，完整 `npm test` 的结果不一定作数。提示词要求它汇报 Node 版本与每步的确切结果，并始终交付完整的 `diff -u` 补丁，由本地 Agent 应用并做完整验证。
+- **Claude 网页版**：本工作流没有核实过的沙箱验证能力记录，不做任何假设。提示词要求它交付完整的 `diff -u` 补丁，**不得声称跑过 `git apply --check` 或 `npm test`**；本地 Agent 应用、检查并测试。
+
+本地 Agent 的应用 + 检查 + 测试是**执行**，不是替 wfa 思考，因此不违反“用户明确指定调用 `wfa` 时本地 Agent 严禁自行思考或替代回答”（需求 §一.3）。实现：`buildCodeTaskInstructions`（`src/engines/cdp-engine.js`，按 provider / Gemini 模式分流）+ `--code-task`（`wfa cdp ask` / `wfa broker ask`）。

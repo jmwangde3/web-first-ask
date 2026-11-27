@@ -10,6 +10,7 @@ import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import { WfaError } from "../errors.js";
 import { sha256, sleep as defaultSleep, uuid } from "../util.js";
+import { archiveRepository } from "../repository-archive.js";
 import * as defaultConversationStore from "../browser/conversation-store.js";
 import { DEFAULT_MIN_INTERVAL_MS, enforceCooldown, recordLastTurn } from "../browser/cooldown.js";
 import { acquireTurnLock } from "../broker/turn-lock.js";
@@ -53,6 +54,83 @@ export function resolveGeminiMode(provider, value) {
     throw new WfaError("INVALID_ARGUMENT", "--gemini-mode task only applies to --provider gemini.");
   }
   return mode;
+}
+
+// ---------------------------------------------------------------------------
+// Items 9 + 11 (round 12) — --code-task packaging + verification fallback.
+//
+// --code-task auto-packages the working tree with the existing
+// --bundle-repo=zip path (archiveRepository: a zip of tracked sources, no
+// second packaging path) and appends verification instructions scoped by
+// what the chosen provider can actually run (docs/provider-capabilities.md,
+// verified 2026-11-26):
+// - ChatGPT: git + Node 22 in its sandbox — it runs `git apply --check`
+//   and the full `npm test` itself and reports the results.
+// - Gemini Task: Node 18.20.4, below this repo's >=22.15.0 — it runs what
+//   it can (git apply --check, attempt the suite, report versions) and
+//   still hands over a diff -u patch for the local run.
+// - Gemini Chat: no git/node/npm/patch — it cannot verify at all and hands
+//   over a diff -u patch; the local agent applies + checks + tests it.
+// - Claude: no verified sandbox record — same patch handoff, and nothing
+//   is claimed for it.
+// The local apply + check + test is execution, not thinking, so it does
+// not violate rule #11 (local agents must not think for wfa).
+// ---------------------------------------------------------------------------
+
+// Package the working tree once for a --code-task turn. Returns the
+// archive path/name/stats; the caller attaches the file and appends
+// buildCodeTaskInstructions to the prompt.
+export async function prepareCodeTask({ workspace, prompt = "", requestId = null, buildArchive = archiveRepository } = {}) {
+  const workspaceRoot = path.resolve(workspace || process.cwd());
+  const archive = await buildArchive({
+    cwd: workspaceRoot,
+    prompt,
+    requestId,
+    outDir: path.join(workspaceRoot, ".wfa"),
+  });
+  return {
+    archiveFile: archive.file,
+    archiveName: path.basename(archive.file),
+    stats: archive.stats,
+  };
+}
+
+// Where the authoritative verification happens: the provider itself, or
+// the local agent applying the provider's patch.
+export function codeTaskVerification(provider) {
+  return String(provider ?? "").toLowerCase() === "chatgpt" ? "provider" : "local-patch-handoff";
+}
+
+export function buildCodeTaskInstructions({ provider, geminiMode = "task", archiveName = "repository.zip" } = {}) {
+  const normalizedProvider = String(provider ?? "").toLowerCase();
+  const mode = normalizeGeminiMode(geminiMode);
+  const archiveLine = `The attached file ${archiveName} is a zip of this repository's tracked sources (paths inside are repository-relative). Extract it and read the files you need from there. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the archive, name that exact path instead of guessing what it contains.`;
+  if (normalizedProvider === "chatgpt") {
+    return [
+      "CODE TASK — VERIFICATION (you CAN verify):",
+      archiveLine,
+      "Implement the request in the extracted sources. Before delivering, verify your change in your sandbox: run `git apply --check` on your patch and the full `npm test`, and report the exact results (including the Node/npm versions and any failures) — do not claim a green run you did not perform. Deliver complete replacement contents for every changed or new file, not a plan or a diff-only summary.",
+    ].join("\n");
+  }
+  if (normalizedProvider === "gemini" && mode === "task") {
+    return [
+      "CODE TASK — VERIFICATION (partial — hand over a patch):",
+      archiveLine,
+      "Implement the request in the extracted sources. Your sandbox runs Node 18.20.4, which is BELOW this repository's Node >= 22.15.0 requirement, so a full `npm test` there may not reflect the real result: run `git apply --check` on your patch, attempt the test suite, and report the Node version and the exact outcome of each step (including anything you could not run). Always deliver your change as a complete unified diff (`diff -u`) for every changed or new file, so the local agent can apply it and run `git apply --check` and the full `npm test` locally. Do not claim a verified result the local run has not confirmed.",
+    ].join("\n");
+  }
+  if (normalizedProvider === "gemini") {
+    return [
+      "CODE TASK — VERIFICATION (you CANNOT verify — hand over a patch):",
+      archiveLine,
+      "Implement the request in the extracted sources. Your sandbox has no git, node, npm or patch and cannot run `npm test` — do NOT claim to have run any check or test. Deliver your change as a complete unified diff (`diff -u`) for every changed or new file. The local agent will apply your patch and run `git apply --check` and the full `npm test` locally; say plainly what you could not verify so the local run can check it.",
+    ].join("\n");
+  }
+  return [
+    "CODE TASK — VERIFICATION (unverified sandbox — hand over a patch):",
+    archiveLine,
+    "Implement the request in the extracted sources. This workflow has no verified record of your sandbox running `git apply --check` or `npm test`, so do NOT claim to have run them. Deliver your change as a complete unified diff (`diff -u`) for every changed or new file. The local agent will apply your patch and run `git apply --check` and the full `npm test` locally; say plainly what you could not verify so the local run can check it.",
+  ].join("\n");
 }
 
 // F1: press the Task switch (or confirm it is already pressed) via the

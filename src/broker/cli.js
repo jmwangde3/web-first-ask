@@ -20,7 +20,7 @@ import { TURN_STATES } from "./turns.js";
 import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
-import { normalizeGeminiMode } from "../engines/cdp-engine.js";
+import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification } from "../engines/cdp-engine.js";
 import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
 
@@ -97,7 +97,7 @@ Commands:
   wfa broker wait <id> [--timeout <s>] [--json]
   wfa broker ask --provider <chatgpt|gemini> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
-                 [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...] [--no-cleanup]
+                 [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...] [--no-cleanup] [--code-task]
 
 Options:
   --mode <mode>           Runner browser mode: background (default), visible, or headless
@@ -118,6 +118,10 @@ Options:
                           Broker asks name no conversation, so every broker
                           turn is one-off; without --wait there is nothing
                           to delete yet (the result is not in hand).
+  --code-task             Item 9 (§二.4): package the working tree as a
+                          repository archive, attach it, and instruct the
+                          provider to verify per its sandbox ability
+                          (item 11). Requires a Git working tree.
   --help, -h              Show this help message
 `);
 }
@@ -689,6 +693,42 @@ async function handleBrokerAsk(argv, deps) {
     return { code: 2 };
   }
 
+  // Item 9 (§二.4) — --code-task, same shape as `wfa cdp ask`: package the
+  // working tree as a repository archive (the existing --bundle-repo=zip
+  // path), attach it, and append verification instructions scoped to what
+  // this provider can run (item 11). The archive is one attachment; the
+  // broker caps turns at 20 files.
+  let codeTask = null;
+  if (options["code-task"]) {
+    if (files.length >= 20) {
+      stderr.write("wfa: INVALID_ARGUMENT: --code-task adds the repository archive, but --file already supplies 20 attachments (the broker limit). Drop at least one --file.\n");
+      return { code: 2 };
+    }
+    const prepareFn = deps.prepareCodeTask || defaultPrepareCodeTask;
+    let archive;
+    try {
+      archive = await prepareFn({ workspace: process.cwd(), prompt, requestId });
+    } catch (error) {
+      if (error?.code === "BUNDLE_REPO_NOT_GIT") {
+        stderr.write("wfa: INVALID_ARGUMENT: --code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.\n");
+        return { code: 2 };
+      }
+      stderr.write(`wfa: ${error?.code || "INVALID_ARGUMENT"}: ${error?.message || String(error)}\n`);
+      return { code: 2 };
+    }
+    const instructionsFn = deps.buildCodeTaskInstructions || defaultBuildCodeTaskInstructions;
+    const verificationFn = deps.codeTaskVerification || defaultCodeTaskVerification;
+    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName })}`;
+    files = [...files, archive.archiveFile];
+    codeTask = {
+      archiveFile: archive.archiveFile,
+      provider,
+      geminiMode,
+      verification: verificationFn(provider),
+    };
+    stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${archive.stats.files} files); verification: ${codeTask.verification}\n`);
+  }
+
   let timeoutSec = 600;
   if (options.timeout !== undefined) {
     const t = Number(options.timeout);
@@ -765,7 +805,7 @@ async function handleBrokerAsk(argv, deps) {
     } else {
       stdout.write(`turn ${turnId}\n`);
     }
-    return { code: 0, turn: created };
+    return { code: 0, turn: created, ...(codeTask ? { codeTask } : {}) };
   }
 
   const waited = await waitForTurn({
@@ -815,10 +855,10 @@ async function handleBrokerAsk(argv, deps) {
     } else if (cleanup.status === "failed") {
       stderr.write(`[broker] cleanup: auto-delete failed for ${waited.turn.conversationUrl}: ${cleanup.reason || "unknown"}\n`);
     }
-    return { ...waited, cleanup };
+    return { ...waited, ...(codeTask ? { codeTask } : {}), cleanup };
   }
 
-  return waited;
+  return { ...waited, ...(codeTask ? { codeTask } : {}) };
 }
 
 async function handleClearOrphan(argv, deps) {

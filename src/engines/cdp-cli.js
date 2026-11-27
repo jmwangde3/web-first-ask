@@ -16,7 +16,7 @@ import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
-import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode } from "./cdp-engine.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { extractFileBlocksToDisk as defaultExtractFileBlocks } from "../stage.js";
@@ -166,6 +166,14 @@ Options:
   --prompt <text>            Prompt string
   --prompt-file <path>       Path to prompt file
   --file <path|glob|dir>     Repeatable attachment; native CDP uploads via DOM.setFileInputFiles
+  --code-task                Item 9 (§二.4): package the working tree as a
+                             repository archive (the existing --bundle-repo=zip
+                             path), attach it, and instruct the provider to
+                             verify per its sandbox ability (item 11): ChatGPT
+                             runs git apply --check + full npm test itself;
+                             Gemini/Claude deliver a diff -u patch for the
+                             local agent to apply, check and test. Not for
+                             fan-out runs; requires a Git working tree.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
   --gemini-mode <chat|task>   F1, Gemini only: Chat (default) or Task mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
@@ -886,6 +894,12 @@ async function handleAsk(argv, deps) {
     }
   }
 
+  // Item 9: --code-task is per-provider (the verification instructions
+  // differ by provider), like --download-dir — not for fan-out runs.
+  if (options["code-task"] && (options.providers !== undefined || options["retry-provider"] !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "--code-task is not supported for fan-out runs yet.");
+  }
+
   // F4: directory for provider-produced downloads; forwarded in the
   // broker turn payload, single-provider runs only for now.
   let downloadDir = null;
@@ -969,6 +983,44 @@ async function handleAsk(argv, deps) {
   const provider = String(options.provider).toLowerCase();
   if (provider !== "chatgpt" && provider !== "gemini" && provider !== "claude") {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
+  }
+
+  // Item 9 (§二.4) — --code-task: auto-package the working tree as a
+  // repository archive (the existing --bundle-repo=zip path, not a second
+  // packaging path) and attach it; the prompt gains verification
+  // instructions scoped to what this provider can run (item 11). The
+  // archive is one attachment and the broker caps turns at 20 files, so
+  // refuse before creating a turn that would 400.
+  let codeTask = null;
+  if (options["code-task"]) {
+    if (attachedFiles.length >= 20) {
+      throw new WfaError("INVALID_ARGUMENT", "--code-task adds the repository archive, but --file already supplies 20 attachments (the broker limit). Drop at least one --file.");
+    }
+    const prepareFn = deps.prepareCodeTask || defaultPrepareCodeTask;
+    let archive;
+    try {
+      archive = await prepareFn({
+        workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+        prompt,
+        requestId,
+      });
+    } catch (error) {
+      if (error?.code === "BUNDLE_REPO_NOT_GIT") {
+        throw new WfaError("INVALID_ARGUMENT", "--code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.");
+      }
+      throw error;
+    }
+    const instructionsFn = deps.buildCodeTaskInstructions || defaultBuildCodeTaskInstructions;
+    const verificationFn = deps.codeTaskVerification || defaultCodeTaskVerification;
+    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName })}`;
+    attachedFiles = [...attachedFiles, archive.archiveFile];
+    codeTask = {
+      archiveFile: archive.archiveFile,
+      provider,
+      geminiMode,
+      verification: verificationFn(provider),
+    };
+    stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${archive.stats.files} files); verification: ${codeTask.verification}\n`);
   }
 
   const startTime = Date.now();
@@ -1159,6 +1211,7 @@ async function handleAsk(argv, deps) {
     reason: turn.reason ?? null,
     evidence: turn.evidence ?? null,
     ...(repoFallback ? { repoFallback } : {}),
+    ...(codeTask ? { codeTask } : {}),
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
     elapsedMs,
   };
