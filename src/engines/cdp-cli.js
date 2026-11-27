@@ -122,13 +122,13 @@ Commands:
   wfa cdp ask    --providers <chatgpt,gemini> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode background|visible|headless] [--serial] [--out-dir <dir>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
-                 [--file <path|glob|dir>] [--no-stage] [--no-wait] [--workspace <dir>]
+                 [--file <path|glob|dir>] [--no-stage] [--no-wait] [--no-cleanup] [--workspace <dir>]
                  Fan-out (F2): same brief to each provider in parallel (one
                  in-flight turn per provider, at most two across providers),
                  each answer to <runDir>/<provider>/response.md, run record
                  <runDir>/fanout.json. --serial forces global serial execution.
   wfa cdp ask    --retry-provider <chatgpt|gemini> --run-dir <dir>
-                 (--prompt <text> | --prompt-file <path> | stdin) [--json]
+                 (--prompt <text> | --prompt-file <path> | stdin) [--json] [--no-cleanup]
                  Retry exactly one failed provider of a recorded fan-out run.
                  The prompt must hash to the recorded brief, and only a
                  definite pre-submit failure may be retried.
@@ -208,6 +208,8 @@ Options:
                              and the result is in hand; named sessions are
                              always kept, as are non-completed turns. --no-wait
                              runs never auto-delete (the result is not in hand yet).
+                             Item 7 (r13): the same rule applies per provider to
+                             fan-out runs and to --retry-provider runs.
   --recover-off-origin       D12: opt-in only — if the tab stays off the provider
                              origin for 45 s, navigate it back (max 2 attempts),
                              and never while a sign-in/2FA form is present.
@@ -768,6 +770,50 @@ async function stageFanoutResults({ fanout, options, home, deps, stderr }) {
   }
 }
 
+// Item 7 (r13) — fan-out auto-delete: the same Item 6 (§五.2) rule as the
+// single-provider ask, applied per provider AFTER the run settles and the
+// answers are staged. Only completed one-off turns are deleted
+// (result.conversationId null; a named fan-out run passes
+// `<conversation-id>:<provider>` per result, so those are always kept),
+// only by the turn's own conversationUrl, --no-cleanup keeps, and a
+// cleanup failure never fails the ask — the answers are already in hand.
+// Deletes run sequentially, one provider at a time, so only one browser
+// recovery happens at once.
+async function cleanupFanoutResults({ fanout, options, home, deps, stderr }) {
+  if (options["no-cleanup"]) return;
+  const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+  for (const result of fanout.results) {
+    if (result.status !== "completed") continue;
+    if (result.conversationId != null) continue;
+    if (typeof result.conversationUrl !== "string" || !result.conversationUrl) continue;
+    let autoCleanup;
+    try {
+      autoCleanup = await deleteFn({
+        home,
+        provider: result.provider,
+        conversationUrl: result.conversationUrl,
+        ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+        ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+        ...(deps.driver ? { driver: deps.driver } : {}),
+        ...(deps.adapters ? { adapters: deps.adapters } : {}),
+      });
+    } catch (error) {
+      autoCleanup = {
+        status: "failed",
+        provider: result.provider,
+        conversationUrl: result.conversationUrl,
+        reason: error?.message || String(error),
+      };
+    }
+    result.cleanup = autoCleanup;
+    if (autoCleanup.status === "deleted") {
+      stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${result.conversationUrl}\n`);
+    } else if (autoCleanup.status === "failed") {
+      stderr.write(`[cdp] cleanup: auto-delete failed for ${result.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+    }
+  }
+}
+
 function printFanout({ fanout, options, stdout }) {
   if (options.json) {
     stdout.write(`${JSON.stringify({
@@ -807,6 +853,7 @@ async function handleFanout({ options, prompt, attachedFiles, mode, hardTimeoutM
     runTurn,
   });
   await stageFanoutResults({ fanout, options, home, deps, stderr });
+  await cleanupFanoutResults({ fanout, options, home, deps, stderr });
   printFanout({ fanout, options, stdout });
   return { code: fanout.state === "completed" ? 0 : 1, result: fanout };
 }
@@ -825,6 +872,7 @@ async function handleFanoutRetry({ options, prompt, home, deps, stdout, stderr }
   });
   const fanout = { runId: record.runId, runDir, state: record.state, promptSha256: record.promptSha256, results: [result] };
   await stageFanoutResults({ fanout, options, home, deps, stderr });
+  await cleanupFanoutResults({ fanout, options, home, deps, stderr });
   printFanout({ fanout, options, stdout });
   return { code: result.status === "completed" ? 0 : 1, result };
 }
