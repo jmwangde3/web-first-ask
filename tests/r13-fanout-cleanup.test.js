@@ -107,7 +107,10 @@ test("Item 7: fan-out auto-deletes each completed one-off session after staging"
       // Staging (answer in hand) happens before the delete for each provider.
       assert.ok(order.indexOf(`stage:${result.provider}`) < order.indexOf(`delete:${result.provider}`));
     }
-    assert.match(stderr.output, /auto-deleted one-off conversation/);
+    // Round 16, item 5: in --json mode the cleanup line is NOT emitted on
+    // stderr — the outcome is in the JSON payload, and the line corrupted
+    // a merged stdout/stderr capture in round 15 (REPORT-e586357d).
+    assert.doesNotMatch(stderr.output, /auto-deleted one-off conversation/);
     const parsed = JSON.parse(stdout.output);
     assert.deepEqual(parsed.results.map((r) => r.cleanup.status), ["deleted", "deleted"]);
   });
@@ -189,7 +192,10 @@ test("Item 7: a failed fan-out auto-delete never fails the ask", async () => {
     );
     assert.equal(res.code, 0);
     for (const result of res.result.results) assert.equal(result.cleanup.status, "failed");
-    assert.match(stderr.output, /auto-delete failed/);
+    // Round 16, item 5: in --json mode the cleanup line is NOT emitted on
+    // stderr (the failure is in the JSON payload as cleanup.status/reason);
+    // human mode still logs it.
+    assert.doesNotMatch(stderr.output, /auto-delete failed/);
   });
 });
 
@@ -208,7 +214,10 @@ test("Item 7: a throwing fan-out auto-delete never fails the ask", async () => {
     assert.equal(res.code, 0);
     assert.equal(res.result.results[0].cleanup.status, "failed");
     assert.equal(res.result.results[0].cleanup.reason, "chrome gone");
-    assert.match(stderr.output, /auto-delete failed/);
+    // Round 16, item 5: in --json mode the cleanup line is NOT emitted on
+    // stderr (the failure is in the JSON payload as cleanup.status/reason);
+    // human mode still logs it.
+    assert.doesNotMatch(stderr.output, /auto-delete failed/);
   });
 });
 

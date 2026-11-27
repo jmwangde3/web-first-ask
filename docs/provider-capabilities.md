@@ -34,4 +34,6 @@ wfa 默认设置：需要修改的代码，必须以代码包（git bundle 或�
 
 - **Round 15（2026-11-27）**：`--code-task` 默认改发真 git bundle（`git bundle create --all`，含完整提交历史；工作树有未提交改动时警告，改动本身不在 bundle 里）。ChatGPT 与 Gemini Task 默认 bundle（前者已核实能据此建 clone 并跑 `git apply --check` 与完整 `npm test`；后者有 git，本地 clone 失败时指令要求如实汇报并停下）；Gemini Chat（无 git）与 Claude（无核实记录）默认仍用 tracked-sources zip。`--code-task-format bundle|zip` 可显式切换；bundle 生成失败（无 git、无提交、超 50 MiB）时降级为 zip 并明确报告，绝不静默。
 
+- **Round 16 item 2（2026-11-28）**：ChatGPT 网页上传口拒绝 `.bundle` 扩展名——真机验证 2/2 `ATTACH_UPLOAD_FAILED`（setter 找到 input，但无 composer-attachment chip；同一 input 贴 `.txt` 正常，Gemini 侧同一 bundle 可 clone）。与 input 的 `accept` 属性（文档 input 无此属性，且 `DOM.setFileInputFiles` 绕过 picker）和大小（1.2 MB）无关，是 ChatGPT 自身的文件类型检查。故 ChatGPT 的 `--code-task` 默认改发 zip，同样以 `warnings`/`fallback` 报告降级原因；显式 `--code-task-format bundle` 仍保留。Gemini Task 的 bundle 默认不变（已真机验证可 clone）。注意：`.zip` 在 ChatGPT 网页能否贴上，本轮没有真机证据（公开资料说法不一），需第 16 轮真机验证确认。
+
 本地 Agent 的应用 + 检查 + 测试是**执行**，不是替 wfa 思考，因此不违反“用户明确指定调用 `wfa` 时本地 Agent 严禁自行思考或替代回答”（需求 §一.3）。实现：`buildCodeTaskInstructions`（`src/engines/cdp-engine.js`，按 provider / Gemini 模式分流）+ `--code-task`（`wfa cdp ask` / `wfa broker ask`）。

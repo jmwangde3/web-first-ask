@@ -80,7 +80,11 @@ test("Item 6: cdp ask auto-deletes a completed one-off conversation and reports 
     assert.equal(deleteCalls[0].conversationUrl, CHATGPT_ONE_OFF);
     assert.equal(res.result.cleanup.status, "deleted");
     assert.equal(res.result.cleanup.conversationUrl, CHATGPT_ONE_OFF);
-    assert.match(stderr.output, /auto-deleted one-off conversation/);
+    // Round 16, item 5: in --json mode the cleanup line is NOT emitted on
+    // stderr — the outcome is in the JSON payload, and the line corrupted
+    // a merged stdout/stderr capture in round 15 (REPORT-e586357d).
+    // Human mode still logs it (see tests/r16-stdout-json-atomic.test.js).
+    assert.doesNotMatch(stderr.output, /auto-deleted one-off conversation/);
     const parsed = JSON.parse(stdout.output);
     assert.equal(parsed.cleanup.status, "deleted");
   });
@@ -171,7 +175,10 @@ test("Item 6: a failed auto-delete never fails the ask", async () => {
     );
     assert.equal(res.code, 0);
     assert.equal(res.result.cleanup.status, "failed");
-    assert.match(stderr.output, /auto-delete failed/);
+    // Round 16, item 5: in --json mode the cleanup line is NOT emitted on
+    // stderr (the failure is in the JSON payload as cleanup.status/reason);
+    // human mode still logs it.
+    assert.doesNotMatch(stderr.output, /auto-delete failed/);
   });
 });
 

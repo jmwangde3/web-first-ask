@@ -725,9 +725,14 @@ async function handleBrokerAsk(argv, deps) {
     try {
       // Validate (and resolve the provider default) at the CLI boundary so
       // a bogus --code-task-format fails before any packaging or turn, even
-      // when prepareCodeTask itself is injected (tests).
-      const codeTaskFormat = resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
-      archive = await prepareFn({ workspace: process.cwd(), prompt, requestId, provider, geminiMode, format: codeTaskFormat });
+      // when prepareCodeTask itself is injected (tests). The resolved value
+      // is deliberately NOT passed through: prepareCodeTask receives the raw
+      // option and resolves the default itself, so it can tell an explicit
+      // --code-task-format from the default (round 16 item 2: the ChatGPT
+      // bundle->zip attach degrade applies to the default only, never to an
+      // explicit bundle).
+      resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
+      archive = await prepareFn({ workspace: process.cwd(), prompt, requestId, provider, geminiMode, format: options["code-task-format"] ?? null });
     } catch (error) {
       if (error?.code === "BUNDLE_REPO_NOT_GIT") {
         stderr.write("wfa: INVALID_ARGUMENT: --code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.\n");

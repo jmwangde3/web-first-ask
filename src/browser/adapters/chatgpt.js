@@ -333,6 +333,8 @@ export function buildDeleteConversationJs(targetUrl) {
   // 2) 入口：侧边栏当前会话项（aria-current=page，唯一可见），回退精确 href。
   //    菜单按钮只在当前会话项自己的容器内找（r14 item 2：容器内除本会话
   //    外不得有其他 a[href^="/c/"]），不做跨会话的祖先子树横扫。
+  //    r16 item 3 兜底：容器内无可见按钮时，在同一容器内按更宽的标签
+  //    再找一次（见 menuBtn 处注释）；仍无法唯一确定则 fail-closed。
   // 3) 菜单项：限定在打开的菜单容器内，按首行文本匹配（菜单项带换行快捷键后缀）。
   // 4) 确认框：aria-modal=true 且非 floating/quick-chat，文本含 删除聊天/Delete chat。
   // 5) 验证：路由离开 / 侧边栏条目消失 / not found 文案。
@@ -372,6 +374,7 @@ export function buildDeleteConversationJs(targetUrl) {
       return findSidebarLink();
     }, 10000);
     if (!link) return { success: false, reason: "current_session_link_not_found" };
+    let hoverTried = false;
     const menuBtn = await waitFor(() => {
       // Item-scoped lookup (r14 item 2): the old walk swept the whole subtree
       // of each ancestor, so once it climbed past the current item's wrapper
@@ -386,18 +389,30 @@ export function buildDeleteConversationJs(targetUrl) {
       // multi-item container. Several visible buttons inside one item fall
       // back to the one nearest the link (shortest DOM distance via their
       // lowest common ancestor).
-      let itemRoot = null;
-      let node = link;
-      while (node && node.tagName !== "NAV" && node.tagName !== "BODY") {
-        const others = [...node.querySelectorAll('a[href^="/c/"]')].filter((a) => a !== link);
-        if (others.length > 0) break;
-        itemRoot = node;
-        node = node.parentElement;
-      }
-      if (!itemRoot) return null;
-      const btns = [...itemRoot.querySelectorAll('button[aria-label="聊天操作"], button[aria-label="Chat actions"]')].filter(isVisible);
-      if (btns.length === 0) return null;
-      if (btns.length === 1) return btns[0];
+      //
+      // r16 item 3 — why r14 still failed live (REPORT-e586357d, item 5):
+      // the live reason was delete_menu_item_not_found, which is only
+      // reached AFTER a button was found and clicked, so r14 did NOT
+      // fail-closed with session_menu_button_not_found on the live page.
+      // Two live shapes are consistent with that, and the container test
+      // alone cannot tell them apart (no live DOM on this VM):
+      //  (a) the button found was inside the single-link item root yet
+      //      belonged to something else — the climb below only
+      //      counts a[href^="/c/"] descendants, so a button in the same
+      //      subtree with no conversation link of its own (section menu,
+      //      a non-/c/ row, a second action button) passes unchallenged;
+      //  (b) the right button was clicked but the menu never opened or
+      //      its items miss the delete-item lookup below (role/text, or
+      //      a Radix menu stuck at opacity 0 in a background tab).
+      // This change only hardens the button side. If live verification
+      // still reports delete_menu_item_not_found, suspect (b) next and
+      // capture the live menu DOM (roles/texts/visibility after the
+      // click) before changing anything else.
+      // The r14 container test also has a latent hole it never hit live:
+      // in a flat DOM (links as direct children of one multi-link list,
+      // buttons as their siblings) the item root collapses to the link
+      // itself, and querySelectorAll only sees descendants of the <a>,
+      // so a sibling button is invisible to it.
       const depthOf = (el) => { let d = 0; let n = el; while (n) { d += 1; n = n.parentElement; } return d; };
       const distance = (btn) => {
         const chain = new Set();
@@ -407,13 +422,83 @@ export function buildDeleteConversationJs(targetUrl) {
         while (lca && !chain.has(lca)) lca = lca.parentElement;
         return depthOf(btn) + depthOf(link) - 2 * (lca ? depthOf(lca) : 0);
       };
-      let best = btns[0];
-      let bestDist = distance(best);
-      for (const b of btns.slice(1)) {
-        const d = distance(b);
-        if (d < bestDist) { best = b; bestDist = d; }
+      // Primary: r14 item-root search, unchanged.
+      let itemRoot = null;
+      let node = link;
+      while (node && node.tagName !== "NAV" && node.tagName !== "BODY") {
+        const others = [...node.querySelectorAll('a[href^="/c/"]')].filter((a) => a !== link);
+        if (others.length > 0) break;
+        itemRoot = node;
+        node = node.parentElement;
       }
-      return best;
+      if (itemRoot) {
+        const btns = [...itemRoot.querySelectorAll('button[aria-label="聊天操作"], button[aria-label="Chat actions"]')].filter(isVisible);
+        if (btns.length === 1) return btns[0];
+        if (btns.length > 1) {
+          let best = btns[0];
+          let bestDist = distance(best);
+          for (const b of btns.slice(1)) {
+            const d = distance(b);
+            if (d < bestDist) { best = b; bestDist = d; }
+          }
+          return best;
+        }
+      }
+      // Fallback (r16 item 3): only when the item container holds no
+      // visible button with the r14 labels. Same container, wider labels:
+      // r13 live wording was "更多操作", not "聊天操作", so a live button
+      // labelled "更多操作"/"More actions" is invisible to the primary
+      // search above. The container is still the r14 item root — the
+      // widest ancestor holding no other conversation link — so a button
+      // found here cannot belong to another session.
+      // Deliberately NOT a document-wide "nearest visible button": in a
+      // flat or branch layout (links and buttons as siblings, or buttons
+      // in a separate actions column) nearness cannot prove ownership —
+      // the next row's button sits as near the link as the own one, and
+      // trailing vs leading pairing cannot be told apart from the DOM
+      // alone. A lone visible foreign button (stale hover, the r13
+      // shape) would pass any nearness test. So buttons outside the item
+      // container are never accepted, however near they look; the flat
+      // layout stays fail-closed with session_menu_button_not_found, and
+      // deleting the wrong session stays impossible by construction.
+      // Several matches inside the container: nearest wins only on a
+      // unique strict minimum; a tie fails closed.
+      if (itemRoot) {
+        const FALLBACK_SELECTOR = 'button[aria-label="聊天操作"], button[aria-label="Chat actions"], button[aria-label="更多操作"], button[aria-label="More actions"]';
+        const fb = [...itemRoot.querySelectorAll(FALLBACK_SELECTOR)].filter(isVisible);
+        if (fb.length === 1) return fb[0];
+        if (fb.length > 1) {
+          let best = fb[0];
+          let bestDist = distance(best);
+          let tied = false;
+          for (const b of fb.slice(1)) {
+            const d = distance(b);
+            if (d < bestDist) { best = b; bestDist = d; tied = false; }
+            else if (d === bestDist) { tied = true; }
+          }
+          if (!tied) return best;
+        }
+      }
+      // Hover reveal (r16 item 3): sidebar "…" buttons show on hover /
+      // active only, and delete runs in a background tab where no hover
+      // ever happens, so the own button can be hidden while the lookup
+      // runs. Once only, dispatch mouseover/mouseenter on the link and
+      // let the next poll re-run the primary + fallback search above;
+      // the ownership guardrails still apply to whatever appears, so a
+      // revealed foreign button can never be picked up by this. If the
+      // page has no MouseEvent/dispatchEvent (or the hover reveals
+      // nothing) this is a silent no-op and the lookup fails closed.
+      if (!hoverTried) {
+        hoverTried = true;
+        try {
+          const ME = window && window.MouseEvent;
+          if (ME && typeof link.dispatchEvent === "function") {
+            link.dispatchEvent(new ME("mouseover", { bubbles: true }));
+            link.dispatchEvent(new ME("mouseenter", { bubbles: false }));
+          }
+        } catch (e) {}
+      }
+      return null;
     }, 4000);
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
     menuBtn.click();

@@ -72,9 +72,11 @@ export function resolveGeminiMode(provider, value) {
 // (createGitBundle: `git bundle create --all`), not the tracked-sources zip:
 // a provider with git clones the bundle and verifies in the clone.
 // The zip survives as the per-provider default where a bundle cannot be
-// read (Gemini Chat has no git; Claude has no verified git capability) and
-// as the fallback when bundle creation fails, plus the explicit
-// --code-task-format zip opt-out.
+// read (Gemini Chat has no git; Claude has no verified git capability),
+// as the fallback when bundle creation fails, and — round 16 item 2 —
+// as the ChatGPT default, where the web uploader rejects the .bundle
+// extension at attach even though the sandbox could read one; plus the
+// explicit --code-task-format zip opt-out.
 //
 // --code-task auto-packages the working tree and appends verification
 // instructions scoped by what the chosen provider can actually run
@@ -122,10 +124,52 @@ export function resolveCodeTaskFormat({ provider, geminiMode = "task", format = 
 // tracked-sources zip is used instead — never silently, the reason travels
 // in `warnings` and `fallback`. If the zip also fails (e.g. not a Git tree
 // at all) its error propagates unchanged.
+//
+// Round 16, item 2 — the same degrade, for a different failure: on
+// ChatGPT the bundle is not even deliverable. Live verification
+// 2026-11-28 (REPORT-e586357d.md) had the .bundle attach fail 2/2 with
+// ATTACH_UPLOAD_FAILED — DOM.setFileInputFiles found the input
+// (setterInputFound=true) but the page consumed the file and dropped it
+// without rendering a composer-attachment chip (chipCount=0), while the
+// same input attaches .txt fine (round-15 item 1, 3/3) and Gemini clones
+// the same bundle. The gate is ChatGPT's own file-type check on the
+// extension (.bundle is not among the "common extensions for text files,
+// spreadsheets, presentations, and documents"): not the input's accept
+// attribute — the document input carries none, and DOM.setFileInputFiles
+// writes File objects straight onto the input, bypassing the picker the
+// accept filter serves — and not size (1.2 MB << the 512 MB per-file
+// limit). The failure is deterministic, so a reactive retry at attach
+// time would burn a doomed ~9.5 s attach on every ChatGPT run (and would
+// need the fallback zip carried through the broker turn plus a prompt
+// rewrite in the engine); the degrade is therefore applied here, where
+// the format is chosen, on the known attach evidence, in the same
+// warnings/fallback shape. It applies to the DEFAULT only: an explicit
+// --code-task-format bundle is still respected (and will fail at attach
+// the same way), and Gemini Task keeps its live-verified bundle default.
 export async function prepareCodeTask({ workspace, prompt = "", requestId = null, provider = null, geminiMode = "task", format = null, buildArchive = archiveRepository, buildBundle = createGitBundle } = {}) {
   const workspaceRoot = path.resolve(workspace || process.cwd());
   const outDir = path.join(workspaceRoot, ".wfa");
   const effectiveFormat = resolveCodeTaskFormat({ provider, geminiMode, format });
+  const explicitFormat = format !== undefined && format !== null && String(format).trim() !== "";
+  const normalizedProvider = String(provider ?? "").toLowerCase();
+  if (normalizedProvider === "chatgpt" && !explicitFormat && effectiveFormat === "bundle") {
+    const reason = "ChatGPT rejects .bundle attachments (live verification 2026-11-28: ATTACH_UPLOAD_FAILED 2/2, setter found the input but no composer-attachment chip appeared)";
+    const warning = `ChatGPT cannot attach .bundle files (${reason}); falling back to the tracked-sources zip.`;
+    const archive = await buildArchive({
+      cwd: workspaceRoot,
+      prompt,
+      requestId,
+      outDir,
+    });
+    return {
+      archiveFile: archive.file,
+      archiveName: path.basename(archive.file),
+      stats: archive.stats,
+      format: "zip",
+      warnings: [warning],
+      fallback: { from: "bundle", reason },
+    };
+  }
   if (effectiveFormat === "zip") {
     const archive = await buildArchive({
       cwd: workspaceRoot,
@@ -590,6 +634,28 @@ export async function runCdpTurn({
     // the target mode, applied:false), else the requested resolved
     // mode, exactly as the completion path already reported it.
     // Recording only — the mode switch itself is untouched.
+    // Round 16, item 4 (R15 live): a chat turn completed with top-level
+    // "chat" but no evidence.geminiMode — the chat-mode state read runs
+    // once, right after the editor is ready, and the Task control
+    // renders later, so the read returns mode "unknown" and
+    // geminiModeResult stays null. The top level already falls back to
+    // the requested resolved mode; the evidence now does the same, so
+    // every Gemini terminal result carries the mode object. When the
+    // page was never observed, step "requested" says so honestly
+    // instead of claiming an observation (already is null: unknown).
+    // Gated on Gemini: other providers must never gain a geminiMode
+    // object in evidence — the CLI copies evidence verbatim.
+    const evidenceGeminiMode = normalizedProvider === "gemini"
+      ? (geminiModeResult ?? {
+          applied: false,
+          already: null,
+          mode: resolvedGeminiMode,
+          step: "requested",
+          typedBeforeClick: null,
+          placeholderVerified: false,
+          placeholder: null,
+        })
+      : null;
     const evidence = result.evidence;
     return {
       ...result,
@@ -597,8 +663,8 @@ export async function runCdpTurn({
         ? { geminiMode: geminiModeResult?.mode ?? resolvedGeminiMode }
         : {}),
       ...(evidence && typeof evidence === "object" &&
-          geminiModeResult && evidence.geminiMode == null
-        ? { evidence: { ...evidence, geminiMode: geminiModeResult } }
+          evidenceGeminiMode && evidence.geminiMode == null
+        ? { evidence: { ...evidence, geminiMode: evidenceGeminiMode } }
         : {}),
       ...(targetId ? { targetId } : {}),
       ...(result.conversationUrl || conversationUrl
@@ -860,21 +926,42 @@ export async function runCdpTurn({
       // content). A failed toggle throws GEMINI_MODE_FAILED and the turn
       // fails closed before the prompt is typed — never auto-resent.
       // For chat mode there is nothing to press; record the observed
-      // page mode only when the adapter can report it.
+      // page mode only when the adapter can report it. Round 16,
+      // item 4: the Task control renders after waitForEditor, so a
+      // single state read usually returns mode "unknown" and the turn
+      // recorded no geminiMode evidence at all (R15 live: chat
+      // completed with top-level "chat" but no evidence.geminiMode).
+      // Poll the read, bounded to 10 reads at 500 ms — the same ~5 s
+      // the toggle waits for this control — while the page reports
+      // "unknown"; a control that never appears leaves
+      // geminiModeResult null and the withTerminalStatus fallback
+      // records the requested mode instead. A read that returns no
+      // state object at all is not retried: the adapter cannot report
+      // on this page. Counted in attempts, not wall time, so a slow
+      // evaluate cannot stretch the wait and tests can drive it with
+      // a no-op sleep.
       if (normalizedProvider === "gemini") {
         if (resolvedGeminiMode === "task") {
           geminiModeResult = await applyGeminiMode(cdp, sessionId, adapter, "task");
         } else if (typeof adapter.buildGeminiModeStateJs === "function") {
-          try {
-            const stateRes = await cdp.send("Runtime.evaluate", {
-              expression: adapter.buildGeminiModeStateJs(),
-              returnByValue: true,
-            }, sessionId);
-            const observed = stateRes?.result?.value;
+          const observeAttempts = 10;
+          const observeIntervalMs = 500;
+          for (let attempt = 0; attempt < observeAttempts; attempt += 1) {
+            let observed = null;
+            try {
+              const stateRes = await cdp.send("Runtime.evaluate", {
+                expression: adapter.buildGeminiModeStateJs(),
+                returnByValue: true,
+              }, sessionId);
+              observed = stateRes?.result?.value;
+            } catch {}
             if (observed && typeof observed.mode === "string" && observed.mode !== "unknown") {
               geminiModeResult = { applied: false, already: observed.mode === "chat", mode: observed.mode, step: "observed", typedBeforeClick: null, placeholderVerified: false, placeholder: typeof observed.placeholder === "string" ? observed.placeholder : null };
+              break;
             }
-          } catch {}
+            if (!observed || observed.mode !== "unknown") break;
+            if (attempt + 1 < observeAttempts) await sleepFn(observeIntervalMs);
+          }
         }
       }
 

@@ -78,8 +78,8 @@ test("Round 15 item 4: createGitBundle makes a bundle that verifies and clones",
     const cloneDir = await mkdtemp(path.join(os.tmpdir(), "wfa-r15-clone-"));
     try {
       await git(os.tmpdir(), "clone", bundle.file, cloneDir);
-      assert.equal(await readFile(path.join(cloneDir, "a.txt"), "utf8"), "hello\n");
-      assert.equal(await readFile(path.join(cloneDir, "src/b.js"), "utf8"), "export const x = 1;\n");
+      assert.equal((await readFile(path.join(cloneDir, "a.txt"), "utf8")).replace(/\r\n/g, "\n"), "hello\n");
+      assert.equal((await readFile(path.join(cloneDir, "src/b.js"), "utf8")).replace(/\r\n/g, "\n"), "export const x = 1;\n");
       assert.equal(await git(cloneDir, "rev-parse", "HEAD"), head);
     } finally {
       await rm(cloneDir, { recursive: true, force: true });
@@ -160,14 +160,18 @@ test("Round 15 item 4: an explicit --code-task-format wins; anything else is rej
 
 // --- prepareCodeTask: bundle first, zip fallback ---
 
-test("Round 15 item 4: prepareCodeTask ships a bundle for ChatGPT and a zip for Gemini Chat", async () => {
+test("Round 15 item 4 / round 16 item 2: prepareCodeTask ships a zip (degraded from bundle) for ChatGPT by default and a zip for Gemini Chat", async () => {
   await withRepo(async ({ dir }) => {
     const chatgpt = await prepareCodeTask({ workspace: dir, prompt: "fix it", requestId: "req-r15-3", provider: "chatgpt" });
-    assert.equal(chatgpt.format, "bundle");
-    assert.match(chatgpt.archiveFile, /\.bundle$/);
-    assert.match(chatgpt.archiveName, /\.bundle$/);
-    assert.equal(chatgpt.fallback, null);
-    await git(dir, "bundle", "verify", chatgpt.archiveFile);
+    assert.equal(chatgpt.format, "zip");
+    assert.match(chatgpt.archiveFile, /\.zip$/);
+    assert.match(chatgpt.archiveName, /\.zip$/);
+    assert.equal(chatgpt.fallback.from, "bundle");
+    assert.match(chatgpt.fallback.reason, /ChatGPT rejects \.bundle attachments/);
+    assert.equal(chatgpt.warnings.length, 1);
+    assert.match(chatgpt.warnings[0], /ChatGPT cannot attach \.bundle files/);
+    assert.match(chatgpt.warnings[0], /falling back to the tracked-sources zip/);
+    await access(chatgpt.archiveFile);
 
     const geminiChat = await prepareCodeTask({ workspace: dir, prompt: "fix it", requestId: "req-r15-4", provider: "gemini", geminiMode: "chat" });
     assert.equal(geminiChat.format, "zip");
@@ -183,11 +187,15 @@ test("Round 15 item 4: prepareCodeTask falls back to the zip with an explicit wa
       error.code = "ENOENT";
       throw error;
     };
+    // Gemini Task keeps the bundle default (round 16 item 2 moved only the
+    // ChatGPT default to zip, on the known attach gate), so it still
+    // exercises the bundle-creation-failure degrade here.
     const result = await prepareCodeTask({
       workspace: dir,
       prompt: "fix it",
       requestId: "req-r15-5",
-      provider: "chatgpt",
+      provider: "gemini",
+      geminiMode: "task",
       buildBundle: failingBundle,
     });
     assert.equal(result.format, "zip");
@@ -299,7 +307,7 @@ function mockCdpAskCodeTask({ turn, prepare }) {
   };
 }
 
-test("Round 15 item 4: cdp ask --code-task defaults to bundle and the prompt says git clone", async () => {
+test("Round 15 item 4 / round 16 item 2: cdp ask --code-task passes the unresolved default through and the prompt says git clone", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-r15-cli-"));
   try {
     const prepareCalls = [];
@@ -318,7 +326,10 @@ test("Round 15 item 4: cdp ask --code-task defaults to bundle and the prompt say
     assert.equal(res.code, 0);
     assert.equal(prepareCalls.length, 1);
     assert.equal(prepareCalls[0].provider, "chatgpt");
-    assert.equal(prepareCalls[0].format, "bundle");
+    // Round 16 item 2: the CLI passes the raw option (null = default) so
+    // prepareCodeTask itself resolves the default and can tell it apart
+    // from an explicit --code-task-format.
+    assert.equal(prepareCalls[0].format, null);
     assert.deepEqual(deps.captured().files, [BUNDLE_ARCHIVE.archiveFile]);
     assert.match(deps.captured().prompt, /git clone repo-abc\.bundle repo/);
     assert.match(deps.captured().prompt, /full `npm test`/);

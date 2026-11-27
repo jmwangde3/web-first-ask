@@ -93,6 +93,40 @@ function parseArgs(argv) {
   return { positional, options };
 }
 
+// Round 16, item 5 — --json output must be exactly one JSON document on
+// stdout. Round 15 (REPORT-e586357d) corrupted a captured ask2 JSON: a
+// `[cdp] cleanup:` line landed in the same capture as the JSON, so the
+// file was not valid JSON while the broker record was intact. Two causes:
+//   (a) process.stdout is asynchronous when redirected to a file/pipe
+//       while process.stderr is synchronous, so a fire-and-forget
+//       stdout.write of a large JSON flushes in chunks and a later
+//       stderr.write can land in the middle of it (reproduced: a
+//       post-JSON stderr line at byte 131153 of a 200 KB JSON through a
+//       merged pipe). Build the complete string first, write it in one
+//       call, and wait for the flush before returning, so no later log
+//       line can overtake it. Injected test streams append
+//       synchronously, so they resolve immediately; only the real
+//       process.stdout awaits the write callback.
+//   (b) the `[cdp] cleanup:` line itself (see the two cleanup sites
+//       below) is not emitted in --json mode: the cleanup outcome is
+//       already in the JSON payload (result.cleanup), and the line is
+//       otherwise emitted on every completed one-off --json ask, so any
+//       capture that merges stdout and stderr is corrupted by it.
+// Residual hazard (out of this item's scope): other stderr diagnostics
+// emitted during a --json run (code-task, cooldown, repo-fallback,
+// stage-skipped, 40-turn warnings) would still land in a merged
+// capture. Keep stdout and stderr separate when parsing --json output.
+async function writeJson(stdout, value) {
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  if (stdout !== process.stdout) {
+    stdout.write(text);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 function readStdin(firstByteTimeoutMs = 400) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -270,20 +304,20 @@ async function handleStatus(options, deps) {
     }
     if (!alive) {
       if (options.json) {
-        stdout.write(`${JSON.stringify({ running: false, alive: false, message: "broker: not running" }, null, 2)}\n`);
+        await writeJson(stdout, { running: false, alive: false, message: "broker: not running" });
       } else {
         stdout.write("broker: not running\n");
       }
       return { code: 0 };
     }
     if (options.json) {
-      stdout.write(`${JSON.stringify(record, null, 2)}\n`);
+      await writeJson(stdout, record);
     } else {
       stdout.write(`instanceId: ${record.instanceId ?? ""}\npid: ${record.pid ?? ""}\nport: ${record.port ?? ""}\nmode: ${record.mode ?? ""}\nstartedAt: ${record.startedAt ?? ""}\n`);
     }
   } else {
     if (options.json) {
-      stdout.write(`${JSON.stringify({ running: false, message: "broker: not running" }, null, 2)}\n`);
+      await writeJson(stdout, { running: false, message: "broker: not running" });
     } else {
       stdout.write("broker: not running\n");
     }
@@ -574,7 +608,7 @@ async function handleLogin(argv, deps) {
       }
 
       if (options.json) {
-        stdout.write(`${JSON.stringify({ status: "completed", provider, title: finalTitle, user: finalUser ?? null }, null, 2)}\n`);
+        await writeJson(stdout, { status: "completed", provider, title: finalTitle, user: finalUser ?? null });
       } else {
         if (finalUser) {
           stdout.write(`[cdp] logged in as ${finalUser}\n`);
@@ -587,7 +621,7 @@ async function handleLogin(argv, deps) {
     }
 
     if (options.json) {
-      stdout.write(`${JSON.stringify({ status: "timeout", provider, timeout: timeoutSec }, null, 2)}\n`);
+      await writeJson(stdout, { status: "timeout", provider, timeout: timeoutSec });
     } else {
       stdout.write(`[cdp] login not detected within ${timeoutSec}s; the profile is unchanged\n`);
     }
@@ -659,7 +693,7 @@ async function handleRead(argv, deps) {
   }
 
   if (options.json) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    await writeJson(stdout, result);
   } else {
     stdout.write(`[read] status=${result.status} provider=${result.provider || provider || "unknown"}\n`);
     if (result.reason) stdout.write(`[read] reason: ${result.reason}\n`);
@@ -816,21 +850,27 @@ async function cleanupFanoutResults({ fanout, options, home, deps, stderr }) {
       };
     }
     result.cleanup = autoCleanup;
-    if (autoCleanup.status === "deleted") {
-      stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${result.conversationUrl}\n`);
-    } else if (autoCleanup.status === "failed") {
-      stderr.write(`[cdp] cleanup: auto-delete failed for ${result.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+    // Round 16, item 5: in --json mode the cleanup outcome is already in
+    // the JSON payload (result.cleanup); the stderr line is not emitted,
+    // or a capture that merges stdout and stderr is not valid JSON
+    // (round 15 ask2). Human mode keeps the line.
+    if (!options.json) {
+      if (autoCleanup.status === "deleted") {
+        stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${result.conversationUrl}\n`);
+      } else if (autoCleanup.status === "failed") {
+        stderr.write(`[cdp] cleanup: auto-delete failed for ${result.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+      }
     }
   }
 }
 
-function printFanout({ fanout, options, stdout }) {
+async function printFanout({ fanout, options, stdout }) {
   if (options.json) {
-    stdout.write(`${JSON.stringify({
+    await writeJson(stdout, {
       runId: fanout.runId, runDir: fanout.runDir, state: fanout.state,
       promptSha256: fanout.promptSha256,
       results: fanout.results.map((result) => fanoutResultSummary(result)),
-    }, null, 2)}\n`);
+    });
     return;
   }
   stdout.write(`[cdp] fanout ${fanout.runId} state=${fanout.state} providers=${fanout.results.map((r) => r.provider).join(",")}\n`);
@@ -864,7 +904,7 @@ async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, 
   });
   await stageFanoutResults({ fanout, options, home, deps, stderr });
   await cleanupFanoutResults({ fanout, options, home, deps, stderr });
-  printFanout({ fanout, options, stdout });
+  await printFanout({ fanout, options, stdout });
   return { code: fanout.state === "completed" ? 0 : 1, result: fanout };
 }
 
@@ -883,7 +923,7 @@ async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdo
   const fanout = { runId: record.runId, runDir, state: record.state, promptSha256: record.promptSha256, results: [result] };
   await stageFanoutResults({ fanout, options, home, deps, stderr });
   await cleanupFanoutResults({ fanout, options, home, deps, stderr });
-  printFanout({ fanout, options, stdout });
+  await printFanout({ fanout, options, stdout });
   return { code: result.status === "completed" ? 0 : 1, result };
 }
 
@@ -1068,15 +1108,20 @@ async function handleAsk(argv, deps) {
     try {
       // Validate (and resolve the provider default) at the CLI boundary so
       // a bogus --code-task-format fails before any packaging or turn, even
-      // when prepareCodeTask itself is injected (tests).
-      const codeTaskFormat = resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
+      // when prepareCodeTask itself is injected (tests). The resolved value
+      // is deliberately NOT passed through: prepareCodeTask receives the raw
+      // option and resolves the default itself, so it can tell an explicit
+      // --code-task-format from the default (round 16 item 2: the ChatGPT
+      // bundle->zip attach degrade applies to the default only, never to an
+      // explicit bundle).
+      resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
       archive = await prepareFn({
         workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
         prompt,
         requestId,
         provider,
         geminiMode,
-        format: codeTaskFormat,
+        format: options["code-task-format"] ?? null,
       });
     } catch (error) {
       if (error?.code === "BUNDLE_REPO_NOT_GIT") {
@@ -1137,14 +1182,14 @@ async function handleAsk(argv, deps) {
   const created = turnRes?.json;
   if (turnRes?.status !== undefined && ![200, 202].includes(turnRes.status)) {
     if (options.json) {
-      stdout.write(`${JSON.stringify({
+      await writeJson(stdout, {
         error: created?.error || created?.code || "BROKER_ERROR",
         status: turnRes.status,
         ...(created?.orphan ? { orphan: created.orphan } : {}),
         ...(created?.hint ? { hint: created.hint } : {}),
         ...(created?.requestId ? { requestId: created.requestId } : {}),
         ...(created?.turnId ? { turnId: created.turnId } : {}),
-      }, null, 2)}\n`);
+      });
     } else {
       const code = String(created?.error || created?.code || "BROKER_ERROR").toUpperCase();
       const hint = typeof created?.hint === "string" ? created.hint.trim() : "";
@@ -1203,7 +1248,7 @@ async function handleAsk(argv, deps) {
       provider,
     };
     if (options.json) {
-      stdout.write(`${JSON.stringify(handle, null, 2)}\n`);
+      await writeJson(stdout, handle);
     } else {
       stdout.write(`Submitted ${handle.id} (${handle.state})\nPoll: ${handle.poll}\n`);
     }
@@ -1376,10 +1421,16 @@ async function handleAsk(argv, deps) {
       };
     }
     result.cleanup = autoCleanup;
-    if (autoCleanup.status === "deleted") {
-      stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${turn.conversationUrl}\n`);
-    } else if (autoCleanup.status === "failed") {
-      stderr.write(`[cdp] cleanup: auto-delete failed for ${turn.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+    // Round 16, item 5: in --json mode the cleanup outcome is already in
+    // the JSON payload (result.cleanup); the stderr line is not emitted,
+    // or a capture that merges stdout and stderr is not valid JSON
+    // (round 15 ask2). Human mode keeps the line.
+    if (!options.json) {
+      if (autoCleanup.status === "deleted") {
+        stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${turn.conversationUrl}\n`);
+      } else if (autoCleanup.status === "failed") {
+        stderr.write(`[cdp] cleanup: auto-delete failed for ${turn.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+      }
     }
   }
 
@@ -1396,7 +1447,7 @@ async function handleAsk(argv, deps) {
         textBytes,
         staged: stagedResult,
       };
-      stdout.write(`${JSON.stringify(jsonOutput, null, 2)}\n`);
+      await writeJson(stdout, jsonOutput);
     } else {
       const elapsedSec = (elapsedMs / 1000).toFixed(1);
       stdout.write(`[cdp] provider=${provider} status=${result.status} elapsed=${elapsedSec}s\n`);
@@ -1409,7 +1460,7 @@ async function handleAsk(argv, deps) {
       }
     }
   } else if (options.json) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    await writeJson(stdout, result);
   } else {
     const elapsedSec = (elapsedMs / 1000).toFixed(1);
     stdout.write(`[cdp] provider=${provider} status=${result.status} elapsed=${elapsedSec}s\n`);
@@ -1460,7 +1511,7 @@ async function handleExtract(argv, deps = {}) {
     ...(options.workspace ? { repositoryRoot: path.resolve(String(options.workspace)) } : {}),
   });
   if (options.json) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    await writeJson(stdout, result);
   } else {
     stdout.write(`[cdp] extracted ${result.blockCount} blocks to ${result.outputDir}\n`);
     for (const file of result.files || []) {
@@ -1528,7 +1579,7 @@ async function handleCleanup(argv, deps = {}) {
   });
 
   if (options.json) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    await writeJson(stdout, result);
   } else if (result.dryRun) {
     if (!result.wouldDelete.length) {
       stdout.write("[cdp] cleanup (dry run): nothing created by this tool to delete\n");
