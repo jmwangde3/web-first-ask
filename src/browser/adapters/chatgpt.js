@@ -925,6 +925,14 @@ export function buildDeleteMenuButtonJs(targetUrl) {
   } catch (e) {
     tabHasFocus = null;
   }
+  // R24 item 1 — hydration-hypothesis diagnostics: document.readyState
+  // at phase-1 time (loading / interactive / complete). A page whose
+  // button is rendered but whose React handlers are not yet attached
+  // reports a not-yet-complete readyState; a failure with
+  // readyState=complete points away from hydration instead.
+  const docReadyState = (typeof document !== "undefined" && typeof document.readyState === "string")
+    ? document.readyState
+    : null;
   try {
   ${deleteMenuButtonLookupHeadJs(targetUrl)}
   ${deleteMenuButtonLookupBodyJs()}
@@ -935,6 +943,18 @@ export function buildDeleteMenuButtonJs(targetUrl) {
     const rect = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
     const x = rect ? (rect.x != null ? rect.x : rect.left || 0) : 0;
     const y = rect ? (rect.y != null ? rect.y : rect.top || 0) : 0;
+    // R24 item 1 — whether the button already matches :hover at phase-1
+    // time (normally false: del has not moved the mouse yet). The value
+    // that can confirm or refute the hydration hypothesis on a failure
+    // is the post-hover read from buildDeleteHoverCheckJs, not this one;
+    // this is the pre-hover baseline. Defensive: a page without
+    // Element.matches reports null instead of throwing.
+    let buttonHovered = null;
+    try {
+      buttonHovered = (typeof menuBtn.matches === "function") ? menuBtn.matches(":hover") : null;
+    } catch (e) {
+      buttonHovered = null;
+    }
     return {
       success: true,
       rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
@@ -947,9 +967,12 @@ export function buildDeleteMenuButtonJs(targetUrl) {
       // R21 item 2: pre-click tab state (see the reads above the try).
       visibilityState: tabVisibilityState,
       hasFocus: tabHasFocus,
+      // R24 item 1: hydration diagnostics (see the reads above the try).
+      readyState: docReadyState,
+      hovered: buttonHovered,
     };
   } catch (err) {
-    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), visibilityState: tabVisibilityState, hasFocus: tabHasFocus };
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), visibilityState: tabVisibilityState, hasFocus: tabHasFocus, readyState: docReadyState, hovered: null };
   }
 })()`;
 }
@@ -998,6 +1021,56 @@ export function buildDeleteButtonRectJs(targetUrl) {
     };
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
+
+// R24 item 1 — hover check: read back, after del's hover + dwell and
+// before the trusted click, whether the menu button is actually in the
+// hover state (and the page's readyState at that moment). Reuses the
+// phase-1 lookup with the probe's short waits (500/500) and, like the
+// settle probe, never clicks and never stamps a menu. Returns
+// { success: true, readyState, hovered } or { success: false, reason }.
+// del treats any unusable return as "no hover data" — a failed check
+// never blocks the click. Diagnostic reading: on a delete_menu_not_opened
+// failure, readyState=complete + hovered=true excludes the hydration /
+// hover-state timing gap and points at the click landing / occlusion
+// instead; hovered=false after a hover+dwell says the hover never took
+// effect.
+export function buildDeleteHoverCheckJs(targetUrl) {
+  return `(async () => {
+  // R24 item 1 — hover check: hover state + readyState, never clicks.
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitFor = async (fn, timeoutMs, intervalMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try { const v = fn(); if (v) return v; } catch (e) {}
+      await sleep(intervalMs || 150);
+    }
+    return null;
+  };
+  const docReadyState = (typeof document !== "undefined" && typeof document.readyState === "string")
+    ? document.readyState
+    : null;
+  try {
+  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+  ${deleteMenuButtonLookupBodyJs({ linkTimeoutMs: 500, buttonTimeoutMs: 500 })}
+    let buttonHovered = null;
+    try {
+      buttonHovered = (typeof menuBtn.matches === "function") ? menuBtn.matches(":hover") : null;
+    } catch (e) {
+      buttonHovered = null;
+    }
+    return { success: true, readyState: docReadyState, hovered: buttonHovered };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), readyState: docReadyState, hovered: null };
   }
 })()`;
 }

@@ -18,7 +18,9 @@ import {
 // (same signature, same trajectory/randomisation parameters). driver.js
 // previously only imported it for internal use, so the default driver
 // did not expose it at all.
-export { dispatchTrustedClick } from "./humanize.js";
+// R24 item 1: moveMouseTo rides along the same re-export so del can
+// hover the button (move only, no press) over the identical path.
+export { dispatchTrustedClick, moveMouseTo } from "./humanize.js";
 
 // R14 item 5 (2026-11-27): per-provider operation-density upper-limit
 // protection (requirements §三.5). One shared limiter for the driver:

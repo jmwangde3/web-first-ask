@@ -47,6 +47,11 @@ const CLEANUP_PROVIDERS = ["chatgpt", "gemini", "claude"];
 const SETTLE_TIMEOUT_MS = 5000;
 const SETTLE_INTERVAL_MS = 500;
 const SETTLE_MAX_READS = Math.floor(SETTLE_TIMEOUT_MS / SETTLE_INTERVAL_MS) + 1;
+// R24 item 1 — hover dwell: after the mouse moves onto the menu button,
+// wait this long before the trusted click so the page's hover state
+// (React mouseover handling) can apply. Same injected `sleep` as the
+// settle wait, so tests control it.
+const HOVER_DWELL_MS = 500;
 const sameRect = (a, b) => Boolean(a && b)
   && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 
@@ -141,6 +146,26 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // Captured from phase 1 (set below); failResult reuses it for
       // phase-2 failures, which carry no tab state of their own.
       let phase1TabState = null;
+      // R24 item 1 — hydration state captured from phase 1 (readyState /
+      // hovered, only real string / boolean values are kept — same rule
+      // as pickTabState: the adapter reports null when the page has no
+      // such API, and nulls must not mint a diagnostics object).
+      const pickHydration = (value) => {
+        if (!value || typeof value !== "object") return null;
+        const out = {};
+        if (typeof value.readyState === "string") out.readyState = value.readyState;
+        if (typeof value.hovered === "boolean") out.hovered = value.hovered;
+        return Object.keys(out).length ? out : null;
+      };
+      let phase1Hydration = null;
+      // R24 item 1 — post-hover, pre-click hover-state read (set below);
+      // the hover check's hovered wins over phase 1's pre-hover baseline,
+      // and it fills readyState when phase 1 had none.
+      let hoverCheck = null;
+      const hydrationDiagnostics = () => {
+        const merged = { ...(phase1Hydration || {}), ...(hoverCheck || {}) };
+        return Object.keys(merged).length ? merged : null;
+      };
       // R22 item 1 — phase 1 hoisted out of the two-phase block so the
       // settle diagnostics below can read the rect phase 1 captured.
       let phase1 = null;
@@ -169,9 +194,14 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         // 2 still carries the pre-click tab state).
         // R22 item 1: the settle diagnostics join the same object, only
         // when the settle observed a rect (see settleDiagnostics).
+        // R24 item 1: the hydration diagnostics join the same object,
+        // only when at least one read carried a real value (see
+        // hydrationDiagnostics); the hover check's hovered wins over
+        // phase 1's pre-hover baseline.
         const tabState = pickTabState(value) || phase1TabState;
         const settle = settleDiagnostics();
-        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}) };
+        const hydration = hydrationDiagnostics();
+        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}) };
         return {
           success: false,
           reason: value?.reason || "delete_eval_failed",
@@ -252,6 +282,8 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         // else can overwrite it; failResult merges it into every
         // failure below.
         phase1TabState = pickTabState(phase1);
+        // R24 item 1: capture the phase-1 hydration state the same way.
+        phase1Hydration = pickHydration(phase1);
         if (phase1 && phase1.success === false) {
           // The button/link lookup failed with a reason: the legacy path
           // runs the same lookup and would fail identically, so return
@@ -284,9 +316,54 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                 await driver.activateTab(cdp, tab.targetId);
               } catch {}
             }
+            // R24 item 1 — hover + dwell before the trusted click. The
+            // r23 live failure (delete_menu_not_opened with a settled
+            // rect, visible + focused tab) excluded layout and
+            // foreground: the button is rendered and stable but not yet
+            // interactive — a hydration / hover-state timing gap. The
+            // mouse first travels to the button centre over the same
+            // Bezier path the click uses (shared moveMouseTo helper, no
+            // second Bezier copy), then rests HOVER_DWELL_MS so the
+            // hover state can apply, and only then is the click
+            // dispatched. A failed hover move is never a delete failure:
+            // it is swallowed and the click still goes ahead. A driver
+            // without moveMouseTo (older mocks) simply skips the hover
+            // and the click keeps its old approach.
+            const approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
+            let hoverDone = false;
+            if (typeof driver?.moveMouseTo === "function") {
+              try {
+                await driver.moveMouseTo(cdp, tab.sessionId, point, {
+                  from: approachFrom,
+                  trajectory,
+                  random,
+                  sleep,
+                });
+                hoverDone = true;
+              } catch {}
+              await sleep(HOVER_DWELL_MS);
+              // Post-hover, pre-click hover-state read (adapter-gated,
+              // best-effort): the value that can confirm or refute the
+              // hydration hypothesis on a failure. Never blocks the
+              // click — any failure leaves hoverCheck null.
+              if (typeof adapter?.buildDeleteHoverCheckJs === "function") {
+                try {
+                  const check = await evalJs(adapter.buildDeleteHoverCheckJs(conversationUrl));
+                  hoverCheck = pickHydration(check?.success ? check : null);
+                } catch {
+                  hoverCheck = null;
+                }
+              }
+            }
             try {
               await driver.dispatchTrustedClick(cdp, tab.sessionId, point, {
-                from: trajectory === "bezier" ? randomApproachStart(point, random) : null,
+                // Mouse already on the button after a successful hover:
+                // click in place instead of travelling away and back
+                // (a fresh approach would re-enter the button and the
+                // click could again land before React processes the
+                // hover state). Without a hover the click keeps the old
+                // Bezier approach from a random start point.
+                from: hoverDone ? point : approachFrom,
                 trajectory,
                 random,
                 sleep,
@@ -313,8 +390,11 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               // R22 item 1: the settle diagnostics ride along the same
               // way (only when the settle observed a rect); when neither
               // exists no diagnostics key is minted, as before.
+              // R24 item 1: the hydration diagnostics ride along the
+              // same way (only when a read carried a real value).
               const settle = settleDiagnostics();
-              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}) };
+              const hydration = hydrationDiagnostics();
+              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}) };
               return {
                 success: false,
                 reason: error?.message || String(error),

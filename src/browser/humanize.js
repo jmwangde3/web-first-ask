@@ -64,16 +64,13 @@ export function randomPointInRect(rect, random = Math.random) {
   return { x: Math.round(px * 10) / 10, y: Math.round(py * 10) / 10 };
 }
 
-// Trusted mouse click (F13): a real Input.dispatchMouseEvent sequence
-// — move, press, release — so the page sees isTrusted input events
-// instead of a synthetic .click() dispatched from JS. The caller has
-// already resolved the point (randomPointInRect); this only delivers it.
-//
-// F10: with `trajectory: "bezier"` and a `from` point, the mouse first
-// travels a curved cubic-Bezier path (Fitts' law duration) instead of
-// jumping straight to the target. Default is "direct" — submitTurn
-// opts into "bezier"; tests pass trajectory explicitly.
-export async function dispatchTrustedClick(cdp, sessionId, point, {
+// Trusted mouse move (R24 item 1): the move half of dispatchTrustedClick,
+// extracted so the delete hover can reuse the exact same Bezier/direct
+// path without a second copy of the trajectory code. Moves the mouse to
+// `point` (curved Bezier from `from` when trajectory is "bezier", else a
+// single mouseMoved) and never presses or releases — the caller decides
+// whether a click follows.
+export async function moveMouseTo(cdp, sessionId, point, {
   from = null,
   trajectory = "direct",
   random = Math.random,
@@ -95,6 +92,30 @@ export async function dispatchTrustedClick(cdp, sessionId, point, {
   } else {
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, sessionId);
   }
+  return { x, y, method: "trusted-move", trajectory: trajectory === "bezier" && from ? "bezier" : "direct" };
+}
+
+// Trusted mouse click (F13): a real Input.dispatchMouseEvent sequence
+// — move, press, release — so the page sees isTrusted input events
+// instead of a synthetic .click() dispatched from JS. The caller has
+// already resolved the point (randomPointInRect); this only delivers it.
+//
+// F10: with `trajectory: "bezier"` and a `from` point, the mouse first
+// travels a curved cubic-Bezier path (Fitts' law duration) instead of
+// jumping straight to the target. Default is "direct" — submitTurn
+// opts into "bezier"; tests pass trajectory explicitly.
+export async function dispatchTrustedClick(cdp, sessionId, point, {
+  from = null,
+  trajectory = "direct",
+  random = Math.random,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  if (!cdp || typeof cdp.send !== "function") throw new Error("CDP_REQUIRED");
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    throw new Error("CLICK_POINT_REQUIRED");
+  }
+  const { x, y } = point;
+  await moveMouseTo(cdp, sessionId, point, { from, trajectory, random, sleep });
   await cdp.send("Input.dispatchMouseEvent", {
     type: "mousePressed", x, y, button: "left", clickCount: 1,
   }, sessionId);
