@@ -7,6 +7,8 @@ wfa 默认设置：需要修改的代码，必须以代码包（git bundle 或�
 - 能用 GitHub API 读指定 commit 的文件与目录树，但**不能 clone**（执行容器解析不了 github.com，强制指定 IP 也失败）。
 - 给 git bundle 或带 `.git` 的 zip 后能自建 clone、跑 `git apply --check` / `--stat` 和完整 `npm test`。
 - 已核实环境：Git 2.47.3、Node 22.16.0、npm 10.9.2（满足本仓库 `package.json` 的 Node ≥22.15.0）。
+- **Round 20 item 1（2026-11-28）**：第 19 轮真机验证里附件 chip 已出现、prompt 已提交，但工具报 `SUBMITTED_WITH_UNVERIFIED_ATTACHMENT`——假阴性。根因：提交后确认在渲染后的 user turn 里用裸 `text.includes(完整文件名)` 匹配，而渲染后的 user turn 把长归档文件名（`wt-m-3be9809993d360a.txt`，24 字符）做了中间省略；第 13 轮的省略容忍匹配只用在提交前 chip 校验，从未用到提交后确认。修复：提交后确认改用与提交前同一份共享匹配（全名 → stem+扩展名标签 → 中间省略前后缀同时命中），并把最新 user turn 前 300 字符（`turnTextPreview`）记进证据。另注意：第 19 轮该会话的 ChatGPT 页面最终显示「分析出错」（2.5 MB 拼接文本文件）——这是 ChatGPT 侧的分析失败，不是 wfa 的 bug；下轮验证用 33 字节小文件做 code-task 对照来区分体积/内容与 transient/格式。
+- **Round 20 item 2（2026-11-28）**：第 19 轮真机验证证伪了合成事件——全序列 pointer/mouse 合成事件也打不开 ChatGPT 的 Radix 会话菜单（`delete_menu_not_opened`）。修复：删除流拆成两阶段，driver 在中间用可信 CDP 鼠标点击（`dispatchTrustedClick`，与提交路径同款）点菜单按钮；Gemini/Claude 沿用现有单次 evaluate 路径。真机验证待第 20 轮确认。
 
 ## Gemini Chat 模式
 
@@ -19,6 +21,7 @@ wfa 默认设置：需要修改的代码，必须以代码包（git bundle 或�
 - 有 Node 18.20.4 + npm 9.2.0，不能联网装依赖。
 - 注意：本仓库要求 Node ≥22.15.0，Task 模式的 Node 18.20.4 不满足，完整 `npm test` 在此环境下跑不起来；需要以 ChatGPT 的环境为准，或先升级 Task 环境的 Node。
 - **Round 19 item 3（2026-11-28，调查未修复）**：第 18 轮真机验证里 Gemini 在三次 fan-out 中全部 `gemini_mode_failed`（6080 ms），但 6080 ms 是整 turn 耗时，指向一段 5 秒轮询超时（头号嫌疑 `task_mode_control_not_found`，次选 `task_mode_not_confirmed`）；且失败不是 fan-out 专属（第 15 轮单 provider 也失败过一次，第 15 轮 fan-out 反而通过），toggle 代码自第 15 轮零改动，同一份代码第 15/16 轮通过、第 18 轮 3/3 失败，指向会话/页面侧因素。内层 reason 在 fan-out 输出里被逐层丢掉（`makeBrokerRunTurn` 与 `fanoutEnvelope` 不保留 `evidence`），但 broker 落盘记录（`turns\results\<turnId>.json` 的 `evidence.message`）里有；下轮验证需把内层 reason 全文、`evidence.geminiMode`、起止时间贴回，并做一次单 provider Gemini Task 对照。
+- **Round 20 item 3（2026-11-28，修复）**：第 19 轮取回内层 reason 是 `task_mode_placeholder_not_confirmed`——toggle 已把 `aria-pressed` 翻到 Task（`data-value="40"` 的 `aria-pressed=true`），但 placeholder 在 5 秒内始终没变成 "Describe a task" / "描述任务"（探针时 composer 的 `data-placeholder` 为 null，页面根本没渲染 placeholder，至少在后台/隐藏标签页里没有）。修复：`aria-pressed` 翻转是 Task 模式的主要证据，placeholder 降为次要证据——`aria-pressed` 已正确时即使 placeholder 未确认也接受该模式（`placeholderVerified:false`，`success:true`）；`aria-pressed` 未翻转时仍失败。`success:true + placeholderVerified:false` = “模式已切、placeholder 未见”，与“模式未切”严格区分。真机验证待第 20 轮确认。
 
 ## Gemini 网页端解压
 
