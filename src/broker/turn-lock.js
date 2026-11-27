@@ -19,6 +19,27 @@ function coded(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+// Windows delete-pending (REPORT-98994776 §2): after the holder's
+// `fs.rm`, a `.lock` (or `.lock.ready`) still listed in the directory
+// opens with EPERM instead of ENOENT until the last open handle closes.
+// That window is transient — the owner has already released — so a read
+// that hits it is retried a bounded number of times until it settles
+// (record present, or ENOENT for a gone file). Only EPERM is retried,
+// and only a fixed number of attempts: a genuine permission error still
+// surfaces as EPERM after the retries are exhausted, so exclusivity is
+// never decided by swallowing an error. The bound is attempt-counted,
+// not time-based, so it terminates even with a fake `sleep`.
+const DELETE_PENDING_MAX_ATTEMPTS = 10;
+const DELETE_PENDING_RETRY_DELAY_MS = 20;
+
+async function retryDeletePending(sleep, attempt) {
+  if (attempt < DELETE_PENDING_MAX_ATTEMPTS) {
+    await sleep(DELETE_PENDING_RETRY_DELAY_MS);
+    return true;
+  }
+  return false;
+}
+
 // Each contender owns a unique file for its entire lifetime. The `.ready`
 // file is the choosing marker: it is visible to contenders from creation,
 // the complete record is written into it, and publication renames it onto
@@ -30,7 +51,7 @@ function coded(code, message) {
 // the `.ready` file is never parsed, so filling it in place cannot tear
 // a read. This is a filesystem-backed bakery lock on a local filesystem.
 // No contender ever deletes a reusable shared pathname based on a stale read.
-async function readClaim(dir, name, pid) {
+async function readClaim(dir, name, pid, sleep) {
   const file = path.join(dir, name);
   const readyFile = `${file}.ready`;
   if (!pidAlive(pid)) {
@@ -45,18 +66,34 @@ async function readClaim(dir, name, pid) {
   // choosing regardless of its content — the ticket inside it is not
   // published yet, and contenders must wait for the owner to finish
   // choosing before comparing tickets.
-  try {
-    await fs.access(readyFile);
-    return { choosing: true };
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
+  let choosing;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await fs.access(readyFile);
+      choosing = true;
+      break;
+    } catch (error) {
+      if (error?.code === "ENOENT") { choosing = false; break; }
+      // A `.ready` in delete-pending (owner published via rename or was
+      // reaped via `rm`) probes as EPERM; retry until it settles, then
+      // let a persistent EPERM surface as a real permission error.
+      if (error?.code === "EPERM" && await retryDeletePending(sleep, attempt)) continue;
+      throw error;
+    }
   }
+  if (choosing) return { choosing: true };
   let raw;
-  try {
-    raw = await fs.readFile(file, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      raw = await fs.readFile(file, "utf8");
+      break;
+    } catch (error) {
+      if (error?.code === "ENOENT") return null;
+      // Same delete-pending window as the `.ready` probe: the holder
+      // already released, the open just landed before the file vanished.
+      if (error?.code === "EPERM" && await retryDeletePending(sleep, attempt)) continue;
+      throw error;
+    }
   }
   if (!raw.trim()) return { choosing: true };
   const record = JSON.parse(raw);
@@ -147,7 +184,7 @@ export async function acquireTurnLock(home, provider = "default", {
     let highest = 0;
     for (const { name, pid } of await contenders({ reapOtherKeys: true })) {
       check();
-      const claim = await readClaim(dir, name, pid);
+      const claim = await readClaim(dir, name, pid, sleep);
       if (claim && !claim.choosing) highest = Math.max(highest, claim.ticket);
     }
     if (highest >= Number.MAX_SAFE_INTEGER) {
@@ -168,7 +205,7 @@ export async function acquireTurnLock(home, provider = "default", {
       let blocked = false;
       for (const { name, pid } of await contenders()) {
         check();
-        const claim = await readClaim(dir, name, pid);
+        const claim = await readClaim(dir, name, pid, sleep);
         if (!claim) continue;
         if (claim.choosing || claim.ticket < ticket ||
             (claim.ticket === ticket && name < ownName)) {
