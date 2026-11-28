@@ -673,16 +673,82 @@ ${assistantSiblingFallbackJs("answerBody")}
 //   了两次 evaluate, 见 deletePreClickMenuStampJs 注释).
 // 旧的单次 evaluate (buildDeleteConversationJs) 保留原样作为回退: Gemini /
 // Claude 没有两阶段函数时走它; 可信点击派发抛错时 cdp-cleanup del 也回退
-// 到它. 下面四个片段函数是三处 (阶段一、阶段二、旧单次) 共用的同一份 JS
+// 到它. 下面五个片段函数是三处 (阶段一、阶段二、旧单次) 共用的同一份 JS
 // 文本——不要各写一份会漂移的副本; 页面内两次 evaluate 之间没有共享作用
 // 域, 所以每段以字符串内联进返回的 JS. 各片段假定调用方已定义 sleep /
 // isVisible / waitFor (/ label / firstLine), 且位于 async IIFE 的 try 内
-// (片段里的早期 return 即整个 evaluate 的返回).
+// (片段里的早期 return 即整个 evaluate 的返回). R30 的侧边栏滚动片段
+// (deleteSidebarScrollJs) 由 Head 片段内联, 旧单次路径在自己的内联头里
+// 内联同一份文本.
 // ---------------------------------------------------------------------------
+
+// R30 — 侧边栏懒加载: 删除入口在找到目标链接前滚动侧边栏.
+//
+// 真机复现 (muse c647f94 / neon 0f33f71): 侧边栏首屏只渲染 20 条会话,
+// 不滚动就不会加载更早的条目; 删除入口只在 DOM 里找当前会话链接, 10 s
+// 拿不到就 current_session_link_not_found, 所以任何不在首屏的会话都必然
+// 删失败. 本片段在链接等待的每次未命中时 (节流后) 把侧边栏滚动容器滚到
+// 底, 让懒加载追加条目, 再走原有的 href + 可见校验 — 滚动只负责"让链接
+// 出现在 DOM 里", 绝不改变"按 href 等于当前 pathname 且可见才认"的规则,
+// 也绝不点别的会话的按钮.
+// 有界: 最多滚动 5 次, 每次间隔 ≥500 ms, 首次滚动在等待开始 300 ms 后
+// (给首屏渲染 / hydration 留时间); 全部发生在调用方原有的链接等待超时
+// 内 (阶段一 10 s / 探针 500 ms), 不延长任何超时; 到上限仍未出现时调
+// 用方照常返回 current_session_link_not_found. 滚满上限后滚回顶部一次,
+// 把首屏状态还给后续轮询 (若列表是虚拟化渲染, 顶部条目可能在滚到底时
+// 被卸载, 滚回顶部才能再被找到), 之后不再滚动.
+// 诚实边界 (仍会失败 / 仍需注意的情况):
+//  - 滚动上限内仍未加载出目标链接 (会话太深、一次加载条数太少): 如实失败.
+//  - 侧边栏结构变化, 找不到可滚动容器 (无 a[href^="/c/"] 或 nav 祖先可
+//    滚): 滚动静默不做, 行为与改前一致, 如实失败.
+//  - 会话真的不存在: 链接永远不会出现, 如实失败 (不改判、不报成功).
+//  - 列表是虚拟化 + 卸载的极端形状: 靠滚回顶部兜底, 但若目标在卸载区且
+//    滚回顶部后仍不在 DOM 里, 仍会失败.
+// 本片段只有这一份定义, 由 deleteMenuButtonLookupHeadJs (阶段一 / 三个
+// 探针 / 阶段二共用) 与旧单次路径 buildDeleteConversationJs 两处内联同
+// 一份文本 — 不要再造副本.
+function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300 } = {}) {
+  return `    // R30 sidebar scroll — begin
+    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restored: false };
+    const findSidebarScrollContainer = () => {
+      try {
+        const links = [...document.querySelectorAll('a[href^="/c/"]')];
+        let anchor = links.length > 0 ? links[0] : null;
+        if (!anchor && typeof document.querySelector === "function") anchor = document.querySelector("nav");
+        let node = anchor;
+        while (node) {
+          const sh = node.scrollHeight;
+          const ch = node.clientHeight;
+          if (typeof sh === "number" && typeof ch === "number" && sh > ch) return node;
+          node = node.parentElement;
+        }
+      } catch (e) {}
+      return null;
+    };
+    const scrollSidebarForLink = () => {
+      try {
+        if (sidebarScroll.restored) return;
+        if (Date.now() - sidebarScroll.start < sidebarScroll.graceMs) return;
+        if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.throttleMs) return;
+        const container = findSidebarScrollContainer();
+        if (!container) return;
+        if (sidebarScroll.scrolls >= sidebarScroll.maxScrolls) {
+          try { container.scrollTop = 0; } catch (e) {}
+          sidebarScroll.restored = true;
+          return;
+        }
+        try { container.scrollTop = container.scrollHeight; } catch (e) {}
+        sidebarScroll.scrolls += 1;
+        sidebarScroll.lastScroll = Date.now();
+      } catch (e) {}
+    };
+    // R30 sidebar scroll — end
+`;
+}
 
 // 目标绑定 + beforePath/beforeTitle + 侧边栏链接查找 (旧单次 evaluate 的
 // try 开头, 一字不动). 阶段二也用它做目标绑定与删除验证.
-function deleteMenuButtonLookupHeadJs(targetUrl) {
+function deleteMenuButtonLookupHeadJs(targetUrl, scrollOpts) {
   return `    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
     if (location.pathname.indexOf(expectedPath) !== 0) {
       return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
@@ -693,6 +759,7 @@ function deleteMenuButtonLookupHeadJs(targetUrl) {
       const links = [...document.querySelectorAll('a[href^="/c/"]')];
       return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
     };
+${deleteSidebarScrollJs(scrollOpts)}
 `;
 }
 
@@ -705,7 +772,14 @@ function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs =
   return `    const link = await waitFor(() => {
       const active = [...document.querySelectorAll('a[aria-current="page"][href^="/c/"]')].filter(isVisible);
       if (active.length === 1) return active[0];
-      return findSidebarLink();
+      const found = findSidebarLink();
+      if (found) return found;
+      // R30: the sidebar lazy-loads — a session below the first screen is
+      // not in the DOM yet, so scroll the sidebar to load more entries
+      // and let the next poll re-check. Scrolling never picks a link:
+      // the href + visibility check above still decides.
+      scrollSidebarForLink();
+      return null;
     }, ${linkTimeoutMs});
     if (!link) return { success: false, reason: "current_session_link_not_found" };
     let hoverTried = false;
@@ -1097,8 +1171,10 @@ export function buildDeleteMenuButtonJs(targetUrl) {
 // 阶段二可能把一只旧菜单误认成这次点击打开的.
 // 返回 { success: true, rect } 或 { success: false, reason } (按钮未找到 /
 // 目标不匹配 / eval_error); del 把任何无 rect 的返回都当作“这次没读到”,
-// 继续轮询到预算结束, 然后照常进阶段一.
-export function buildDeleteButtonRectJs(targetUrl) {
+// 继续轮询到预算结束, 然后照常进阶段一. 可选的第二参数 { scroll } 只调
+// R30 滚动上限 / 节流 / 宽限 (默认与阶段一相同), 供测试快速耗尽滚动预算;
+// del 不传, 探针行为与改前一致.
+export function buildDeleteButtonRectJs(targetUrl, { scroll } = {}) {
   return `(async () => {
   // R22 item 1 — settle probe: rect only, never clicks.
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1118,7 +1194,7 @@ export function buildDeleteButtonRectJs(targetUrl) {
     return null;
   };
   try {
-  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+  ${deleteMenuButtonLookupHeadJs(targetUrl, scroll)}
   ${deleteMenuButtonLookupBodyJs({ linkTimeoutMs: 500, buttonTimeoutMs: 500 })}
     // 只返回 rect: 与阶段一同一份查找、同一份 rect 映射, 供 del 比较两次
     // 读取是否相同; 不盖章 (见上), 不点击.
@@ -1397,10 +1473,16 @@ export function buildDeleteConversationJs(targetUrl) {
       const links = [...document.querySelectorAll('a[href^="/c/"]')];
       return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
     };
+${deleteSidebarScrollJs()}
     const link = await waitFor(() => {
       const active = [...document.querySelectorAll('a[aria-current="page"][href^="/c/"]')].filter(isVisible);
       if (active.length === 1) return active[0];
-      return findSidebarLink();
+      const found = findSidebarLink();
+      if (found) return found;
+      // R30: 与阶段一同一份滚动逻辑 (deleteSidebarScrollJs) — 侧边栏懒加
+      // 载时滚到底加载更早的条目, 再由下一次轮询按 href + 可见校验.
+      scrollSidebarForLink();
+      return null;
     }, 10000);
     if (!link) return { success: false, reason: "current_session_link_not_found" };
     let hoverTried = false;
