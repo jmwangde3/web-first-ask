@@ -382,9 +382,12 @@ test("R34 probe: real scroller already at max scrollTop — honest exhaustion, n
     // a stuck one: noGrowthAfterSettle + restore-to-top, and no
     // scrollTopStuck / scrolledSteps. Old code reported bare
     // { scrollerFound: true } — the R33 live signature.
+    // R36 shape C: the exhausted container is now counted, so
+    // containersExhausted: 1 is part of the honest failure.
     assert.deepEqual(res.diagnostics.scroll, {
       scrollerFound: true,
       noGrowthAfterSettle: true,
+      containersExhausted: 1,
       restoredToTop: true,
       targetVisibleAfterRestore: false,
       targetInDomAfterRestore: false,

@@ -606,7 +606,7 @@ test("readConversation maps login and challenge states to needs_user", async () 
   }
 });
 
-test("runCdpTurn creates and retains an anchor and closes only a completed one-shot work tab", async () => {
+test("runCdpTurn creates and retains an anchor and retains the completed one-shot work tab (R36 N2: no tab close on finish)", async () => {
   const closeTargets = [];
   const methods = [];
   const cdp = {
@@ -665,10 +665,12 @@ test("runCdpTurn creates and retains an anchor and closes only a completed one-s
   assert.equal(result.status, "completed");
   assert.equal(result.targetId, "work-target");
   assert.equal(result.conversationUrl, "https://chatgpt.com/c/one-shot");
-  assert.deepEqual(closeTargets, ["work-target"]);
+  // R36/item 6 (N2): a completed one-off turn never closes its work
+  // tab — the tab stays for the user to inspect and for wfa read to
+  // re-read. The anchor is still retained, and the browser is not closed.
+  assert.deepEqual(closeTargets, []);
   assert.ok(cdp.targets.some((target) => target.targetId === "anchor-target"));
   assert.equal(closeTargets.includes("anchor-target"), false);
-  assert.equal(cdp.targets.some((target) => target.targetId === "work-target"), false);
   assert.equal(methods.includes("Browser.close"), false);
 });
 

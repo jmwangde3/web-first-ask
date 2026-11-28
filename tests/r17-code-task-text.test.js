@@ -372,7 +372,11 @@ test("Round 17 item 1: cdp ask --code-task on ChatGPT with the real packager shi
       assert.match(deps.captured().files[0], /\.txt$/);
       assert.match(deps.captured().prompt, /===== <path> =====/);
       assert.doesNotMatch(deps.captured().prompt, /git clone/);
-      assert.match(stderr.output, /attached .*\.txt \(3 files, \d+ bytes\)/);
+      // R36/item 4a: the package stats ride in codeTask.stats in --json
+      // mode; the attached stderr line is suppressed.
+      assert.equal(res.result.codeTask.stats.files, 3);
+      assert.equal(typeof res.result.codeTask.stats.textBytes, "number");
+      assert.equal(stderr.output.includes("attached"), false);
       await access(deps.captured().files[0]);
     } finally {
       await rm(home, { recursive: true, force: true });

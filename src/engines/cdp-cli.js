@@ -19,6 +19,7 @@ import { readConversation as defaultReadConversation } from "./cdp-read.js";
 import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
+import { prepareTaskSubmission as defaultPrepareTaskSubmission, completeTaskSubmission as defaultCompleteTaskSubmission, bindTaskTarget as defaultBindTaskTarget, readTaskRecord as defaultReadTaskRecord } from "../task-protocol.js";
 import { extractFileBlocksToDisk as defaultExtractFileBlocks } from "../stage.js";
 
 const DEFAULT_ADAPTERS = {
@@ -116,6 +117,13 @@ function parseArgs(argv) {
 // emitted during a --json run (code-task, cooldown, repo-fallback,
 // stage-skipped, 40-turn warnings) would still land in a merged
 // capture. Keep stdout and stderr separate when parsing --json output.
+// Round 36, item 4a: closed for the ask path — every diagnostic above
+// is now either already in the JSON payload (repoFallback, codeTask,
+// cleanup, evidence.conversationWarning, sendCommittedAt) or recorded
+// into it (stageError), so the stderr line is suppressed in --json
+// mode and a merged capture stays one valid JSON document. The `wfa:`
+// error lines stay: they are the failure contract, emitted only when
+// no JSON document is printed on that path.
 async function writeJson(stdout, value) {
   const text = `${JSON.stringify(value, null, 2)}\n`;
   if (stdout !== process.stdout) {
@@ -844,7 +852,36 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
       sendCommittedAt: turn.sendCommittedAt ?? null,
       elapsedMs: Number.isFinite(startedAtMs) && Number.isFinite(finishedAtMs)
         ? Math.max(0, finishedAtMs - startedAtMs) : Math.max(0, Date.now() - startTime),
+      // R36/item 1 (F8): the parent turn's own conversation. The fan-out
+      // fallback needs it so the follow-up turn continues the same
+      // conversation (like handleAsk) instead of starting a new one and
+      // orphaning the parent one-off. fanoutEnvelope does not copy it,
+      // so the public result shape is unchanged.
+      conversationId: turn.conversationId ?? null,
     };
+  };
+}
+
+// R36/item 1 (F8): the fan-out twin of the handleAsk fallback wiring.
+// The engine calls this per provider with the returned turn; the runner
+// fills in the broker context (record, fns, workspace) from its closure
+// and delegates to the same maybeRepoFallback the single-provider path
+// uses. Per-call values (prompt, mode, timeouts, conversation) come from
+// the engine, which knows them for both the run and the retry paths.
+// ensureRecord is memoized, so resolving the record here costs nothing
+// once a turn has run.
+function makeRepoFallbackRunner({ home, deps, ensureRecord, workspace }) {
+  const fallbackFn = deps.maybeRepoFallback || defaultMaybeRepoFallback;
+  const createTurnFn = deps.createTurn || createTurn;
+  const waitFn = deps.waitForTurn || waitForTurn;
+  return async ({ turn, provider, prompt, parentRequestId, conversationId, mode, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs }) => {
+    const record = await ensureRecord();
+    return fallbackFn({
+      turn, provider, prompt, parentRequestId, conversationId,
+      workspace, mode, settleMs, stallTimeoutMs, hardTimeoutMs,
+      ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+      record, home, createTurn: createTurnFn, waitForTurn: waitFn, deps,
+    });
   };
 }
 
@@ -884,7 +921,13 @@ async function stageFanoutResults({ fanout, options, home, deps, stderr }) {
         home, runId: result.turnId, provider: result.provider, text, workspaceRoot,
       });
     } catch (error) {
-      stderr.write(`[cdp] stage skipped for ${result.provider}: ${error?.code || error?.message || String(error)}\n`);
+      // R36/item 4a: the skip reason rides in the JSON payload
+      // (fanoutResultSummary spreads the result), so the stderr line is
+      // suppressed in --json mode and a merged capture stays valid JSON.
+      result.stageError = error?.code || error?.message || String(error);
+      if (!options.json) {
+        stderr.write(`[cdp] stage skipped for ${result.provider}: ${result.stageError}\n`);
+      }
     }
   }
 }
@@ -966,6 +1009,12 @@ async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, 
   const fanoutFn = deps.runCdpFanout || defaultRunCdpFanout;
   const ensureRecord = makeEnsureRecord({ home, deps, mode, stdout });
   const runTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: Boolean(options["no-wait"]) });
+  // R36/item 1 (F8): the fan-out path never auto-submitted the bundled
+  // fallback on REPO_UNREADABLE — the runner closes that gap.
+  const repoFallbackRunner = makeRepoFallbackRunner({
+    home, deps, ensureRecord,
+    workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+  });
   const outDir = options["out-dir"] ? path.resolve(String(options["out-dir"])) : null;
   const fanout = await fanoutFn({
     providers: String(options.providers).split(","),
@@ -976,6 +1025,7 @@ async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, 
     files: attachedFiles, settleMs, stallTimeoutMs, hardTimeoutMs,
     ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
     runTurn,
+    maybeRepoFallback: repoFallbackRunner,
   });
   await stageFanoutResults({ fanout, options, home, deps, stderr });
   await cleanupFanoutResults({ fanout, options, home, deps, stderr });
@@ -990,10 +1040,16 @@ async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdo
   const retryFn = deps.retryFanoutProvider || defaultRetryFanoutProvider;
   const ensureRecord = makeEnsureRecord({ home, deps, mode: "background", stdout });
   const runTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: false });
+  // R36/item 1 (F8): same fallback runner as the run path.
+  const repoFallbackRunner = makeRepoFallbackRunner({
+    home, deps, ensureRecord,
+    workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+  });
   const { record, result, runDir } = await retryFn({
     runDir: path.resolve(String(options["run-dir"])),
     provider: String(options["retry-provider"]),
     prompt, home, geminiMode, runTurn,
+    maybeRepoFallback: repoFallbackRunner,
   });
   const fanout = { runId: record.runId, runDir, state: record.state, promptSha256: record.promptSha256, results: [result] };
   await stageFanoutResults({ fanout, options, home, deps, stderr });
@@ -1235,25 +1291,93 @@ async function handleAsk(argv, deps) {
       ...(archive.head ? { head: archive.head, branch: archive.branch ?? null } : {}),
       ...(archive.fallback ? { fallback: archive.fallback } : {}),
       ...(Array.isArray(archive.warnings) && archive.warnings.length ? { warnings: archive.warnings } : {}),
+      // R36/item 4a: the package stats (refs/commits for a bundle,
+      // files/bytes for text/zip) ride in the payload too — they are
+      // what the gated "[cdp] code-task: attached ..." stderr line
+      // used to carry, so nothing is lost by suppressing it in --json.
+      ...(archive.stats ? { stats: archive.stats } : {}),
     };
     const packageSummary = archive.format === "bundle"
       ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
       : archive.format === "text"
         ? `${archive.stats.files} files, ${archive.stats?.textBytes ?? "?"} bytes`
         : `${archive.stats.files} files`;
-    stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
-    for (const warning of archive.warnings ?? []) {
-      stderr.write(`[cdp] code-task: warning: ${warning}\n`);
+    // R36/item 4a: the package info (and warnings) are already in the
+    // JSON payload (result.codeTask), so these lines are suppressed in
+    // --json mode and a merged capture stays valid JSON.
+    if (!options.json) {
+      stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
+      for (const warning of archive.warnings ?? []) {
+        stderr.write(`[cdp] code-task: warning: ${warning}\n`);
+      }
     }
   }
 
   const startTime = Date.now();
+  // R36/item 6 (N1): pre-send persistence for an explicit --request-id.
+  // The task record lands on disk BEFORE any broker call, so a second
+  // run with the same id + payload replays the original turn instead of
+  // sending again, and the same id + a different payload fails closed
+  // here (REQUEST_ID_CONFLICT, no broker call, no send). The payload is
+  // the final one — the --code-task block above already rewrote the
+  // prompt and attached the archive. Auto-generated ids are single-use
+  // by construction and skip this entirely.
+  let taskSubmission = null;
+  if (options["request-id"] !== undefined) {
+    const prepareFn = deps.prepareTaskSubmission || defaultPrepareTaskSubmission;
+    try {
+      taskSubmission = await prepareFn({
+        home,
+        requestId,
+        payload: {
+          provider,
+          prompt,
+          conversationId,
+          mode,
+          settleMs,
+          stallTimeoutMs,
+          hardTimeoutMs,
+          ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+          ...(provider === "gemini" ? { geminiMode } : {}),
+          ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
+          ...(attachedFiles.length > 0 ? { files: attachedFiles } : {}),
+        },
+      });
+    } catch (error) {
+      // R36/item 6 (N1): the conflict is detected here, before any
+      // broker call — but the --json contract is the broker's 409 body
+      // ({error, status: 409, requestId, turnId}), not a bare stderr
+      // line. Render it the same way the broker-409 branch below does;
+      // human mode keeps the `wfa:` line via the runCdpCommand catch.
+      if (error?.code === "REQUEST_ID_CONFLICT" && options.json) {
+        let existing = null;
+        try {
+          existing = await (deps.readTaskRecord || defaultReadTaskRecord)(home, requestId);
+        } catch {}
+        await writeJson(stdout, {
+          error: "REQUEST_ID_CONFLICT",
+          status: 409,
+          requestId,
+          ...(existing?.turnId ? { turnId: existing.turnId } : {}),
+        });
+        return { code: 1, error };
+      }
+      throw error;
+    }
+  }
   const ensureFn = deps.ensureBroker || ensureBroker;
   const spawnFn = deps.spawnBroker || (() => spawnDetachedBroker({ home, mode, deps, stdout }));
   const record = await ensureFn({ home, spawnBroker: spawnFn });
 
   const createTurnFn = deps.createTurn || createTurn;
-  const turnRes = await createTurnFn(record, {
+  // R36/item 6 (N1): a replay with a known turnId never creates — and
+  // never sends — again. The synthesized 200 stands in for the broker's
+  // own replay response; the live state is read below by waitForTurn /
+  // waitForSubmission. A replay with turnId null (prepared but never
+  // submitted) falls through to a real create.
+  const turnRes = taskSubmission?.replay && taskSubmission.turnId
+    ? { status: 200, json: { id: taskSubmission.turnId, requestId, state: "queued" } }
+    : await createTurnFn(record, {
     provider,
     prompt,
     mode,
@@ -1298,6 +1422,18 @@ async function handleAsk(argv, deps) {
   if (!turnId) {
     stderr.write("wfa: BROKER_ERROR: Failed to create turn\n");
     return { code: 1 };
+  }
+
+  // R36/item 6 (N1): record the turn id against the task. Best-effort:
+  // the broker's own request store is the backstop (it 200-replays a
+  // retry with the same id + payload), so a failed write here degrades
+  // to broker-side replay — it must not fail an ask whose turn already
+  // exists.
+  if (taskSubmission) {
+    try {
+      const completeFn = deps.completeTaskSubmission || defaultCompleteTaskSubmission;
+      await completeFn({ home, requestId, turnId, requestHash: taskSubmission.requestHash });
+    } catch {}
   }
 
   if (options["no-wait"]) {
@@ -1350,6 +1486,9 @@ async function handleAsk(argv, deps) {
     const handle = {
       id: turnId,
       requestId: created?.requestId ?? submittedTurn?.requestId ?? requestId,
+      // R36/item 6 (N1): a replayed handle is the ORIGINAL turn, not a
+      // second submission.
+      ...(taskSubmission?.replay && taskSubmission.turnId ? { replayed: true } : {}),
       state: submittedTurn?.state ?? created?.state ?? "queued",
       poll: `wfa read --task-id ${turnId}`,
       provider,
@@ -1382,7 +1521,11 @@ async function handleAsk(argv, deps) {
     const key = `${remainingMs}:${polledTurn.cooldownWaitAt ?? ""}`;
     if (key === lastCooldownKey) return;
     lastCooldownKey = key;
-    stderr.write(`[cdp] waiting ${(remainingMs / 1000).toFixed(1)}s for the provider interval\n`);
+    // R36/item 4a: a transient progress note, not in the JSON payload —
+    // suppressed in --json mode so a merged capture stays valid JSON.
+    if (!options.json) {
+      stderr.write(`[cdp] waiting ${(remainingMs / 1000).toFixed(1)}s for the provider interval\n`);
+    }
   };
   let turn = await waitFn({
     record,
@@ -1431,17 +1574,38 @@ async function handleAsk(argv, deps) {
         ...(outcome.error ? { error: outcome.error } : {}),
       };
       if (outcome.fallbackTurn) {
-        stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; submitted follow-up turn ${outcome.fallbackTurn.id ?? ""} (${outcome.decision.transport}, new request ${outcome.decision.newRequestId})\n`);
+        // R36/item 4a: the fallback outcome is already in the JSON
+        // payload (result.repoFallback) — suppress in --json mode.
+        if (!options.json) {
+          stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; submitted follow-up turn ${outcome.fallbackTurn.id ?? ""} (${outcome.decision.transport}, new request ${outcome.decision.newRequestId})\n`);
+        }
         turn = outcome.fallbackTurn;
-      } else {
+      } else if (!options.json) {
         stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; follow-up turn could not be submitted\n`);
       }
     } else if (outcome.detected) {
       repoFallback = { action: "none", reason: outcome.decision.reason };
-      stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; no fallback (${outcome.decision.reason})\n`);
+      if (!options.json) {
+        stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; no fallback (${outcome.decision.reason})\n`);
+      }
     }
   } catch (error) {
-    stderr.write(`[cdp] repo fallback skipped: ${error?.code || error?.message || String(error)}\n`);
+    // R36/item 4a: same suppression — a skipped fallback leaves the
+    // parent answer untouched, so there is nothing to lose from the
+    // payload; the line is human-mode only.
+    if (!options.json) {
+      stderr.write(`[cdp] repo fallback skipped: ${error?.code || error?.message || String(error)}\n`);
+    }
+  }
+
+  // R36/item 6 (N1): bind the completed turn's tab to the task record,
+  // so a later read can prove it is reading the same tab. Best-effort:
+  // the answer is in hand; a failed bind must not fail the ask.
+  if (taskSubmission && turn.targetId) {
+    try {
+      const bindFn = deps.bindTaskTarget || defaultBindTaskTarget;
+      await bindFn({ home, requestId, turnId: turn.id ?? turnId, targetId: turn.targetId, conversationUrl: turn.conversationUrl ?? null });
+    } catch {}
   }
 
   const startedAtMs = Date.parse(turn.startedAt || turn.createdAt || "");
@@ -1457,6 +1621,9 @@ async function handleAsk(argv, deps) {
     conversationId: turn.conversationId ?? conversationId,
     mode: turn.mode ?? mode,
     status: turn.state,
+    // R36/item 6 (N1): a replayed result is the ORIGINAL turn, not a
+    // second submission.
+    ...(taskSubmission?.replay && taskSubmission.turnId ? { replayed: true } : {}),
     text: rawText,
     reason: turn.reason ?? null,
     evidence: turn.evidence ?? null,
@@ -1511,7 +1678,13 @@ async function handleAsk(argv, deps) {
     } catch (error) {
       // staging 是优化，不能因为补丁格式不完整就丢掉本轮答案。
       const code = error?.code || error?.message || String(error);
-      stderr.write(`[cdp] stage skipped: ${code}\n`);
+      // R36/item 4a: the skip reason rides in the JSON payload
+      // (result.stageError), so the stderr line is suppressed in
+      // --json mode and a merged capture stays valid JSON.
+      result.stageError = code;
+      if (!options.json) {
+        stderr.write(`[cdp] stage skipped: ${code}\n`);
+      }
       stagedResult = null;
     }
   }
@@ -1601,13 +1774,17 @@ async function handleAsk(argv, deps) {
     }
   }
 
-  if (result.evidence?.conversationWarning === "CONVERSATION_40_TURNS") {
+  // R36/item 4a: both warnings are already in the JSON payload (the
+  // 40-turn warning in result.evidence, the sent warning in
+  // result.sendCommittedAt) — suppressed in --json mode so a merged
+  // capture stays valid JSON.
+  if (!options.json && result.evidence?.conversationWarning === "CONVERSATION_40_TURNS") {
     const turns = Number.isSafeInteger(result.evidence.conversationTurns)
       ? result.evidence.conversationTurns
       : 40;
     stderr.write(`[cdp] warning: conversation reached ${turns} turns (CONVERSATION_40_TURNS); consider starting a new conversation\n`);
   }
-  if (result.status !== "completed" && result.sendCommittedAt != null) {
+  if (!options.json && result.status !== "completed" && result.sendCommittedAt != null) {
     stderr.write("[cdp] warning: prompt was already sent; do not resend\n");
   }
 

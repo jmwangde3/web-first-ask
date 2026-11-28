@@ -46,7 +46,7 @@
 
 1. **原生 CDP 驱动与低特征暴露**：使用 CDP 接口控制真实 Chrome（不用 Playwright 以规避 ChatGPT 风控）；保持贴近普通用户浏览器的最小化启动参数与协议调用，减少自动化暴露面。
 
-2. **双模式与前台无干扰**：支持后台/无干扰模式（不得抢占前台焦点、不得干扰桌面工作或全屏游戏）与前台可见模式（便于调试或人工审阅/接管）。
+2. **双模式与前台无干扰**：支持后台/无干扰模式（不得抢占前台焦点、不得干扰桌面工作或全屏游戏）与前台可见模式（便于调试或人工审阅/接管）。ChatGPT 永远是 headful-hidden（后台 = 有界面、最小化/移出屏幕、绝不抢占前台），不提供 ChatGPT headless——标准 headless 会被 Cloudflare 拦截；`--mode headless` 对 ChatGPT 自动降级为后台模式，并在结果里如实报告（`browser.modeRequested` / `modeDowngradeReason`）。Headless 只用于 Gemini。
 
 3. **单 Chrome、单 Profile、多标签复用**：不同 provider 共用同一个 Chrome 窗口与同一套 Profile，不同会话使用独立标签页；避免频繁开关 Chrome，确认拿到结果前不随意关闭，需要人工干预时保留窗口；人工登录与二次验证过程不得被自动跳转打断。
 

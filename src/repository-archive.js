@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify, TextDecoder } from "node:util";
-import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import { WfaError } from "./errors.js";
@@ -124,7 +124,32 @@ export function buildZip(entries) {
   return Buffer.concat([...local, ...central, end]);
 }
 
-async function pruneArchives(directory, keep, now = Date.now()) {
+// Round 36, item 4b: a text bundle is recognisable by the header its
+// generator writes, not only by its minted filename. A bundle that was
+// renamed (or copied under another name) still starts with the same
+// one-line summary, so the content marker catches it; an unrelated .txt
+// never starts with that sentence, so it is never pruned. Only the
+// first bytes are read — a bundle can be megabytes, and the marker is
+// on the first line.
+const TEXT_BUNDLE_HEAD_MARKER = "This file concatenates ";
+const TEXT_BUNDLE_HEAD_BODY = " tracked source file(s) from this repository";
+
+async function isTextBundleByContent(filePath) {
+  let handle = null;
+  try {
+    handle = await open(filePath, "r");
+    const buffer = Buffer.alloc(256);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const head = buffer.subarray(0, bytesRead).toString("utf8");
+    return head.startsWith(TEXT_BUNDLE_HEAD_MARKER) && head.includes(TEXT_BUNDLE_HEAD_BODY);
+  } catch {
+    return false;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
+export async function pruneArchives(directory, keep, now = Date.now()) {
   const names = await readdir(directory).catch(() => []);
   const archives = [];
   for (const name of names) {
@@ -132,8 +157,12 @@ async function pruneArchives(directory, keep, now = Date.now()) {
     // Round 17: a text bundle is a code package too, but .txt is a
     // common extension and .wfa holds other files (e.g. active-brief.md),
     // so only prune names the text bundler itself mints:
-    // <slug>-<15 hex>.txt.
-    const isTextBundle = /^[A-Za-z0-9._-]{1,4}-[0-9a-f]{15}\.txt$/.test(name);
+    // <slug>-<15 hex>.txt — or, since round 36, a .txt whose content
+    // carries the generator's header (a renamed bundle).
+    let isTextBundle = /^[A-Za-z0-9._-]{1,4}-[0-9a-f]{15}\.txt$/.test(name);
+    if (!isArchive && !isTextBundle && name.endsWith(".txt")) {
+      isTextBundle = await isTextBundleByContent(path.join(directory, name));
+    }
     if (!isArchive && !isTextBundle) continue;
     const info = await lstat(path.join(directory, name)).catch(() => null);
     if (info?.isFile()) archives.push({ name, mtime: info.mtimeMs });

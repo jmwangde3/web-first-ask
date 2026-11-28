@@ -845,7 +845,7 @@ ${assistantSiblingFallbackJs("answerBody")}
 // 一份文本 — 不要再造副本.
 function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300, restoreSettleMs = 2000 } = {}) {
   return `    // R30 sidebar scroll — begin
-    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false, linksAtLastScroll: null, heightAtLastScroll: 0, exhausted: false, maxLinks: 0, scrollTopStuck: false, stuckContainers: [] };
+    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false, linksAtLastScroll: null, heightAtLastScroll: 0, exhausted: false, maxLinks: 0, scrollTopStuck: false, stuckContainers: [], exhaustedContainers: [] };
     const countSidebarLinks = () => {
       try { return [...document.querySelectorAll('a[href^="/c/"]')].length; } catch (e) { return 0; }
     };
@@ -896,7 +896,12 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         for (const anchor of anchors) {
           let node = anchor;
           while (node) {
-            if (isScrollableContainer(node) && sidebarScroll.stuckContainers.indexOf(node) === -1) return node;
+            // R36/item 2 (shape C): skip stuck containers (R34) and
+            // containers a previous scroll attempt proved exhausted
+            // (bottomed out without loading the target) — the next
+            // anchor's container gets its turn instead of failing the
+            // whole wait on the first exhausted one.
+            if (isScrollableContainer(node) && sidebarScroll.stuckContainers.indexOf(node) === -1 && sidebarScroll.exhaustedContainers.indexOf(node) === -1) return node;
             node = node.parentElement;
           }
         }
@@ -905,7 +910,7 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         // scrollingElement, and it must never throw.
         try {
           const se = document.scrollingElement;
-          if (se && isScrollableContainer(se) && sidebarScroll.stuckContainers.indexOf(se) === -1) return se;
+          if (se && isScrollableContainer(se) && sidebarScroll.stuckContainers.indexOf(se) === -1 && sidebarScroll.exhaustedContainers.indexOf(se) === -1) return se;
         } catch (e) {}
       } catch (e) {}
       return null;
@@ -923,7 +928,24 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         // (the old R32 signal), not silence.
         if (container) sidebarScroll.containerFound = true;
         else if (sidebarScroll.containerFound === null) sidebarScroll.containerFound = false;
-        if (!container) return;
+        if (!container) {
+          // R36/item 2 (shape C): no container left to try — but only
+          // treat it as all-exhausted when at least one container was
+          // exhausted first. With an empty exhausted list this is the
+          // old "no scrollable container at all" shape: return and let
+          // the wait keep polling (a late-rendered list may still
+          // appear), exactly as before.
+          if (sidebarScroll.exhaustedContainers.length > 0) {
+            sidebarScroll.exhausted = true;
+            // Restore via the last exhausted container — the only
+            // scroll position this wait ever moved (or tried to move).
+            const restoreTarget = sidebarScroll.exhaustedContainers[sidebarScroll.exhaustedContainers.length - 1];
+            if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.restoreSettleMs) return;
+            try { restoreTarget.scrollTop = 0; } catch (e) {}
+            sidebarScroll.restored = true;
+          }
+          return;
+        }
         // R33: high-water mark of loaded links (diagnostics only).
         try {
           const seen = countSidebarLinks();
@@ -974,9 +996,11 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
           // R34: the setter did not move scrollTop. Two shapes, two
           // very different meanings — do not conflate them. Already at
           // the bottom: the container is right, the list is just
-          // exhausted, so mark it exhausted (the restore path above
-          // rolls back to the top and the failure stays honest, with
-          // noGrowthAfterSettle). Anywhere else: the container cannot
+          // exhausted under it — R36/shape C records it as exhausted
+          // and tries the next anchor's container instead of failing
+          // the whole wait (only when no container is left does the
+          // wait end exhausted, with noGrowthAfterSettle). Anywhere
+          // else: the container cannot
           // scroll at all (it passed the overflow check but the page
           // resets scrollTop, or it is a stuck wrapper) — record it as
           // stuck so the next lookup skips it and tries the next
@@ -984,7 +1008,13 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
           let atBottom = false;
           try { atBottom = topBefore >= container.scrollHeight - container.clientHeight; } catch (e) {}
           if (atBottom) {
-            sidebarScroll.exhausted = true;
+            // R36/item 2 (shape C): the container is right but the
+            // list is exhausted under it — do NOT fail the whole wait
+            // here. Record this container as exhausted so the next
+            // lookup skips it and tries the next anchor's container;
+            // only when no container is left does the wait end
+            // exhausted (see the null-container branch above).
+            if (sidebarScroll.exhaustedContainers.indexOf(container) === -1) sidebarScroll.exhaustedContainers.push(container);
           } else {
             if (sidebarScroll.stuckContainers.indexOf(container) === -1) sidebarScroll.stuckContainers.push(container);
             sidebarScroll.scrollTopStuck = true;
@@ -1012,6 +1042,9 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
       // (linksSeen / noGrowthAfterSettle) and from "no scrollable
       // container at all" (scrollerFound: false).
       if (sidebarScroll.scrollTopStuck) scroll.scrollTopStuck = true;
+      // R36/item 2 (shape C): how many containers bottomed out before
+      // the wait ended — only when at least one did (no key otherwise).
+      if (sidebarScroll.exhaustedContainers.length > 0) scroll.containersExhausted = sidebarScroll.exhaustedContainers.length;
       if (sidebarScroll.targetSeen) scroll.targetSeenDuringScroll = true;
       if (sidebarScroll.restored) {
         scroll.restoredToTop = true;

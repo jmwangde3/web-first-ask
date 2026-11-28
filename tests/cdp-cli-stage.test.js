@@ -174,7 +174,11 @@ test("runCdpCommand ask: staging failure falls back to full text with a warning"
     const parsed = JSON.parse(stdout.output);
     assert.equal(parsed.text, fileText, "staging failure must not lose the answer");
     assert.equal(parsed.staged, undefined);
-    assert.match(stderr.output, /stage skipped: INCOMPLETE_FILE_BLOCK/);
+    // R36/item 4a: in --json mode the skip reason rides in the JSON
+    // payload (stageError) and the stderr line is suppressed, so a
+    // merged stdout+stderr capture stays one valid JSON document.
+    assert.equal(parsed.stageError, "INCOMPLETE_FILE_BLOCK");
+    assert.equal(stderr.output.includes("stage skipped"), false);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

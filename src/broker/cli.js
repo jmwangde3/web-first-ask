@@ -504,6 +504,24 @@ async function resolvePrompt(options, positional = [], deps = {}) {
   return "";
 }
 
+// Round 36, item 4a — --json output must be exactly one JSON document
+// on stdout (same rule as src/engines/cdp-cli.js writeJson, round 16):
+// build the complete string first, write it in one call, and wait for
+// the flush before returning, so a later stderr line cannot land in the
+// middle of it in a merged capture. Injected test streams append
+// synchronously, so they resolve immediately; only the real
+// process.stdout awaits the write callback.
+async function writeJson(stdout, value) {
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  if (stdout !== process.stdout) {
+    stdout.write(text);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 async function waitForTurn({
   record,
   turnId,
@@ -521,6 +539,12 @@ async function waitForTurn({
   // JSON the user actually sees, instead of only in the returned object
   // and stderr.
   extra = null,
+  // Round 36, item 4a: print the result document here (default, the
+  // handleWait shape). handleBrokerAsk --wait --json passes false: it
+  // prints ONE final document itself after the auto-cleanup, so the
+  // turn JSON plus the cleanup outcome land in a single document and
+  // no stderr line can follow the JSON in a merged capture.
+  print = true,
 }) {
   const waitFn = deps.waitForTurn || clientWaitForTurn;
   let turn;
@@ -534,6 +558,14 @@ async function waitForTurn({
     });
   } catch (err) {
     if (err?.code === "TIMEOUT") {
+      // Round 36, item 4a: in --json mode the timeout is a JSON
+      // document, not a bare stderr line — a merged capture with only
+      // the line in it is not valid JSON. With print:false the caller
+      // prints the final document (handleBrokerAsk --wait --json).
+      if (json) {
+        if (print) await writeJson(stdout, { error: "TIMEOUT", turnId, timeoutSec });
+        return { code: 1, turnId, timedOut: true };
+      }
       stderr.write(`wfa: TIMEOUT: Turn ${turnId} did not finish within ${timeoutSec}s\n`);
       return { code: 1 };
     }
@@ -543,7 +575,7 @@ async function waitForTurn({
   const state = turn.state;
   if (state === "completed") {
     if (json) {
-      stdout.write(`${JSON.stringify({ ...turn, ...(extra ?? {}) }, null, 2)}\n`);
+      if (print) await writeJson(stdout, { ...turn, ...(extra ?? {}) });
     } else {
       const text = turn.text || "";
       stdout.write(`${text}${text.endsWith("\n") ? "" : "\n"}`);
@@ -552,7 +584,7 @@ async function waitForTurn({
   }
 
   if (json) {
-    stdout.write(`${JSON.stringify({ ...turn, ...(extra ?? {}) }, null, 2)}\n`);
+    if (print) await writeJson(stdout, { ...turn, ...(extra ?? {}) });
   } else {
     const warning = turn.sendCommittedAt ? " (prompt was already sent; do not resend)" : "";
     stderr.write(`[broker] turn ${turnId} ended with state=${state} reason=${turn.reason || ""}${warning}\n`);
@@ -771,9 +803,15 @@ async function handleBrokerAsk(argv, deps) {
       : archive.format === "text"
         ? `${archive.stats.files} files, ${archive.stats?.textBytes ?? "?"} bytes`
         : `${archive.stats.files} files`;
-    stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
-    for (const warning of archive.warnings ?? []) {
-      stderr.write(`[broker] code-task: warning: ${warning}\n`);
+    // Round 36, item 4a: the package info (and warnings) are already in
+    // the JSON payload (waitForTurn's extra / the final document), so
+    // these lines are suppressed in --json mode and a merged capture
+    // stays valid JSON.
+    if (!options.json) {
+      stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
+      for (const warning of archive.warnings ?? []) {
+        stderr.write(`[broker] code-task: warning: ${warning}\n`);
+      }
     }
   }
 
@@ -871,6 +909,9 @@ async function handleBrokerAsk(argv, deps) {
     // this the --code-task degrade (warnings/fallback/format) never
     // reaches it — live verification 2026-11-28 saw exactly that loss
     // on an ATTACH_UPLOAD_FAILED turn (degrade only in stderr).
+    // Round 36, item 4a: in --json mode the final document is printed
+    // once below, after the auto-cleanup — not here.
+    print: !options.json,
     ...(codeTask ? { extra: { codeTask } } : {}),
   });
 
@@ -879,6 +920,7 @@ async function handleBrokerAsk(argv, deps) {
   // so a completed one-off turn's conversation can go now. Broker asks
   // name no conversation, so every broker turn is one-off. Without --wait
   // this point is never reached. A cleanup failure never fails the ask.
+  let cleanup = null;
   if (
     waited?.turn?.state === "completed" &&
     !options["no-cleanup"] &&
@@ -886,7 +928,6 @@ async function handleBrokerAsk(argv, deps) {
     waited.turn.conversationUrl
   ) {
     const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
-    let cleanup;
     try {
       cleanup = await deleteFn({
         home,
@@ -905,15 +946,31 @@ async function handleBrokerAsk(argv, deps) {
         reason: error?.message || String(error),
       };
     }
-    if (cleanup.status === "deleted") {
-      stderr.write(`[broker] cleanup: auto-deleted one-off conversation ${waited.turn.conversationUrl}\n`);
-    } else if (cleanup.status === "failed") {
-      stderr.write(`[broker] cleanup: auto-delete failed for ${waited.turn.conversationUrl}: ${cleanup.reason || "unknown"}\n`);
+    // Round 36, item 4a: the cleanup outcome is in the final JSON
+    // document in --json mode — suppress the stderr line so a merged
+    // capture stays valid JSON.
+    if (!options.json) {
+      if (cleanup.status === "deleted") {
+        stderr.write(`[broker] cleanup: auto-deleted one-off conversation ${waited.turn.conversationUrl}\n`);
+      } else if (cleanup.status === "failed") {
+        stderr.write(`[broker] cleanup: auto-delete failed for ${waited.turn.conversationUrl}: ${cleanup.reason || "unknown"}\n`);
+      }
     }
-    return { ...waited, ...(codeTask ? { codeTask } : {}), cleanup };
   }
 
-  return { ...waited, ...(codeTask ? { codeTask } : {}) };
+  // Round 36, item 4a: --json mode prints exactly one document: the
+  // turn, the --code-task package info, and the cleanup outcome. In
+  // human mode nothing is printed here (waitForTurn already printed
+  // the turn text, and the cleanup lines went to stderr above).
+  if (options.json) {
+    if (waited.turn) {
+      await writeJson(stdout, { ...waited.turn, ...(codeTask ? { codeTask } : {}), ...(cleanup ? { cleanup } : {}) });
+    } else {
+      await writeJson(stdout, { error: "TIMEOUT", turnId, timeoutSec, ...(codeTask ? { codeTask } : {}) });
+    }
+  }
+
+  return { ...waited, ...(codeTask ? { codeTask } : {}), ...(cleanup ? { cleanup } : {}) };
 }
 
 async function handleClearOrphan(argv, deps) {

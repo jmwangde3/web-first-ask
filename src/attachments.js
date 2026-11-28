@@ -70,6 +70,23 @@ function matchesPattern(relativePath, compiled) {
   return false;
 }
 
+// Round 36, item 7 (P1-10): a glob like `src/docs/**/*.md` used to walk
+// the whole repository root even though only `src/docs/` can ever match
+// it. The static prefix is the run of leading path segments before the
+// first glob character (`*?{`); walking from it keeps the match
+// semantics — matchesPattern still sees root-relative paths — while
+// skipping unrelated trees. An empty prefix means "walk the root, as
+// before" (patterns like `*.png`, `**/*.md`, `{a,b}/x.png`).
+export function staticGlobPrefix(pattern) {
+  const value = normalizePattern(pattern);
+  const prefix = [];
+  for (const segment of value.split("/")) {
+    if (/[*?{]/.test(segment)) break;
+    prefix.push(segment);
+  }
+  return prefix.join("/");
+}
+
 function isSensitiveName(filePath) {
   const base = path.basename(filePath).toLowerCase();
   const ext = path.extname(base);
@@ -162,10 +179,43 @@ export async function expandAttachmentInputs({
   }
 
   if (globRequests.length) {
-    const all = [];
-    await walkDirectory(root, root, all, { visited: 0 });
+    // Round 36, item 7 (P1-10): walk from each glob's static prefix
+    // instead of the whole root. Walks are shared per directory when
+    // several globs share a prefix. Guards keep the old semantics:
+    // a prefix inside an ignored directory (the root walk would skip
+    // it) or escaping the root (a `..` prefix) falls back to the root
+    // walk, so such globs still match nothing; a prefix that is not a
+    // directory matches nothing, via the existing ATTACHMENT_GLOB_EMPTY
+    // path.
+    const walks = new Map();
+    async function collectForGlob(item) {
+      const prefix = staticGlobPrefix(item.value);
+      let walkDir = root;
+      if (prefix) {
+        const segments = prefix.split("/");
+        const resolved = path.resolve(root, prefix);
+        const relative = path.relative(root, resolved);
+        if (
+          segments.some((segment) => DEFAULT_IGNORED_DIRS.has(segment.toLowerCase())) ||
+          relative.startsWith("..") || path.isAbsolute(relative)
+        ) {
+          walkDir = root;
+        } else {
+          walkDir = resolved;
+        }
+      }
+      if (!walks.has(walkDir)) {
+        const info = await lstat(walkDir).catch(() => null);
+        const collected = [];
+        if (info?.isDirectory()) {
+          await walkDirectory(walkDir, root, collected, { visited: 0 });
+        }
+        walks.set(walkDir, collected);
+      }
+      return walks.get(walkDir).filter((filePath) => matchesPattern(path.relative(root, filePath), item.compiled));
+    }
     for (const item of globRequests) {
-      const found = all.filter((filePath) => matchesPattern(path.relative(root, filePath), item.compiled));
+      const found = await collectForGlob(item);
       if (!found.length) {
         throw new WfaError("ATTACHMENT_GLOB_EMPTY", `Attachment glob matched no files: ${item.value}`);
       }

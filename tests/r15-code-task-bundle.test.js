@@ -333,7 +333,12 @@ test("Round 15 item 4 / round 16 item 2: cdp ask --code-task passes the unresolv
     assert.match(deps.captured().prompt, /full `npm test`/);
     assert.equal(res.result.codeTask.format, "bundle");
     assert.equal(res.result.codeTask.head, "0123456789abcdef");
-    assert.match(stderr.output, /attached .*\.bundle \(main at 0123456789ab \(2 refs, 5 commits\)\)/);
+    // R36/item 4a: in --json mode the package info rides in the JSON
+    // payload (codeTask.stats) and the stderr line is suppressed, so a
+    // merged capture stays valid JSON.
+    assert.equal(res.result.codeTask.stats.refs, 2);
+    assert.equal(res.result.codeTask.stats.commits, 5);
+    assert.equal(stderr.output.includes("attached"), false);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -392,7 +397,10 @@ test("Round 15 item 4: cdp ask reports a bundle-to-zip fallback on stderr and in
     assert.equal(res.code, 0);
     assert.equal(res.result.codeTask.format, "zip");
     assert.equal(res.result.codeTask.fallback.from, "bundle");
-    assert.match(stderr.output, /falling back to the tracked-sources zip/);
+    // R36/item 4a: the fallback warning rides in codeTask.warnings in
+    // --json mode; the stderr line is suppressed.
+    assert.match(res.result.codeTask.warnings.join("\n"), /falling back to the tracked-sources zip/);
+    assert.equal(stderr.output.includes("falling back"), false);
     assert.match(deps.captured().prompt, /zip of this repository's tracked sources/);
   } finally {
     await rm(home, { recursive: true, force: true });

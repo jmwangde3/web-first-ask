@@ -15,6 +15,7 @@ import {
   getTurn as defaultGetTurn,
 } from "../broker/client.js";
 import { sleep as defaultSleep } from "../util.js";
+import { requireLiveTarget } from "../task-protocol.js";
 
 // F5 (coordinator wiring): Claude registered here too — the read path
 // rejected claude before this even though the CLI accepted it. Selectors
@@ -462,6 +463,11 @@ export async function readConversation({
   let cdp = null;
   let sessionId = null;
   let selectedTargetId = targetId;
+  // R36/item 6 (N3): the record-derived target is this task's tab. A
+  // task-bound read may attach to it and to nothing else — when it is
+  // gone the read fails closed instead of opening a new tab by URL.
+  // URL reads leave this null and keep the open-by-URL path.
+  const boundTargetId = targetId;
   let openedOnce = false;
   // D2: deadline (via nowFn) until which an attached or freshly opened tab
   // is polled for answer text; null when no tab was (re)attached in this read.
@@ -569,14 +575,51 @@ export async function readConversation({
           reopenSettleDeadline = nowFn() + REOPEN_SETTLE_TIMEOUT_MS;
           reopenSettled = false;
         } else if (!openedOnce && conversationUrl && !effectiveNoReopen) {
-          openedOnce = true;
-          const opened = await openTabFn(cdp, conversationUrl, { timeoutMs });
-          selectedTargetId = opened.targetId;
-          sessionId = opened.sessionId;
-          // D2: the page has just started loading; do not decide the read is
-          // empty until the message list has had a chance to render.
-          reopenSettleDeadline = nowFn() + REOPEN_SETTLE_TIMEOUT_MS;
-          reopenSettled = false;
+          // R36/item 6 (N3): a task-bound read never opens a new tab
+          // when the bound target is gone — the task's tab is the only
+          // tab this read may attach to. URL reads keep the open-by-URL
+          // path below; task reads with no bound target keep the old
+          // behavior too (there is nothing to bind to).
+          if (hasTaskId && boundTargetId) {
+            try {
+              requireLiveTarget(targets, boundTargetId);
+            } catch (error) {
+              if (error?.code === "SESSION_TAB_MISSING") {
+                return {
+                  status: "tab_missing",
+                  state: "tab_missing",
+                  taskId: hasTaskId ? taskId : null,
+                  provider: resolvedProvider,
+                  conversationUrl,
+                  targetId: selectedTargetId,
+                  text: "",
+                  reason: "SESSION_TAB_MISSING",
+                  evidence: null,
+                  elapsedMs: nowFn() - startTime,
+                  partial: false,
+                };
+              }
+              throw error;
+            }
+            // The bound tab is live but findMatchingTarget missed it
+            // (the selected id moved on) — attach to the bound tab,
+            // never open a second one.
+            const bound = targets.find((target) => target.targetId === boundTargetId);
+            selectedTargetId = bound.targetId;
+            const attached = await attachTabFn(cdp, bound.targetId, { timeoutMs });
+            sessionId = attached.sessionId;
+            reopenSettleDeadline = nowFn() + REOPEN_SETTLE_TIMEOUT_MS;
+            reopenSettled = false;
+          } else {
+            openedOnce = true;
+            const opened = await openTabFn(cdp, conversationUrl, { timeoutMs });
+            selectedTargetId = opened.targetId;
+            sessionId = opened.sessionId;
+            // D2: the page has just started loading; do not decide the read is
+            // empty until the message list has had a chance to render.
+            reopenSettleDeadline = nowFn() + REOPEN_SETTLE_TIMEOUT_MS;
+            reopenSettled = false;
+          }
         } else if (effectiveNoReopen || !conversationUrl) {
           return {
             status: "tab_missing",

@@ -19,7 +19,11 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function computeRequestHash(turn, promptSha256) {
+// R36/item 6 (N1): exported so the CLI-side fingerprint in
+// src/task-protocol.js (hashTaskPayload) is pinned against it by test —
+// the two must agree, or a CLI-side replay/conflict decision would
+// disagree with the broker's 200/409.
+export function computeRequestHash(turn, promptSha256) {
   return createHash("sha256")
     .update(JSON.stringify([
       turn.provider ?? null,

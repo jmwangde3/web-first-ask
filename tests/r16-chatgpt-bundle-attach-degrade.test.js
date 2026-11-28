@@ -173,8 +173,11 @@ test("Round 16 item 2: cdp ask --code-task on ChatGPT passes the raw default and
     assert.doesNotMatch(deps.captured().prompt, /git clone .*\.bundle repo/);
     assert.equal(res.result.codeTask.format, "zip");
     assert.equal(res.result.codeTask.fallback.from, "bundle");
-    assert.match(stderr.output, /ChatGPT cannot attach \.bundle files/);
-    assert.match(stderr.output, /falling back to the tracked-sources zip/);
+    // R36/item 4a: the degrade warnings ride in codeTask.warnings in
+    // --json mode; the stderr lines are suppressed.
+    assert.match(res.result.codeTask.warnings.join("\n"), /ChatGPT cannot attach \.bundle files/);
+    assert.match(res.result.codeTask.warnings.join("\n"), /falling back to the tracked-sources zip/);
+    assert.equal(stderr.output.includes("code-task"), false);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -197,7 +200,11 @@ test("Round 16 item 2 / round 17 item 1: cdp ask --code-task on ChatGPT with the
       assert.match(deps.captured().files[0], /\.txt$/);
       assert.match(deps.captured().prompt, /===== <path> =====/);
       assert.doesNotMatch(deps.captured().prompt, /git clone .*\.bundle repo/);
-      assert.match(stderr.output, /attached .*\.txt \(2 files, \d+ bytes\)/);
+      // R36/item 4a: the package stats ride in codeTask.stats in --json
+      // mode; the attached stderr line is suppressed.
+      assert.equal(res.result.codeTask.stats.files, 2);
+      assert.equal(typeof res.result.codeTask.stats.textBytes, "number");
+      assert.equal(stderr.output.includes("attached"), false);
       await access(deps.captured().files[0]);
     } finally {
       await rm(home, { recursive: true, force: true });

@@ -320,7 +320,7 @@ CDP turn lifecycle end to end:
   `previously_submitted_uncertain`, surfaced clearly by the CLI in text and JSON.
 - Send selectors aligned to current ChatGPT/Gemini DOM. 364 tests pass.
 
-## 0.2.10 - Unreleased
+## 0.2.10 - 2026-11-22
 
 0.2.9 fixed `--detach` locking the workspace by treating two empty batch logs as
 "nothing was ever submitted". That judgement was backwards on the default path:

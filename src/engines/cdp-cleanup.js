@@ -264,7 +264,7 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         if (!settleProbe) return null;
         return { ...settleProbe, ...(phase1?.rect ? { phase1Rect: phase1.rect } : {}) };
       };
-      const failResult = (value) => {
+      const failResult = (value, extra = {}) => {
         // Round 18, item 1: the adapter's delete diagnostics (button info,
         // visible menu item texts) pass through so the failure is locatable
         // from the cleanup output instead of only the reason code.
@@ -286,7 +286,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         const tabState = pickTabState(value) || phase1TabState;
         const settle = settleDiagnostics();
         const hydration = hydrationDiagnostics();
-        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics() };
+        // R36/item 2 (fan-out3): caller-supplied extra diagnostics
+        // (listRefreshed) merge last — they never collide with the
+        // adapter's own fields.
+        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics(), ...extra };
         return {
           success: false,
           reason: value?.reason || "delete_eval_failed",
@@ -387,11 +390,60 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         // R35 item 5: capture the phase-1 scroll story the same way.
         captureDeleteScroll(phase1);
         if (phase1 && phase1.success === false) {
+          // R36/item 2 (fan-out3): a just-created first-screen session's
+          // link never enters the DOM during the 10 s lookup wait — a
+          // list-freshness issue, not a scroll shape (r34: observe
+          // targetSeenDuringScroll + whether a retry a minute later
+          // succeeds). When phase 1 fails with
+          // current_session_link_not_found AND the target was never seen
+          // in the DOM at all (no targetSeenDuringScroll), reload the
+          // tab once and re-run phase 1 once. A target that WAS seen
+          // (scroll/depth shape) or any other reason never retries, and
+          // the retry never retries again. A genuinely nonexistent
+          // session navigates to "/" and fails target_url_mismatch, not
+          // this reason, so the retry cannot fire for it.
+          const targetSeen = phase1?.diagnostics?.scroll?.targetSeenDuringScroll === true;
+          if (phase1.reason === "current_session_link_not_found" && !targetSeen) {
+            let reloaded = false;
+            try {
+              await cdp.send("Page.reload", { ignoreCache: true }, tab.sessionId);
+              reloaded = true;
+            } catch {
+              reloaded = false;
+            }
+            if (reloaded) {
+              let retryPhase1 = null;
+              try {
+                retryPhase1 = await evalJs(adapter.buildDeleteMenuButtonJs(conversationUrl));
+              } catch {
+                retryPhase1 = null;
+              }
+              if (retryPhase1?.success) {
+                phase1 = retryPhase1;
+                const retryTabState = pickTabState(phase1);
+                if (retryTabState) phase1TabState = retryTabState;
+                const retryHydration = pickHydration(phase1);
+                if (retryHydration) phase1Hydration = retryHydration;
+                captureDeleteScroll(phase1);
+                // Fall through to the success branch below with the
+                // retried phase 1.
+              } else {
+                stats.deletes += 1;
+                captureDeleteScroll(retryPhase1);
+                return failResult(retryPhase1 ?? phase1, { listRefreshed: true });
+              }
+            }
+          }
           // The button/link lookup failed with a reason: the legacy path
           // runs the same lookup and would fail identically, so return
-          // the reason directly instead of re-running the lookup.
-          stats.deletes += 1;
-          return failResult(phase1);
+          // the reason directly instead of re-running the lookup. But
+          // a retried phase 1 that SUCCEEDED must not fall through to
+          // this return — it falls through to the success branch below
+          // instead.
+          if (!phase1?.success) {
+            stats.deletes += 1;
+            return failResult(phase1);
+          }
         }
         if (phase1?.success) {
           // R19 live proved synthetic events (even the full pointer/mouse
@@ -586,7 +638,17 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
             // R28 item 2 — success carries the latency too: the menu
             // was seen (the delete item was clicked), so menuSeenAt is
             // a real timestamp and menuOpenMs is a real number.
-            return phase2?.success ? { success: true, menuOpenMs: menuOpenMs(phase2) } : failResult(phase2);
+            // R36 item 3 — success carries the scroll diagnostics too:
+            // the r35 verification proved the scrollIntoView mechanism
+            // only by outcome (deleted after two failures), never by a
+            // diagnostic field, because success returned no diagnostics
+            // at all. Only real signal mints the key (r18/r21 rule): a
+            // delete that never scrolled keeps the bare shape.
+            if (phase2?.success) {
+              const scroll = scrollDiagnostics();
+              return { success: true, menuOpenMs: menuOpenMs(phase2), ...(Object.keys(scroll).length ? { diagnostics: scroll } : {}) };
+            }
+            return failResult(phase2);
           }
           // Degenerate rect (no point): no click dispatched — same as the
           // submit path, fall through to the legacy single evaluate.
@@ -673,7 +735,10 @@ export async function deleteOneOffConversation({
       // a number from the two-phase delete, null when the menu never
       // opened or the path never measured it (legacy adapters) — the
       // r27 record had only status / provider / conversationUrl.
-      return { status: "deleted", provider, conversationUrl, menuOpenMs: outcome?.menuOpenMs ?? null };
+      // R36 item 3 — the scroll diagnostics ride along when the delete
+      // scrolled (only when real; a no-scroll delete keeps the bare
+      // shape).
+      return { status: "deleted", provider, conversationUrl, menuOpenMs: outcome?.menuOpenMs ?? null, ...(outcome?.diagnostics ? { diagnostics: outcome.diagnostics } : {}) };
     }
     // R31 defect B (integration) — the session is positively confirmed
     // gone: opening the URL landed on "/" (no session content). Report
@@ -819,6 +884,12 @@ export async function runCdpCleanup({
       urlSession.deleted = [targetUrl];
       urlAggregate.deleted = [targetUrl];
       urlAggregate.wouldDelete = [];
+      // R36 item 3 — the single-cleanup result carries the latency and
+      // the scroll diagnostics on its session object (additive only).
+      // The aggregate `deleted` stays bare URL strings (Q1 = B: no
+      // breaking change), and the bulk path is untouched.
+      if (outcome?.menuOpenMs !== undefined) urlSession.menuOpenMs = outcome.menuOpenMs;
+      if (outcome?.diagnostics) urlSession.diagnostics = outcome.diagnostics;
     } else if (outcome?.status === "gone") {
       // R31 defect B (integration) — the session was already gone
       // (opening the URL landed on "/"): a non-failure outcome, same

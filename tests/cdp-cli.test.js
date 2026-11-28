@@ -113,7 +113,10 @@ test("runCdpTurn: full successful flow with SAFE_START, verifies driver.submitTu
     mode: "background",
     reused: false,
   });
-  assert.ok(cdpSentMethods.includes("Target.closeTarget"), "tab must be closed in finally");
+  // R36/item 6 (N2): the completed one-shot work tab is retained, not
+  // closed — the multi-session task protocol needs the tab alive for a
+  // later read by taskId / targetId.
+  assert.ok(!cdpSentMethods.includes("Target.closeTarget"), "tab must NOT be closed on finish (R36 N2)");
 });
 
 test("runCdpTurn: recoverBrowser returns RECOVERY_REQUIRED -> returns status needs_human and connectCdp is never called", async () => {

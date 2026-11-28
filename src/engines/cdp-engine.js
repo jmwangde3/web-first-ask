@@ -620,11 +620,22 @@ export async function runCdpTurn({
     };
   }
 
+  // R36/item 6 (N2 / requirement 13): ChatGPT is never headless —
+  // Cloudflare blocks standard headless for ChatGPT, so a headless
+  // request is downgraded to headful-hidden (background), never run as
+  // real headless and never failed. Gemini keeps headless. Every result
+  // reports the effective mode and, when downgraded, the requested mode
+  // and the reason — never silently.
+  const headlessDowngraded = normalizedProvider === "chatgpt" && mode === "headless";
+  const effectiveMode = headlessDowngraded ? "background" : mode;
+  const browserMode = headlessDowngraded
+    ? { mode: effectiveMode, modeRequested: "headless", modeDowngradeReason: "chatgpt-headless-unsupported" }
+    : { mode };
   let recoveryMode;
   if (mode === "background" || mode === "visible" || mode === "headless") {
     // launchChrome now understands all three modes, so pass them through
     // instead of collapsing background and visible into the same window state.
-    recoveryMode = mode;
+    recoveryMode = effectiveMode;
   } else {
     throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${mode}. Must be background, visible, or headless.`);
   }
@@ -637,7 +648,6 @@ export async function runCdpTurn({
   let terminalStatus = "failed";
   let terminalHasAnswer = false;
   let targetId = null;
-  let anchorTargetId = null;
   let conversationUrl = "";
   // R32 item 3: which source the completion-time URL refresh used
   // ("evaluate" | "targets" | "none"); null until the refresh runs, so
@@ -840,8 +850,10 @@ export async function runCdpTurn({
         ? driver.ensureAnchorTab
         : (deps.driver ? null : defaultDriver.ensureAnchorTab);
       if (typeof ensureAnchor === "function") {
-        const anchor = await ensureAnchor(cdp);
-        anchorTargetId = anchor?.targetId || null;
+        // R36/item 6 (N2): the anchor is still ensured (browser
+        // keepalive); its id was only used by the removed work-tab
+        // close, so it is no longer recorded.
+        await ensureAnchor(cdp);
       }
       if (signal?.aborted) {
         const err = new Error("Operation cancelled");
@@ -891,7 +903,7 @@ export async function runCdpTurn({
             browser: {
               pid: recovery.chrome?.pid ?? null,
               port: recovery.chrome?.port ?? null,
-              mode,
+              ...browserMode,
               reused: recovery.action === "ADOPT",
             },
             elapsedMs: Date.now() - startTime,
@@ -935,7 +947,7 @@ export async function runCdpTurn({
           browser: {
             pid: recovery.chrome?.pid ?? null,
             port: recovery.chrome?.port ?? null,
-            mode,
+            ...browserMode,
             reused: recovery.action === "ADOPT",
           },
           elapsedMs: Date.now() - startTime,
@@ -952,7 +964,7 @@ export async function runCdpTurn({
           browser: {
             pid: recovery.chrome?.pid ?? null,
             port: recovery.chrome?.port ?? null,
-            mode,
+            ...browserMode,
             reused: recovery.action === "ADOPT",
           },
           elapsedMs: Date.now() - startTime,
@@ -1034,7 +1046,7 @@ export async function runCdpTurn({
             browser: {
               pid: recovery.chrome?.pid ?? null,
               port: recovery.chrome?.port ?? null,
-              mode,
+              ...browserMode,
               reused: recovery.action === "ADOPT",
             },
             elapsedMs: Date.now() - startTime,
@@ -1100,7 +1112,7 @@ export async function runCdpTurn({
             browser: {
               pid: recovery.chrome?.pid ?? null,
               port: recovery.chrome?.port ?? null,
-              mode,
+              ...browserMode,
               reused: recovery.action === "ADOPT",
             },
             elapsedMs: Date.now() - startTime,
@@ -1269,7 +1281,7 @@ export async function runCdpTurn({
           browser: {
             pid: recovery.chrome?.pid ?? null,
             port: recovery.chrome?.port ?? null,
-            mode,
+            ...browserMode,
             reused: recovery.action === "ADOPT",
           },
           elapsedMs: Date.now() - startTime,
@@ -1290,7 +1302,7 @@ export async function runCdpTurn({
           browser: {
             pid: recovery.chrome?.pid ?? null,
             port: recovery.chrome?.port ?? null,
-            mode,
+            ...browserMode,
             reused: recovery.action === "ADOPT",
           },
           elapsedMs: Date.now() - startTime,
@@ -1356,7 +1368,7 @@ export async function runCdpTurn({
               browser: {
                 pid: recovery.chrome?.pid ?? null,
                 port: recovery.chrome?.port ?? null,
-                mode,
+                ...browserMode,
                 reused: recovery.action === "ADOPT",
               },
               elapsedMs: Date.now() - startTime,
@@ -1568,7 +1580,7 @@ export async function runCdpTurn({
         browser: {
           pid: recovery.chrome?.pid ?? null,
           port: recovery.chrome?.port ?? null,
-          mode,
+          ...browserMode,
           reused: recovery.action === "ADOPT",
         },
         elapsedMs: Date.now() - startTime,
@@ -1599,7 +1611,7 @@ export async function runCdpTurn({
             browser: {
               pid: recovery?.chrome?.pid ?? null,
               port: recovery?.chrome?.port ?? null,
-              mode,
+              ...browserMode,
               reused: recovery?.action === "ADOPT",
             },
             elapsedMs: Date.now() - startTime,
@@ -1625,7 +1637,7 @@ export async function runCdpTurn({
           browser: {
             pid: recovery?.chrome?.pid ?? null,
             port: recovery?.chrome?.port ?? null,
-            mode,
+            ...browserMode,
             reused: recovery?.action === "ADOPT",
           },
           elapsedMs: Date.now() - startTime,
@@ -1662,7 +1674,7 @@ export async function runCdpTurn({
           browser: {
             pid: recovery?.chrome?.pid ?? null,
             port: recovery?.chrome?.port ?? null,
-            mode,
+            ...browserMode,
             reused: recovery?.action === "ADOPT",
           },
           ...(submittedAt != null ? { sendCommittedAt: submittedAt } : {}),
@@ -1703,24 +1715,17 @@ export async function runCdpTurn({
         browser: {
           pid: recovery?.chrome?.pid ?? null,
           port: recovery?.chrome?.port ?? null,
-          mode,
+          ...browserMode,
           reused: recovery?.action === "ADOPT",
         },
         elapsedMs: Date.now() - startTime,
       });
     } finally {
-      const mayCloseWorkTab =
-        terminalStatus === "completed" &&
-        terminalHasAnswer &&
-        !normalizedConversationId &&
-        keepBrowser === false &&
-        targetId &&
-        targetId !== anchorTargetId;
-      if (cdp && mayCloseWorkTab) {
-        try {
-          await cdp.send("Target.closeTarget", { targetId });
-        } catch {}
-      }
+      // R36/item 6 (N2): a completed turn never closes its work tab —
+      // the tab stays for the user to inspect and for wfa read to
+      // re-read. Only the CDP connection itself is closed. (keepBrowser
+      // stays an accepted option; it no longer changes tab behavior
+      // because retention is now unconditional.)
       if (cdp) {
         try {
           cdp.close();
@@ -1874,6 +1879,75 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
     resultPath: null,
     attempts: [],
     ...diagnosisFields(result),
+    // R36/item 1 (F8): the repo-fallback evidence rides the result the
+    // same way the diagnosis fields do — without this passthrough the
+    // envelope would drop it again on the way into the batch product
+    // (the R35/W3 lossy-layer lesson). fanoutRecordEnvelope strips
+    // only text, so it persists to fanout.json.
+    ...(result?.repoFallback ? { repoFallback: result.repoFallback } : {}),
+  };
+}
+
+// R36/item 1 (F8): the fan-out twin of the handleAsk fallback block.
+// Runs after a provider turn RETURNS (never on a throw — a thrown turn
+// has no answer to classify). The fallback turn replaces the parent
+// result, mapped to result shape, and the outcome is recorded as
+// repoFallback evidence. A fallback failure never loses the parent
+// answer: a throwing runner, an attempted-but-uncreated fallback turn,
+// or a detected-but-declined sentinel all keep the parent result.
+async function applyRepoFallback({
+  result,
+  provider,
+  prompt,
+  parentRequestId,
+  conversationId,
+  mode,
+  settleMs,
+  stallTimeoutMs,
+  hardTimeoutMs,
+  minIntervalMs,
+  maybeRepoFallback,
+}) {
+  if (typeof maybeRepoFallback !== "function") return result;
+  let outcome;
+  try {
+    outcome = await maybeRepoFallback({
+      // The runner classifies on turn shape (state / text / reason);
+      // result shape carries status, so adapt it here.
+      turn: { ...result, state: result.status },
+      provider, prompt, parentRequestId, conversationId,
+      mode, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
+    });
+  } catch {
+    return result;
+  }
+  if (!outcome?.attempted) {
+    if (outcome?.detected) {
+      return { ...result, repoFallback: { action: "none", reason: outcome.decision?.reason } };
+    }
+    return result;
+  }
+  const repoFallback = {
+    action: "retry-with-bundle",
+    transport: outcome.decision?.transport,
+    newRequestId: outcome.decision?.newRequestId,
+    parentTurnId: result?.id ?? result?.turnId ?? null,
+    ...(outcome.fallbackTurn
+      ? { fallbackTurnId: outcome.fallbackTurn.id ?? null, fallbackStatus: outcome.fallbackTurn.state ?? null }
+      : {}),
+    ...(outcome.error ? { error: outcome.error } : {}),
+  };
+  if (!outcome.fallbackTurn) return { ...result, repoFallback };
+  const fallback = outcome.fallbackTurn;
+  return {
+    id: fallback.id ?? result?.id ?? result?.turnId ?? null,
+    status: fallback.state ?? fallback.status ?? result.status,
+    reason: fallback.reason ?? null,
+    text: fallback.text ?? "",
+    conversationUrl: fallback.conversationUrl ?? result?.conversationUrl ?? "",
+    sendCommittedAt: fallback.sendCommittedAt ?? null,
+    elapsedMs: fallback.elapsedMs ?? null,
+    repoFallback,
   };
 }
 
@@ -1947,6 +2021,10 @@ export async function runCdpFanout({
   hardTimeoutMs,
   minIntervalMs,
   runTurn = null,
+  // R36/item 1 (F8): per-provider REPO_UNREADABLE fallback, built by the
+  // CLI (it closes over the broker fns). Absent in direct engine use —
+  // then a REPO_UNREADABLE answer is returned as-is, as before.
+  maybeRepoFallback = null,
   deps = {},
   onProgress,
 } = {}) {
@@ -1980,7 +2058,17 @@ export async function runCdpFanout({
         requestId: providerRequestId, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
         deps,
       });
-      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, result });
+      // R36/item 1 (F8): the fallback runs on the returned result only.
+      // result.conversationId is the parent turn's own conversation
+      // (carried by the broker runTurn); without it the fallback would
+      // start a new conversation and orphan the parent one-off.
+      const withFallback = await applyRepoFallback({
+        result, provider, prompt, parentRequestId: providerRequestId,
+        conversationId: result?.conversationId ?? providerConversationId,
+        mode, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
+        maybeRepoFallback,
+      });
+      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, result: withFallback });
     } catch (error) {
       envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, error });
     }
@@ -2039,6 +2127,8 @@ export async function retryFanoutProvider({
   // Round 15: same Task default as runCdpFanout; forwarded to Gemini only.
   geminiMode = "task",
   runTurn = null,
+  // R36/item 1 (F8): same per-provider fallback as runCdpFanout.
+  maybeRepoFallback = null,
   deps = {},
 } = {}) {
   const loaded = record ?? await loadFanoutRecord(runDir);
@@ -2079,6 +2169,17 @@ export async function retryFanoutProvider({
       settleMs: loaded.settleMs ?? undefined, stallTimeoutMs: loaded.stallTimeoutMs ?? undefined,
       hardTimeoutMs: loaded.hardTimeoutMs ?? undefined, minIntervalMs: loaded.minIntervalMs ?? undefined,
       deps,
+    });
+    // R36/item 1 (F8): same fallback as the run path, on the returned
+    // result only — a throw below converts to a failed result and is
+    // never re-checked.
+    result = await applyRepoFallback({
+      result, provider: normalized, prompt, parentRequestId: retryRequestId,
+      conversationId: result?.conversationId ?? entry.conversationId ?? null,
+      mode: loaded.mode ?? "background",
+      settleMs: loaded.settleMs ?? undefined, stallTimeoutMs: loaded.stallTimeoutMs ?? undefined,
+      hardTimeoutMs: loaded.hardTimeoutMs ?? undefined, minIntervalMs: loaded.minIntervalMs ?? undefined,
+      maybeRepoFallback,
     });
   } catch (error) {
     // R35/W3: same field-existence passthrough as fanoutEnvelope — a
