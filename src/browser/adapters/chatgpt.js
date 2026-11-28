@@ -704,6 +704,57 @@ ${assistantSiblingFallbackJs("answerBody")}
 //  - 会话真的不存在: 链接永远不会出现, 如实失败 (不改判、不报成功).
 //  - 列表是虚拟化 + 卸载的极端形状: 靠滚回顶部兜底, 但若目标在卸载区且
 //    滚回顶部后仍不在 DOM 里, 仍会失败.
+// R33 — 渐进式 (settle-aware) 滚动 + 滚到目标出现或列表耗尽.
+//
+// R32 真机证据 (目标 ca56c2d, REPORT-c44e4eb7.md §九): 删除失败
+// diagnostics.scroll = { scrolledSteps: 5, scrollerFound: true,
+// restoredToTop: true, targetVisibleAfterRestore: false,
+// targetInDomAfterRestore: false }, targetSeenDuringScroll 缺席; 只读探
+// 针: 首屏 19 条, 滚动 6 次后累计仍是 21 条, 目标 href 始终不在 DOM.
+// R31 里同一目标一次滚动 + 1.2 s 后出现在索引 21 — 本轮已不可复现.
+//
+// Mock 对照实验 (本机, /tmp/r33-experiment.mjs, 未改动代码前跑的):
+//  - E6 逐批加载器 (debounce: 每次滚到底重启 1200 ms 渲染定时器) +
+//    目标在第 2 批 + 生产默认值: 失败, 10 s 等满, 诊断与 R32 真机一字
+//    不差 (scrolledSteps 5 + restoredToTop + 目标从未出现, 卸载 6 行).
+//    机理: 5 次滚动全发生在首批渲染出来之前 (0.3/0.8/1.3/1.8/2.3 s,
+//    渲染要 1.2 s), 预算在渲染前花完; 滚回顶部在 4.3 s 卸载了首批,
+//    之后再也没有滚动去要第 2 批.
+//  - E7 同形状 + 快速调参 (上限 3 / 节流 100 ms): 同样失败.
+//  - E1 同形状目标在第 2 批 (探针, 渲染 400 ms): 失败;
+//    E3 列表在 21 条耗尽、目标不存在 (探针): 失败, 且诊断与 E1 一字
+//    不差 — 旧诊断分不清"目标在下一批"与"列表已耗尽".
+//  - E4 延迟渲染 1200 ms、目标在第 1 批: 成功 (~1.5 s);
+//    E5 非重启式加载器 (guard: 加载中忽略滚动) + 目标第 2 批 + 生产
+//    默认值: 成功 (~2.7 s) — 旧逻辑只在某次滚动恰好落在渲染之后时
+//    才有效, 成败取决于加载器形状与时序, 不是目标深度.
+// 结论: (a) 不能断定列表在 21 条耗尽 — R31 证明它能超过 21 条,
+//    R32 探针 19→21 证明加载器对滚动有响应, 恰好停在一批之后正是
+//    "滚动先于渲染花完预算"的形状; 两轮之间新建的会话还把目标又推
+//    深了一批. (b) 是: 滚动必须改成渐进式 — 滚一次, 等该批渲染出来
+//    (链接数 / scrollHeight 增长) 再滚下一次, 而不是连续跳到底.
+//    (c) 是: 持续滚动直到目标出现或一个完整渲染窗口内无增长 (耗尽
+//    信号), 再滚回顶部兜底; 上限仍是 5 次, 不盲目加次数.
+// 修法 (只改本片段, 两处调用共用):
+//  - 每次滚动只在 scrollTop 真正增大时才消耗预算 (同值复写在真机上
+//    不产生滚动事件, 不应计次); 滚动前记链接数与 scrollHeight 作基线.
+//  - 上次滚动后无增长时, 在渲染窗口内不再滚动; 窗口走完仍无增长则
+//    记 exhausted, 滚回顶部 (顶部目标兜底) 后如实失败.
+//  - 渲染窗口复用 restoreSettleMs (默认 2000 ms, 覆盖 R31 观测的
+//    1.2 s / 1.6 s); 预算: 5 次有效滚动 × 至多 2000 ms 等待 +
+//    2000 ms 滚回顶部 ≈ 10 s 链接等待内 (渲染慢时能滚的批数相应减
+//    少, 失败仍是诚实的).
+// 诊断新增 (只加诊断, 不决定成败; 仍只在有真实值时建键):
+//  - linksSeen: 等待中见到的最大 /c/ 链接数 (滚动发生过才出现) —
+//    下一次真机可直接读出列表停在多少条;
+//  - noGrowthAfterSettle: 一个完整渲染窗口内无增长 (耗尽信号).
+// 判读更新: linksSeen 停在 21 + noGrowthAfterSettle = 加载器在 21 条
+// 停住 (再结合目标是否出现过判断是耗尽还是渲染太慢); linksSeen 逐
+// 批增长 + scrolledSteps 到上限 = 目标比 5 批更深.
+// 局限: 固定窗口回收行的虚拟化列表 (滚动时链接数与 scrollHeight 都
+// 不增长, 旧行被卸载) 会被误读为无增长 — 但 R31/R32 的累计计数
+// (19→21) 证明当前观测到的形状是追加不是回收; 若未来真机出现计数
+// 不变但内容变化, 再以窗口位置作信号.
 // R32 — 滚动诊断 + 延迟滚回顶部.
 //
 // 诊断: 链接等待失败时, describeSidebarScrollFailure() 把滚动状态快照
@@ -712,6 +763,9 @@ ${assistantSiblingFallbackJs("answerBody")}
 // cleanup.diagnostics.scroll. 只在有真实值时建键 (r18/r21 规则):
 //  - scrolledSteps: 实际滚到底的步数 (>0 才出现);
 //  - scrollerFound: 找过滚动容器才出现 (true/false 都是真实信号);
+//  - linksSeen (R33): 等待中见到的最大 /c/ 链接数 (滚动发生过才出现);
+//  - noGrowthAfterSettle (R33): 一个完整渲染窗口内链接数与 scrollHeight
+//    都无增长 (耗尽信号, 只有为真时才出现);
 //  - targetSeenDuringScroll: 某次轮询时目标 href 已在 DOM 里 (即使当
 //    时不可见——可见校验仍由 findSidebarLink 决定, 这里只记"出现过");
 //  - restoredToTop: 滚回顶部执行过才出现; 只有这时才另记
@@ -721,7 +775,8 @@ ${assistantSiblingFallbackJs("answerBody")}
 // targetInDomAfterRestore=false = 目标在滚动中加载出来、滚回顶部后被
 // 卸载 (虚拟化指纹, R31 的 6b09e4a1 形状); targetSeenDuringScroll 缺
 // 席 + scrolledSteps 到上限 = 滚了也没加载出来 (懒加载太慢 / 会话太深);
-// scrollerFound=false = 根本没找到可滚容器.
+// linksSeen 停住 + noGrowthAfterSettle = 一个渲染窗口内列表无增长
+// (耗尽信号, 见 R33); scrollerFound=false = 根本没找到可滚容器.
 // 延迟滚回顶部: 滚回顶部只在最后一次滚动过去 restoreSettleMs (默认
 // 2000 ms) 后才执行. R31 真机证据: 单次滚动后目标 1.2 s 才出现, 另一次
 // 1.6 s 仍未出现; 而 R30 的滚回顶部在最后一次滚动后仅 ~500 ms (一次节
@@ -734,7 +789,20 @@ ${assistantSiblingFallbackJs("answerBody")}
 // 一份文本 — 不要再造副本.
 function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300, restoreSettleMs = 2000 } = {}) {
   return `    // R30 sidebar scroll — begin
-    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false };
+    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false, linksAtLastScroll: null, heightAtLastScroll: 0, exhausted: false, maxLinks: 0 };
+    const countSidebarLinks = () => {
+      try { return [...document.querySelectorAll('a[href^="/c/"]')].length; } catch (e) { return 0; }
+    };
+    // R33: did the last effective scroll's batch render yet — more /c/
+    // links, or a taller scroll container? Either growth means there is
+    // a new bottom worth scrolling to; neither means the loader has
+    // (for now) stopped responding.
+    const grewSinceLastScroll = (container) => {
+      if (sidebarScroll.linksAtLastScroll === null) return true;
+      try { if (countSidebarLinks() > sidebarScroll.linksAtLastScroll) return true; } catch (e) {}
+      try { if (container.scrollHeight > sidebarScroll.heightAtLastScroll) return true; } catch (e) {}
+      return false;
+    };
     const findSidebarScrollContainer = () => {
       try {
         const links = [...document.querySelectorAll('a[href^="/c/"]')];
@@ -758,7 +826,22 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         const container = findSidebarScrollContainer();
         sidebarScroll.containerFound = Boolean(container);
         if (!container) return;
-        if (sidebarScroll.scrolls >= sidebarScroll.maxScrolls) {
+        // R33: high-water mark of loaded links (diagnostics only).
+        try {
+          const seen = countSidebarLinks();
+          if (seen > sidebarScroll.maxLinks) sidebarScroll.maxLinks = seen;
+        } catch (e) {}
+        // R33: a full render window (restoreSettleMs) with no growth
+        // since the last effective scroll means the loader has stopped
+        // responding — mark it exhausted and fall through to the
+        // restore below (the settle has already elapsed, so the restore
+        // fires on this same call). Growth, when it comes, re-arms the
+        // next scroll instead.
+        if (sidebarScroll.scrolls > 0 && !grewSinceLastScroll(container)) {
+          if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.restoreSettleMs) return;
+          sidebarScroll.exhausted = true;
+        }
+        if (sidebarScroll.scrolls >= sidebarScroll.maxScrolls || sidebarScroll.exhausted) {
           // R32: restore only after the last scroll's render window has
           // passed — restoring one throttle interval after the last
           // scroll yanks the viewport away before the lazy loader
@@ -769,9 +852,27 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
           sidebarScroll.restored = true;
           return;
         }
+        // R33: settle-aware sequential scrolling. The baselines are
+        // read BEFORE the scroll: a synchronous loader appends its
+        // batch inside the setter, so a post-scroll count would already
+        // include the new batch and the next poll would wrongly read
+        // "no growth". Only an actual move of scrollTop consumes
+        // budget — re-assigning the same scrollTop fires no scroll
+        // event in a real browser, and spending the cap on such no-ops
+        // is exactly what stranded batch 2 in R32 (E6/E7).
+        const linksBefore = countSidebarLinks();
+        let heightBefore = 0;
+        try { heightBefore = container.scrollHeight; } catch (e) {}
+        const topBefore = container.scrollTop;
         try { container.scrollTop = container.scrollHeight; } catch (e) {}
-        sidebarScroll.scrolls += 1;
-        sidebarScroll.lastScroll = Date.now();
+        let topAfter = topBefore;
+        try { topAfter = container.scrollTop; } catch (e) {}
+        if (topAfter > topBefore) {
+          sidebarScroll.scrolls += 1;
+          sidebarScroll.lastScroll = Date.now();
+          sidebarScroll.linksAtLastScroll = linksBefore;
+          sidebarScroll.heightAtLastScroll = heightBefore;
+        }
       } catch (e) {}
     };
     // R32: failure-time snapshot of the scroll state, for the link
@@ -784,6 +885,10 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
       const scroll = {};
       if (sidebarScroll.scrolls > 0) scroll.scrolledSteps = sidebarScroll.scrolls;
       if (sidebarScroll.containerFound !== null) scroll.scrollerFound = sidebarScroll.containerFound;
+      // R33: only when scrolling actually happened — a no-scroll failure
+      // keeps its previous shape.
+      if (sidebarScroll.scrolls > 0 && sidebarScroll.maxLinks > 0) scroll.linksSeen = sidebarScroll.maxLinks;
+      if (sidebarScroll.exhausted) scroll.noGrowthAfterSettle = true;
       if (sidebarScroll.targetSeen) scroll.targetSeenDuringScroll = true;
       if (sidebarScroll.restored) {
         scroll.restoredToTop = true;

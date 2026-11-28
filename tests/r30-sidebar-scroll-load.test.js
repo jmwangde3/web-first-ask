@@ -230,7 +230,7 @@ test("R30 phase 1: target below the first screen is loaded by scrolling, then th
   assert.equal(rows.every((r) => r.btn.clicked === false), true);
 });
 
-test("R30 probe: scrolling to the cap without the target appearing fails honestly as current_session_link_not_found", async () => {
+test("R30 probe: scrolling with no growth stops after the settle window and fails honestly as current_session_link_not_found (R33 pacing)", async () => {
   const { doc, location, nav, rows } = makeSidebarDocument({
     initialHrefs: firstScreenHrefs(20),
     batches: [],
@@ -241,9 +241,12 @@ test("R30 probe: scrolling to the cap without the target appearing fails honestl
   );
   assert.equal(res.success, false);
   assert.equal(res.reason, "current_session_link_not_found");
-  // The cap was really spent (3 scrolls), then the sidebar was restored
-  // to the top once — and nothing was ever clicked.
-  assert.equal(nav.scrollsToBottom, 3);
+  // R33: one effective scroll, then a full render window with no
+  // growth — the list is read as exhausted, the sidebar is restored to
+  // the top once, and nothing was ever clicked. The old code spent all
+  // 3 scrolls on the same unmoving bottom before restoring; that
+  // pacing is what stranded the second batch in R32.
+  assert.equal(nav.scrollsToBottom, 1);
   assert.equal(nav.scrollTop, 0);
   assert.equal(nav.scrollTopValues.includes(0), true);
   assert.equal(rows.every((r) => r.btn.clicked === false), true);

@@ -270,7 +270,11 @@ test("R32 phase 1: deep target rendered late after scrolling is found — delaye
     assert.equal(res.menuButton.ariaLabel, "聊天操作");
     // Scrolling happened, the sidebar was never restored to the top
     // before the target was found, and phase 1 never clicks anything.
-    assert.equal(nav.scrollsToBottom, 3);
+    // R33: one effective scroll — the two further attempts the old code
+    // made before the render landed were no-ops (same scrollTop) that
+    // only restarted the mock's render timer, so they are skipped while
+    // waiting for growth and the batch renders at 1.2 s, not 1.4 s.
+    assert.equal(nav.scrollsToBottom, 1);
     assert.equal(nav.scrollTopValues.includes(0), false);
     assert.equal(rows.every((r) => r.btn.clicked === false), true);
   } finally {
@@ -291,13 +295,17 @@ test("R32 probe: target never appears — failure carries scroll diagnostics and
     );
     assert.equal(res.success, false);
     assert.equal(res.reason, "current_session_link_not_found");
-    // The cap was spent, a container was found, restore ran, and the
+    // R33: one effective scroll, then a full render window with no
+    // growth — the list is read as exhausted, restore ran, and the
     // target is neither visible nor in the DOM after restore. The
     // target was never seen in the DOM at all, so that key is absent
-    // (no-signal-no-key) rather than false.
+    // (no-signal-no-key) rather than false. linksSeen records that
+    // loading stopped at the 20 first-screen links.
     assert.deepEqual(res.diagnostics.scroll, {
-      scrolledSteps: 3,
+      scrolledSteps: 1,
       scrollerFound: true,
+      linksSeen: 20,
+      noGrowthAfterSettle: true,
       restoredToTop: true,
       targetVisibleAfterRestore: false,
       targetInDomAfterRestore: false,
@@ -331,8 +339,13 @@ test("R32 probe: target in the DOM but never visible, then unmounted by restore 
     // it) yet is gone after restore-to-top: it loaded, then the restore
     // unmounted it — the R31 mechanism, now visible in diagnostics
     // instead of a bare reason code.
-    assert.equal(res.diagnostics.scroll.scrolledSteps, 3);
+    // R33: two effective scrolls — the first loads the batch, the
+    // second reaches the new bottom and finds the queue empty; a full
+    // render window later the list reads as exhausted and restores.
+    assert.equal(res.diagnostics.scroll.scrolledSteps, 2);
     assert.equal(res.diagnostics.scroll.scrollerFound, true);
+    assert.equal(res.diagnostics.scroll.linksSeen, 26);
+    assert.equal(res.diagnostics.scroll.noGrowthAfterSettle, true);
     assert.equal(res.diagnostics.scroll.targetSeenDuringScroll, true);
     assert.equal(res.diagnostics.scroll.restoredToTop, true);
     assert.equal(res.diagnostics.scroll.targetVisibleAfterRestore, false);
@@ -358,12 +371,15 @@ test("R32 probe: restore does not fire before its settle window", async () => {
     );
     assert.equal(res.success, false);
     assert.equal(res.reason, "current_session_link_not_found");
-    // Scrolls happened and a container was found, but the restore
-    // settle never elapsed inside the probe, so no restore ran and no
-    // post-restore keys exist at all.
+    // One effective scroll happened and a container was found, but
+    // the restore settle never elapsed inside the probe, so no restore
+    // ran and no post-restore keys exist at all. R33: no further scroll
+    // happens either — the code waits out the settle window for growth
+    // instead of spending the cap on the same unmoving bottom.
     assert.deepEqual(res.diagnostics.scroll, {
-      scrolledSteps: 3,
+      scrolledSteps: 1,
       scrollerFound: true,
+      linksSeen: 20,
     });
     assert.equal(nav.scrollTopValues.includes(0), false);
   } finally {

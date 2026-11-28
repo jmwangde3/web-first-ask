@@ -5,7 +5,6 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   cleanupCreatedConversations,
@@ -17,7 +16,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 const STORE_URL = new URL("../src/browser/conversation-store.js", import.meta.url);
-const STORE_PATH = fileURLToPath(STORE_URL);
 
 const GONE_URL = "https://chatgpt.com/c/gone-1";
 const GONE_URL_2 = "https://chatgpt.com/c/gone-2";
@@ -75,11 +73,15 @@ function retiredEntryFor(record, url) {
 // the round-31 verifier could not confirm.
 async function listInFreshProcess(home, provider, conversationId) {
   const script = [
-    `import { listCreatedConversations } from ${JSON.stringify(STORE_PATH)};`,
+    `import { listCreatedConversations } from ${JSON.stringify(STORE_URL.href)};`,
     "const [home, provider, conversationId] = process.argv.slice(1); // node -e: argv[1] is the first user arg",
     "const targets = await listCreatedConversations(home, provider, conversationId);",
     "console.log(JSON.stringify(targets.map((t) => t.conversationUrl)));",
   ].join("\n");
+  // Windows ESM rejects bare drive-letter paths
+  // (ERR_UNSUPPORTED_ESM_URL_SCHEME): the specifier must stay a file://
+  // URL on every platform — this is what failed all 4 tests on Windows.
+  assert.ok(script.includes("file://"), "subprocess import specifier must be a file:// URL");
   const { stdout } = await execFileAsync(
     process.execPath,
     ["--input-type=module", "-e", script, home, provider, conversationId],
