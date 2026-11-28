@@ -196,6 +196,25 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // carries no signal, so it never mints a key — same only-when-real
       // rule as phase1TabState / settle / hydration.
       let clickPoint = null;
+      // R35 item 5 — scroll story captured from the settle probe and
+      // phase 1 (both run the same lookup): the scroll snapshot, and
+      // whether the button had to be scrolled into view. Merged into
+      // failures the same way as the settle diagnostics, so a
+      // delete_menu_not_opened failure finally carries the scroll fields
+      // the r34 verification was missing (it had none at all).
+      let deleteScroll = null;
+      let buttonScrolledIntoView = false;
+      const captureDeleteScroll = (value) => {
+        if (!value || typeof value !== "object") return;
+        if (value.scroll && typeof value.scroll === "object" && Object.keys(value.scroll).length) {
+          deleteScroll = value.scroll;
+        }
+        if (value.scrolledIntoView === true) buttonScrolledIntoView = true;
+      };
+      const scrollDiagnostics = () => ({
+        ...(deleteScroll ? { scroll: deleteScroll } : {}),
+        ...(buttonScrolledIntoView ? { scrolledIntoView: true } : {}),
+      });
       // R28 item 2 — menu-open latency (menuOpenMs): the trusted-click
       // dispatch timestamp, and whether the click actually went out.
       // The clock starts at dispatch, not at navigation or phase 1, so
@@ -262,10 +281,12 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         // R26 item 1: the click-point diagnostics join the same object,
         // only when the probe found a real occluding element (see
         // pickClickPoint); a topmost that is the button never mints it.
+        // R35 item 5: the scroll diagnostics join the same object, only
+        // when the lookup scrolled or scrolled the button into view.
         const tabState = pickTabState(value) || phase1TabState;
         const settle = settleDiagnostics();
         const hydration = hydrationDiagnostics();
-        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}) };
+        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics() };
         return {
           success: false,
           reason: value?.reason || "delete_eval_failed",
@@ -321,6 +342,9 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               probe = null;
             }
             reads += 1;
+            // R35 item 5: the probe may be the one that scrolls the
+            // button into view — capture its scroll story too.
+            captureDeleteScroll(probe);
             const rect = probe && typeof probe === "object" && probe.rect && typeof probe.rect === "object"
               ? probe.rect
               : null;
@@ -360,6 +384,8 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         phase1TabState = pickTabState(phase1);
         // R24 item 1: capture the phase-1 hydration state the same way.
         phase1Hydration = pickHydration(phase1);
+        // R35 item 5: capture the phase-1 scroll story the same way.
+        captureDeleteScroll(phase1);
         if (phase1 && phase1.success === false) {
           // The button/link lookup failed with a reason: the legacy path
           // runs the same lookup and would fail identically, so return
@@ -475,6 +501,7 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                 if (freshTabState) phase1TabState = freshTabState;
                 const freshHydration = pickHydration(phase1);
                 if (freshHydration) phase1Hydration = freshHydration;
+                captureDeleteScroll(phase1);
                 const retryPoint = randomPointInRect(phase1.rect, random);
                 if (retryPoint) {
                   point = retryPoint;
@@ -544,7 +571,7 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               // same way (only when the probe found a real occluder).
               const settle = settleDiagnostics();
               const hydration = hydrationDiagnostics();
-              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}) };
+              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics() };
               return {
                 success: false,
                 reason: error?.message || String(error),

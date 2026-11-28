@@ -280,28 +280,53 @@ async function doctor(config) {
   // terminal while Chrome is being repaired reads as a hang.
   process.stderr.write("Checking Chrome startup repair and the ask-bridge binary...\n");
   const chrome = await prepareChromeStartup({ apply: true });
-  // R34/W7: ask-bridge is legacy-only (`wfa ask`); a missing binary must not
-  // fail the whole doctor run — `wfa cdp` / `wfa broker` never use it. Any
-  // other checkAskBridge failure (e.g. an installed but outdated binary)
-  // still throws, as before.
+  // R34/W7 + R35/W7: ask-bridge is legacy-only (`wfa ask`); a missing or
+  // outdated binary must not fail the whole doctor run — `wfa cdp` /
+  // `wfa broker` never use it. Missing and outdated are downgraded
+  // equally (user decision 2026-11-29: downgrade, do NOT remove the
+  // check): "not installed passes, installed-but-old fails" would be
+  // backwards. NODE_VERSION still throws above and in checkAskBridge —
+  // Node is a hard prerequisite for the whole tool, not a legacy
+  // component — and is never caught here. An outdated binary never
+  // prints "Batch command: available".
   let result = null;
   let askBridgeWarning = null;
+  let askBridgeOutdated = false;
+  let askBridgeOutdatedVersion = null;
   try {
     result = await checkAskBridge(config);
   } catch (error) {
-    if (error?.code !== "ASK_BRIDGE_NOT_FOUND") throw error;
-    askBridgeWarning = error.message;
+    if (error?.code === "ASK_BRIDGE_NOT_FOUND") {
+      askBridgeWarning = error.message;
+    } else if (error?.code === "ASK_BRIDGE_BACKEND_UNAVAILABLE" ||
+        error?.code === "ASK_BRIDGE_BATCH_UNAVAILABLE") {
+      askBridgeWarning = error.message;
+      askBridgeOutdated = true;
+      // R35/W7: checkAskBridge attaches the probed version to the
+      // outdated errors; without it (e.g. a hand-built error) fall back
+      // to a version-less line rather than printing no version at all.
+      askBridgeOutdatedVersion = typeof error?.version === "string" && error.version
+        ? error.version
+        : null;
+    } else throw error;
   }
   process.stdout.write(`Node.js: ${process.versions.node} OK\n`);
   if (result) {
     process.stdout.write(`ask-bridge: ${result.version}\nBatch command: available\n`);
+  } else if (askBridgeOutdatedVersion) {
+    process.stdout.write(`ask-bridge: ${askBridgeOutdatedVersion} (outdated legacy binary; ignored by wfa cdp)\n`);
+  } else if (askBridgeOutdated) {
+    process.stdout.write("ask-bridge: installed but outdated (legacy binary; ignored by wfa cdp)\n");
   } else {
-    process.stdout.write("ask-bridge: not installed (legacy `wfa ask` only; `wfa cdp` does not need it)\n");
+    process.stdout.write("ask-bridge: not installed (optional; not required by wfa cdp)\n");
   }
   process.stdout.write(`Data directory: ${getHomeDir()}\n`);
   if (askBridgeWarning) {
     // R34/W7: warn, do not fail — only legacy `wfa ask` needs ask-bridge.
-    process.stdout.write(`Warning: ask-bridge is not installed, so legacy \`wfa ask\` is unavailable. ${askBridgeWarning}\n`);
+    const reason = askBridgeOutdated
+      ? "ask-bridge is outdated, so legacy `wfa ask` is unavailable."
+      : "ask-bridge is not installed, so legacy `wfa ask` is unavailable.";
+    process.stdout.write(`Warning: ${reason} ${askBridgeWarning}\n`);
   }
   const probe = await probeStoreWrites(getHomeDir());
   const show = (ms) => (ms === null ? "n/a" : `${ms} ms`);

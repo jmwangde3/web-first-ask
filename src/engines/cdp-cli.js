@@ -782,11 +782,34 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
       ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
     });
     const createdJson = created?.json;
-    const failed = (reason) => ({
-      id: createdJson?.turnId ?? null, status: "failed",
-      reason: String(reason).toLowerCase(), text: "", conversationUrl: "",
-      sendCommittedAt: null, elapsedMs: Date.now() - startTime,
-    });
+    // R35/W3: failed() stays a pure mapping — zero I/O, never diagnoses.
+    // It copies whatever decision fields the error already carries, by
+    // field existence (not a code whitelist), appending them only when
+    // present so the old shape is unchanged for plain errors. The three
+    // core fields are submissionState / safeToResend / sendCommittedAt;
+    // sendCommittedAt lives on error.turn, not on the error itself, so
+    // read both. livePage is diagnostic detail, not a decision field:
+    // it goes under details, never top-level (no evidence/details
+    // precedent exists on these results, so the key is pinned here).
+    // R35/W3 side fix: id used createdJson?.turnId, but createTurn
+    // returns { id, ... }, so failed().id was always null — use the id
+    // the broker actually returned.
+    const failed = (reason, error = null) => {
+      const out = {
+        id: createdJson?.id ?? null, status: "failed",
+        reason: String(reason).toLowerCase(), text: "", conversationUrl: "",
+        sendCommittedAt: error?.turn?.sendCommittedAt ?? error?.sendCommittedAt ?? null,
+        elapsedMs: Date.now() - startTime,
+      };
+      if (typeof error?.safeToResend === "boolean") out.safeToResend = error.safeToResend;
+      if (typeof error?.submissionState === "string" && error.submissionState) {
+        out.submissionState = error.submissionState;
+      }
+      if (error?.livePage !== undefined && error.livePage !== null) {
+        out.details = { livePage: error.livePage };
+      }
+      return out;
+    };
     if (created?.status !== undefined && ![200, 202].includes(created.status)) {
       return failed(createdJson?.error || createdJson?.code || "broker_error");
     }
@@ -800,7 +823,7 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
             record, turnId, home, timeoutMs: deps.submissionTimeoutMs ?? 60000, deps,
           });
         } catch (error) {
-          return failed(error?.code || "submission_not_confirmed");
+          return failed(error?.code || "submission_not_confirmed", error);
         }
       }
       if (submitted?.sendCommittedAt == null) return failed("submission_not_confirmed");

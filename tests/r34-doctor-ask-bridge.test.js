@@ -29,7 +29,9 @@ test("doctor warns instead of failing when ask-bridge is missing", async () => {
     });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /Node\.js: .* OK/);
-    assert.match(run.stdout, /ask-bridge: not installed \(legacy `wfa ask` only; `wfa cdp` does not need it\)/);
+    // R35/W7: the missing-binary line was reworded (downgrade wording
+    // now matches the outdated line: optional, not required by wfa cdp).
+    assert.match(run.stdout, /ask-bridge: not installed \(optional; not required by wfa cdp\)/);
     assert.match(run.stdout, /Warning: ask-bridge is not installed, so legacy `wfa ask` is unavailable/);
     // The other checks still report: data dir, store probe, Chrome profile.
     assert.match(run.stdout, /Data directory: /);

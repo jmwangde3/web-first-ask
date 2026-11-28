@@ -1823,14 +1823,40 @@ export function fanoutRunState(results) {
 }
 
 function fanoutEnvelope({ provider, requestId, conversationId, result, error = null }) {
+  // R35/W3: the envelope is a second lossy layer — it used to copy only
+  // a fixed field set, so the submission diagnosis failed() now carries
+  // was dropped again on the way into the batch product. Both branches
+  // copy the same decision fields by existence (never by code whitelist,
+  // never with a fresh diagnosis): submissionState / safeToResend /
+  // sendCommittedAt (from error.turn, where it lives), livePage under
+  // details. The error branch is what waiting-mode throws take — a
+  // waitForTurn throw never goes through failed(), but its diagnosis
+  // still reaches the batch result here.
+  const diagnosisFields = (source) => {
+    const out = {};
+    if (typeof source?.safeToResend === "boolean") out.safeToResend = source.safeToResend;
+    if (typeof source?.submissionState === "string" && source.submissionState) {
+      out.submissionState = source.submissionState;
+    }
+    // livePage arrives top-level on a thrown error, or under details
+    // on a failed() result — either shape lands in details.livePage.
+    const livePage = source?.livePage ?? source?.details?.livePage;
+    if (livePage !== undefined && livePage !== null) {
+      out.details = { livePage };
+    }
+    return out;
+  };
   if (error) {
     return {
       provider, requestId, conversationId: conversationId ?? null, turnId: null,
       status: "failed",
       reason: String(error?.code ?? "fanout_provider_error").toLowerCase(),
       error: error?.message ?? String(error),
-      text: "", conversationUrl: "", sendCommittedAt: null, elapsedMs: null, resultPath: null,
+      text: "", conversationUrl: "",
+      sendCommittedAt: error?.turn?.sendCommittedAt ?? error?.sendCommittedAt ?? null,
+      elapsedMs: null, resultPath: null,
       attempts: [],
+      ...diagnosisFields(error),
     };
   }
   return {
@@ -1847,6 +1873,7 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
     elapsedMs: result?.elapsedMs ?? null,
     resultPath: null,
     attempts: [],
+    ...diagnosisFields(result),
   };
 }
 
@@ -2054,8 +2081,18 @@ export async function retryFanoutProvider({
       deps,
     });
   } catch (error) {
+    // R35/W3: same field-existence passthrough as fanoutEnvelope — a
+    // retry throw that already carries the submission diagnosis keeps
+    // it (the envelope below copies these fields from the result).
     result = { status: "failed", reason: String(error?.code ?? "fanout_provider_error").toLowerCase(),
-      error: error?.message ?? String(error), text: "" };
+      error: error?.message ?? String(error), text: "",
+      sendCommittedAt: error?.turn?.sendCommittedAt ?? error?.sendCommittedAt ?? null,
+      ...(typeof error?.safeToResend === "boolean" ? { safeToResend: error.safeToResend } : {}),
+      ...(typeof error?.submissionState === "string" && error.submissionState
+        ? { submissionState: error.submissionState } : {}),
+      ...(error?.livePage !== undefined && error.livePage !== null
+        ? { details: { livePage: error.livePage } } : {}),
+    };
   }
   const envelope = fanoutEnvelope({
     provider: normalized, requestId: retryRequestId,

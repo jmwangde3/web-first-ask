@@ -347,7 +347,13 @@ export async function readConversation({
     try {
       brokerRecord = await discoverBrokerFn(effectiveHome);
       if (brokerRecord) {
-        const response = await getTurnFn(brokerRecord, taskId);
+        // R35/W6: the single, non-polling getTurn — pass home + turnId so
+        // a BROKER_TIMEOUT from it carries the submission diagnosis.
+        // The poll-loop getTurn below (initialTurnLookupDone branch) must
+        // NOT pass them: its errors are swallowed, so a diagnosis there
+        // would run on every swallowed transient timeout with no final
+        // throw to carry it.
+        const response = await getTurnFn(brokerRecord, taskId, { home: effectiveHome, turnId: taskId, deps });
         initialTurnLookupDone = true;
 
         if (response?.status === 200 && response.json && typeof response.json === "object") {
@@ -363,12 +369,20 @@ export async function readConversation({
     } catch (error) {
       brokerRecord = null;
       if (persistedTurnRecord || journalRecord) {
-        const diag = await diagnoseBrokerUnreachable({
-          home: effectiveHome,
-          turnId: taskId,
-          lastTurn: persistedTurnRecord,
-          deps,
-        });
+        // R35/W6: the first getTurn above already attaches a diagnosis
+        // to a BROKER_TIMEOUT it throws; reuse it instead of diagnosing
+        // a second time on the same error path.
+        let diag;
+        if (typeof error?.safeToResend === "boolean" && typeof error?.submissionState === "string") {
+          diag = { submissionState: error.submissionState, safeToResend: error.safeToResend, livePage: error.livePage ?? null };
+        } else {
+          diag = await diagnoseBrokerUnreachable({
+            home: effectiveHome,
+            turnId: taskId,
+            lastTurn: persistedTurnRecord,
+            deps,
+          });
+        }
         const unreachable = coded(
           "BROKER_UNREACHABLE",
           `Persisted turn ${taskId} exists, but its broker is unreachable (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`,

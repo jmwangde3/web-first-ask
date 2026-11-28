@@ -151,6 +151,8 @@ export async function spawnDetached(command, args, {
     stderr = await open(stderrPath, "wx", 0o600);
     child = spawn(command, args, {
       cwd, env, detached: true, windowsHide: true,
+      // R35/item 4: same .cmd / .bat shim gap as runProcess above.
+      ...(needsWindowsShell(command) ? { shell: true } : {}),
       stdio: ["ignore", stdout.fd, stderr.fd],
     });
     await new Promise((resolve, reject) => {
@@ -174,6 +176,20 @@ export async function spawnDetached(command, args, {
 
 export function resolveAskBridge(config = {}, env = process.env) {
   return env.ASK_BRIDGE_BIN || config.askBridgePath || (process.platform === "win32" ? "ask-bridge.exe" : "ask-bridge");
+}
+
+// R35/item 4 — Windows spawn EINVAL, root cause: Node's spawn() cannot
+// execute a .cmd / .bat file without a shell (libuv rejects it with
+// EINVAL). The r34 doctor test's mock is ask-bridge.cmd, so on Windows
+// checkAskBridge's --version probe failed exactly this way and doctor
+// reported "not installed". That is a real product gap, not just a test
+// artefact: an npm-installed ask-bridge on Windows is a .cmd shim, and
+// runProcess / spawnDetached could not run it at all. The supported
+// real binary is ask-bridge.exe, which spawns fine without a shell, so
+// the shell is only switched on for .cmd / .bat commands on win32 —
+// Linux behaviour and .exe behaviour are unchanged.
+function needsWindowsShell(command) {
+  return process.platform === "win32" && typeof command === "string" && /\.(cmd|bat)$/i.test(command.trim());
 }
 
 export async function runProcess(command, args, {
@@ -283,6 +299,8 @@ export async function runProcess(command, args, {
     try {
       child = spawn(command, args, {
         cwd, env, windowsHide: !inherit,
+        // R35/item 4: a .cmd / .bat ask-bridge shim needs cmd.exe.
+        ...(needsWindowsShell(command) ? { shell: true } : {}),
         stdio: inherit ? (input === undefined ? "inherit" : ["pipe", "inherit", "inherit"])
           : [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
@@ -353,17 +371,26 @@ export async function checkAskBridge(config = {}) {
   if (version.spawnError || version.code !== 0) {
     throw new WfaError("ASK_BRIDGE_NOT_FOUND", `Cannot execute ask-bridge. Install it using the official instructions or set ASK_BRIDGE_BIN. ${version.spawnError?.message ?? version.stderr}`);
   }
+  // R35/W7: the --version probe already succeeded here, so the version
+  // string is known even when the binary turns out to be outdated —
+  // attach it to the outdated errors so `wfa doctor` can print it
+  // instead of a version-less line.
+  const versionText = (version.stdout || version.stderr).trim();
   const rootHelp = await runProcess(command, ["--help"], { timeoutMs: 15000 });
   const rootHelpText = `${rootHelp.stdout}\n${rootHelp.stderr}`;
   if (rootHelp.spawnError || rootHelp.code !== 0 || !rootHelpText.includes("--backend")) {
-    throw new WfaError("ASK_BRIDGE_BACKEND_UNAVAILABLE", "The installed ask-bridge does not expose the required --backend browser override. Update ask-bridge before using web-first-ask.");
+    const error = new WfaError("ASK_BRIDGE_BACKEND_UNAVAILABLE", "The installed ask-bridge does not expose the required --backend browser override. Update ask-bridge before using web-first-ask.");
+    error.version = versionText;
+    throw error;
   }
   const batchHelp = await runProcess(command, ["--backend", "browser", "batch", "--help"], { timeoutMs: 15000 });
   const helpText = `${batchHelp.stdout}\n${batchHelp.stderr}`;
   const requiredOptions = ["--input", "--concurrency", "--output-dir"];
   const missingOptions = requiredOptions.filter((option) => !helpText.includes(option));
   if (batchHelp.spawnError || batchHelp.code !== 0 || !/batch/i.test(helpText) || missingOptions.length) {
-    throw new WfaError("ASK_BRIDGE_BATCH_UNAVAILABLE", `The installed ask-bridge does not expose the required batch interface. Missing: ${missingOptions.join(", ") || "batch command"}. Update ask-bridge before using web-first-ask.`);
+    const error = new WfaError("ASK_BRIDGE_BATCH_UNAVAILABLE", `The installed ask-bridge does not expose the required batch interface. Missing: ${missingOptions.join(", ") || "batch command"}. Update ask-bridge before using web-first-ask.`);
+    error.version = versionText;
+    throw error;
   }
-  return { command, version: (version.stdout || version.stderr).trim(), batchHelp: helpText };
+  return { command, version: versionText, batchHelp: helpText };
 }

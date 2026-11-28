@@ -1208,6 +1208,36 @@ function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs =
       }
       return null;
     }, ${buttonTimeoutMs});
+    // R35 item 5 — the lookup restores the sidebar to the top after
+    // loading (or scrolls past the target), so a deep session's button
+    // can be found yet sit outside the viewport (live r34: y≈1200 with
+    // a 1079 viewport). A CDP mouse event at a viewport-outside point
+    // never hovers or clicks, so hovered stays false and the menu never
+    // opens. Scroll the button itself into view once (nearest edge,
+    // instant) and let the caller's rect read see the post-scroll rect.
+    // Guarded: no innerHeight (mock DOMs) or no scrollIntoView means no
+    // scroll — the old behaviour is unchanged. Shared by phase 1, the
+    // rect probe, the hover check and the click-point probe (all run
+    // this lookup), and by the legacy single evaluate below.
+    let buttonScrolledIntoView = false;
+    if (menuBtn) {
+      try {
+        const vh = (typeof window !== "undefined" && typeof window.innerHeight === "number")
+          ? window.innerHeight : null;
+        if (vh !== null && typeof menuBtn.getBoundingClientRect === "function" &&
+            typeof menuBtn.scrollIntoView === "function") {
+          const r = menuBtn.getBoundingClientRect();
+          // A real DOMRect always carries bottom; derive it when the
+          // rect is a plain object (mocks, proxies) without it.
+          const bottom = (r && typeof r.bottom === "number") ? r.bottom
+            : (r ? r.top + (typeof r.height === "number" ? r.height : 0) : null);
+          if (r && bottom !== null && (r.top < 0 || bottom > vh)) {
+            menuBtn.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+            buttonScrolledIntoView = true;
+          }
+        }
+      } catch (e) {}
+    }
     if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
 `;
 }
@@ -1437,6 +1467,12 @@ export function buildDeleteMenuButtonJs(targetUrl, { scroll } = {}) {
     } catch (e) {
       buttonHovered = null;
     }
+    // R35 item 5 — the scroll snapshot rides along so a menu-open
+    // failure can tell whether the sidebar scrolled (the r34 live
+    // failure carried no scroll fields at all). Only real values mint
+    // keys: no scroll signal, no scroll key; no scroll-into-view, no
+    // scrolledIntoView key.
+    const scrollSnapshot = describeSidebarScrollFailure();
     return {
       success: true,
       rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
@@ -1445,6 +1481,8 @@ export function buildDeleteMenuButtonJs(targetUrl, { scroll } = {}) {
         ariaLabel: typeof menuBtn.getAttribute === "function" ? menuBtn.getAttribute("aria-label") : null,
         text: firstLine(menuBtn),
       },
+      ...(scrollSnapshot ? { scroll: scrollSnapshot.scroll } : {}),
+      ...(buttonScrolledIntoView ? { scrolledIntoView: true } : {}),
       preClickMenuToken,
       // R21 item 2: pre-click tab state (see the reads above the try).
       visibilityState: tabVisibilityState,
@@ -1499,9 +1537,15 @@ export function buildDeleteButtonRectJs(targetUrl, { scroll } = {}) {
     const rect = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
     const x = rect ? (rect.x != null ? rect.x : rect.left || 0) : 0;
     const y = rect ? (rect.y != null ? rect.y : rect.top || 0) : 0;
+    // R35 item 5 — same scroll snapshot / scrolledIntoView as phase 1
+    // (see there): the settle probe runs the lookup first, so it may
+    // be the one that scrolls the button into view.
+    const scrollSnapshot = describeSidebarScrollFailure();
     return {
       success: true,
       rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+      ...(scrollSnapshot ? { scroll: scrollSnapshot.scroll } : {}),
+      ...(buttonScrolledIntoView ? { scrolledIntoView: true } : {}),
     };
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };

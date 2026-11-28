@@ -337,6 +337,26 @@ async function attachBrokerTimeoutDiagnosis(error, { home, turnId, deps = {} } =
   return error;
 }
 
+// R35/W6: the single final-exit diagnosis shared by waitForSubmission
+// and waitForTurn. The poll loops never pass a turnId into getTurn
+// (request() would diagnose on every transient timeout); the diagnosis
+// runs exactly once, at the final throw. Reuse: an error that already
+// carries a diagnosis (safeToResend is a boolean) is never diagnosed
+// again — the caller copies its fields instead. Best-effort: a
+// diagnosis failure returns null and the original error keeps its bare
+// shape, never masked.
+async function reuseOrDiagnose(error, { home, turnId, lastTurn = null, deps = {} } = {}) {
+  if (typeof error?.safeToResend === "boolean" && typeof error?.submissionState === "string") {
+    return { submissionState: error.submissionState, safeToResend: error.safeToResend, livePage: error.livePage ?? null, reused: true };
+  }
+  try {
+    const diag = await diagnoseBrokerUnreachable({ home, turnId, lastTurn, deps });
+    return { ...diag, reused: false };
+  } catch {
+    return null;
+  }
+}
+
 // R34/W3: attach the submission diagnosis to a SUBMISSION_NOT_CONFIRMED
 // error, using the same fields and message shape as the BROKER_UNREACHABLE
 // attachment in waitForSubmission/waitForTurn and W6's BROKER_TIMEOUT
@@ -466,7 +486,12 @@ export async function request(record, method, route, body, options = {}) {
 
 export const getStatus = record => request(record, "GET", "/status");
 export const createTurn = (record, payload) => request(record, "POST", "/turns", payload);
-export const getTurn = (record, id) => request(record, "GET", `/turns/${encodeURIComponent(id)}`);
+// R35/W6: optional 3rd parameter forwards { home, turnId, deps } to
+// request() so a BROKER_TIMEOUT from this single call can carry the
+// submission diagnosis. Callers inside a poll loop must NOT pass it —
+// request() would diagnose on every transient timeout. Only the
+// single, non-polling getTurn in read --task-id passes it.
+export const getTurn = (record, id, options) => request(record, "GET", `/turns/${encodeURIComponent(id)}`, undefined, options);
 export const cancelTurn = (record, id) => request(record, "POST", `/turns/${encodeURIComponent(id)}/cancel`);
 
 /**
@@ -581,19 +606,31 @@ export async function waitForSubmission({
   error.turnId = turnId;
   if (lastTurn) error.turn = lastTurn;
 
-  if (isUnreachable) {
-    const diag = await diagnoseBrokerUnreachable({
-      home: effectiveHome,
-      turnId,
-      lastTurn,
-      deps,
-    });
+  // R35/W6: diagnose exactly once at this final exit. The UNREACHABLE
+  // branch already did; the SUBMISSION_TIMEOUT branch never did — a
+  // BROKER_TIMEOUT as the last connection error (or a broker that kept
+  // answering while the signal never arrived) left the caller with no
+  // submissionState / safeToResend at all. A diagnosis the last
+  // connection error already carries is reused, never re-run.
+  const diag = await reuseOrDiagnose(lastConnError, {
+    home: effectiveHome,
+    turnId,
+    lastTurn,
+    deps,
+  });
+  if (diag) {
     error.submissionState = diag.submissionState;
     error.safeToResend = diag.safeToResend;
     error.livePage = diag.livePage;
-    error.message = `BROKER_UNREACHABLE: broker connection was lost while confirming submission for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  }
+  if (isUnreachable) {
+    error.message = diag
+      ? `BROKER_UNREACHABLE: broker connection was lost while confirming submission for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+      : `BROKER_UNREACHABLE: broker connection was lost while confirming submission for turn ${turnId}`;
   } else {
-    error.message = `SUBMISSION_TIMEOUT: turn ${turnId} did not expose sendCommittedAt within ${timeoutMs}ms`;
+    error.message = diag
+      ? `SUBMISSION_TIMEOUT: turn ${turnId} did not expose sendCommittedAt within ${timeoutMs}ms (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+      : `SUBMISSION_TIMEOUT: turn ${turnId} did not expose sendCommittedAt within ${timeoutMs}ms`;
   }
 
   throw error;
@@ -682,19 +719,34 @@ export async function waitForTurn({
   }
 
   if (lastConnError) {
-    const diag = await diagnoseBrokerUnreachable({
+    // R35/W6: preserve the last connection error's code — the old code
+    // recoded a BROKER_TIMEOUT as BROKER_UNREACHABLE, losing the
+    // distinction between "the broker answered too slowly" and "the
+    // broker is gone". Diagnose exactly once at this final exit (reuse
+    // a diagnosis the last error already carries); the poll loop above
+    // never diagnoses.
+    const code = lastConnError.code === "BROKER_TIMEOUT" ? "BROKER_TIMEOUT" : "BROKER_UNREACHABLE";
+    const diag = await reuseOrDiagnose(lastConnError, {
       home: effectiveHome,
       turnId,
       lastTurn,
       deps,
     });
-    const err = coded("BROKER_UNREACHABLE", lastConnError);
+    const err = coded(code, lastConnError);
     err.turnId = turnId;
     if (lastTurn) err.turn = lastTurn;
-    err.submissionState = diag.submissionState;
-    err.safeToResend = diag.safeToResend;
-    err.livePage = diag.livePage;
-    err.message = `BROKER_UNREACHABLE: lost connection while waiting for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+    if (diag) {
+      err.submissionState = diag.submissionState;
+      err.safeToResend = diag.safeToResend;
+      err.livePage = diag.livePage;
+    }
+    err.message = code === "BROKER_TIMEOUT"
+      ? (diag
+        ? `BROKER_TIMEOUT: broker did not respond for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+        : `BROKER_TIMEOUT: broker did not respond for turn ${turnId}`)
+      : (diag
+        ? `BROKER_UNREACHABLE: lost connection while waiting for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+        : `BROKER_UNREACHABLE: lost connection while waiting for turn ${turnId}`);
     throw err;
   }
   throw coded("TIMEOUT");
