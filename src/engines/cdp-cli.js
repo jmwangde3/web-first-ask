@@ -1251,6 +1251,18 @@ async function handleAsk(argv, deps) {
       state: submittedTurn?.state ?? created?.state ?? "queued",
       poll: `wfa read --task-id ${turnId}`,
       provider,
+      // Round 29, item 1: the submission handle dropped the turn's
+      // conversationUrl even though the engine already publishes it with
+      // the submission signal (engine onProgress carries conversationUrl
+      // in the same patch as sendCommittedAt; the broker merges it into
+      // the turn record, so waitForSubmission's turn already carries it).
+      // A named conversation yields its real session URL; a new
+      // conversation yields the adapter landing URL here (the /c/<id>
+      // URL only lands after completion). Null only when the turn
+      // genuinely carries none — never fabricate a URL.
+      conversationUrl: typeof submittedTurn?.conversationUrl === "string" && submittedTurn.conversationUrl
+        ? submittedTurn.conversationUrl
+        : null,
     };
     if (options.json) {
       await writeJson(stdout, handle);

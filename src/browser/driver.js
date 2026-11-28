@@ -882,6 +882,10 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   now = () => Date.now(),
   attachmentVerifyTimeoutMs = 7000,
   attachmentVerifyIntervalMs = 200,
+  // R29 — bounded extra wait for the send gate ONLY, once the chip half
+  // is already satisfied (see verifyAttachments). Total attach wait is
+  // at most attachmentVerifyTimeoutMs + attachmentSendReadyGraceMs.
+  attachmentSendReadyGraceMs = 8000,
 } = {}) {
   if (signal?.aborted) {
     const err = new Error("Operation cancelled");
@@ -1096,10 +1100,14 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // React 读文件进 state 后清空 input.files，chip 才是真实成功标志；
   // 它出现前就提交 prompt 会导致 "I don't see an attached file"。
   // input.files 仅作诊断，绝不参与成功判定。
+  // R29：verifyAttachments 在 chip 已可见、仅 send 未就绪时，另有最多
+  // attachmentSendReadyGraceMs 的宽限（总计不超过 15 s）；chip 不可见
+  // 时仍只等 attachmentVerifyTimeoutMs，窗口不无条件拉长。
   const diag = await verifyAttachments(cdp, sessionId, adapter, absolutePaths, {
     signal, sleep, now,
     timeoutMs: attachmentVerifyTimeoutMs,
     intervalMs: attachmentVerifyIntervalMs,
+    sendReadyGraceMs: attachmentSendReadyGraceMs,
   });
   if (diag && !diag.present) {
     // R18: re-describe the input(s) and snapshot the page at failure time,
@@ -1138,7 +1146,14 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
       failureHead = `Attachment chip matched but not visible within ${attachmentVerifyTimeoutMs}ms for ${adapter?.id || "unknown"} (filename present in the DOM, no visible chip).`;
     } else if (allMatched && (!hasVisibleInfo || allVisibleMatched) && diag?.sendReady === false) {
       attachFailureReason = "send_button_not_ready";
-      failureHead = `Attachment chip visible but send button not ready within ${attachmentVerifyTimeoutMs}ms for ${adapter?.id || "unknown"}.`;
+      // R29: when the send-ready grace ran, the window actually waited
+      // is the nominal total (7 s + 8 s grace); the exact waitedMs is
+      // in the diagnostics below, so the next live run can tell "slow
+      // but inside the grace" from "never ready".
+      const waitedWindowMs = diag?.sendReadyGraceUsed
+        ? attachmentVerifyTimeoutMs + attachmentSendReadyGraceMs
+        : attachmentVerifyTimeoutMs;
+      failureHead = `Attachment chip visible but send button not ready within ${waitedWindowMs}ms for ${adapter?.id || "unknown"}.`;
     }
     // R27 item 3 — the failed attach's chip stays in the composer
     // otherwise (r26 live: the verifier removed it by hand). Remove
@@ -1169,6 +1184,8 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           setterInputFound,
           changeEventDispatched,
           pollCount: diag?.pollCount ?? null,
+          waitedMs: diag?.waitedMs ?? null,
+          sendReadyGraceUsed: diag?.sendReadyGraceUsed ?? null,
           maxChipCount: diag?.maxChipCount ?? null,
           inputDesc,
           inputDescAfter,
@@ -1199,6 +1216,23 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
   now = () => Date.now(),
   timeoutMs = 2000,
   intervalMs = 200,
+  // R29 — extra wait, ONLY when the chip half is already satisfied at
+  // the timeoutMs deadline (chip present + filename visibly matched) but
+  // sendReady is still false. The 7 s attach window was calibrated at
+  // the observed send-ready latency itself (ec3b8b1, 2026-11-24: "the
+  // send button stays disabled until ~T+7s"), i.e. with no margin — and
+  // 2 of the 4 live ChatGPT attaches of a ~3 MB archive (r26 + r28
+  // attempt 1) hit exactly this shape: chip visible, sendReady=false
+  // for all 34 polls, then the same file succeeding on retry. The
+  // window therefore sits inside the send-ready latency distribution
+  // rather than above it. The grace is bounded (total wait at most
+  // timeoutMs + sendReadyGraceMs) and never applies to the chip half:
+  // a chip that is absent or invisible still fails at timeoutMs. The
+  // returned waitedMs / sendReadyGraceUsed let the next live run tell
+  // "slow but ready inside the grace" from "never ready" (a stuck
+  // state the grace cannot fix). Callers that do not pass the option
+  // (e.g. the engine pre-submit re-verify) keep the old behaviour.
+  sendReadyGraceMs = 0,
 } = {}) {
   const verifyJs = typeof adapter?.buildAttachmentVerifyJs === "function"
     ? adapter.buildAttachmentVerifyJs(filePaths)
@@ -1210,8 +1244,20 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
   // different failure from one that never rendered at all.
   let pollCount = 0;
   let maxChipCount = 0;
-  const deadline = now() + timeoutMs;
-  while (now() < deadline) {
+  let sendReadyGraceUsed = false;
+  const startedAt = now();
+  // The chip half of `present`: at least one chip, and every filename
+  // visibly matched. Adapters without visibleMatched (pre-R27 diags)
+  // fall back to matched + chipCount, the same leniency the attach
+  // failure branch uses when it names the reason.
+  const chipHalfSatisfied = (d) => {
+    if (!d || !Number.isFinite(d.chipCount) || d.chipCount <= 0) return false;
+    if (Array.isArray(d.visibleMatched)) {
+      return d.visibleMatched.length > 0 && d.visibleMatched.every(Boolean);
+    }
+    return Array.isArray(d.matched) && d.matched.length > 0 && d.matched.every(Boolean);
+  };
+  const pollOnce = async () => {
     if (signal?.aborted) {
       const err = new Error("Operation cancelled");
       err.code = "CANCELLED";
@@ -1226,11 +1272,23 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
     if (diag && Number.isFinite(diag.chipCount)) {
       maxChipCount = Math.max(maxChipCount, diag.chipCount);
     }
-    if (diag?.present) break;
+    return Boolean(diag?.present);
+  };
+  const deadline = startedAt + timeoutMs;
+  while (now() < deadline) {
+    if (await pollOnce()) break;
     await sleep(intervalMs);
   }
+  if (!diag?.present && sendReadyGraceMs > 0 && chipHalfSatisfied(diag) && diag?.sendReady === false) {
+    sendReadyGraceUsed = true;
+    const graceDeadline = now() + sendReadyGraceMs;
+    while (now() < graceDeadline) {
+      if (await pollOnce()) break;
+      await sleep(intervalMs);
+    }
+  }
   if (!diag) return null;
-  return { ...diag, pollCount, maxChipCount };
+  return { ...diag, pollCount, maxChipCount, waitedMs: now() - startedAt, sendReadyGraceUsed };
 }
 
 // R27 item 3 — remove the leftover chips of a failed attach (see

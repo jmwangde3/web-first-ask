@@ -743,7 +743,7 @@ test("runCdpTurn retains work tabs for non-completed, empty, resumed, and keepBr
   }
 });
 
-test("wfa cdp ask --no-wait waits for sendCommittedAt before returning five fields", async () => {
+test("wfa cdp ask --no-wait waits for sendCommittedAt before returning six fields", async () => {
   const stdout = stream();
   const stderr = stream();
   let waitCalls = 0;
@@ -778,8 +778,11 @@ test("wfa cdp ask --no-wait waits for sendCommittedAt before returning five fiel
     state: "running",
     poll: "wfa read --task-id turn-no-wait",
     provider: "chatgpt",
+    // R29 item 1: the submission handle now carries conversationUrl; the
+    // mock's submitted turn carries none, so the honest value is null.
+    conversationUrl: null,
   });
-  assert.deepEqual(Object.keys(JSON.parse(stdout.output)), ["id", "requestId", "state", "poll", "provider"]);
+  assert.deepEqual(Object.keys(JSON.parse(stdout.output)), ["id", "requestId", "state", "poll", "provider", "conversationUrl"]);
   assert.equal(submissionCalls, 1);
   assert.equal(waitCalls, 0);
   assert.equal(stageCalls, 0);
