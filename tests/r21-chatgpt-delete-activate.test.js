@@ -153,7 +153,7 @@ function makePhase1Document({ visibilityState, hasFocus } = {}) {
 
 // --- Scripted mock CDP (adapted from tests/r20-chatgpt-delete-trusted-click.test.js) ---
 
-function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { success: true, rect: { x: 100, y: 50, width: 20, height: 10 } } } = {}, events = null) {
+function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { success: true, rect: { x: 100, y: 50, width: 20, height: 10 } }, clickpoint = null } = {}, events = null) {
   const calls = [];
   const cdp = {
     calls,
@@ -168,6 +168,11 @@ function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { s
       // mock then falls back to the unexpected-script value, which del
       // treats as no rect).
       if (expr.includes("settle probe")) { kind = "settle"; value = settle; }
+      // R26 item 1: the click-point probe ("click point:
+      // elementFromPoint") is answered with the scripted value (default:
+      // a failure, i.e. no click-point data — del treats it as no
+      // signal, so the r21 expectations only gain the call itself).
+      else if (expr.includes("click point: elementFromPoint")) { kind = "clickpoint"; value = clickpoint; }
       else if (expr.includes("delete_pre_click_token_missing")) { kind = "phase2"; value = phase2; }
       else if (expr.includes("menuButton: {")) { kind = "phase1"; value = phase1; }
       else if (expr.includes("clickButton(menuBtn)")) { kind = "legacy"; value = legacy; }
@@ -264,7 +269,7 @@ test("R21 item 2 del: activateTab runs once between phase 1 and the trusted clic
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
   // R22 item 1: two settle probes (stable rect) before phase 1.
-  assert.deepEqual(events, ["settle", "settle", "phase1", "activate", "click", "phase2"]);
+  assert.deepEqual(events, ["settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
   // Exactly once, on the delete tab, with the (cdp, targetId) signature.
   assert.equal(driver.activateCalls.length, 1);
   assert.equal(driver.activateCalls[0].cdpArg, cdp);
@@ -283,7 +288,7 @@ test("R21 item 2 del: activateTab throwing does not stop the delete", async () =
   assert.deepEqual(res, { success: true });
   // The click still went ahead and phase 2 still ran.
   // R22 item 1: two settle probes (stable rect) before phase 1.
-  assert.deepEqual(events, ["settle", "settle", "phase1", "activate", "click", "phase2"]);
+  assert.deepEqual(events, ["settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
 });
 
 test("R21 item 2 del: a driver without activateTab still deletes (old mocks)", async () => {
@@ -300,7 +305,7 @@ test("R21 item 2 del: a driver without activateTab still deletes (old mocks)", a
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
   // R22 item 1: two settle probes (stable rect) before phase 1.
-  assert.deepEqual(events, ["settle", "settle", "phase1", "click", "phase2"]);
+  assert.deepEqual(events, ["settle", "settle", "phase1", "clickpoint", "click", "phase2"]);
 });
 
 test("R21 item 2 del: phase 2 failure carries the phase-1 tab state in diagnostics", async () => {
@@ -323,7 +328,7 @@ test("R21 item 2 del: phase 2 failure carries the phase-1 tab state in diagnosti
   assert.equal(res.diagnostics.visibilityState, "hidden");
   assert.equal(res.diagnostics.hasFocus, false);
   // R22 item 1: two settle probes (stable rect) before phase 1.
-  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "phase2"]);
+  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "clickpoint", "phase2"]);
 });
 
 test("R21 item 2 del: phase 1 button-not-found with tab state returns it in diagnostics", async () => {

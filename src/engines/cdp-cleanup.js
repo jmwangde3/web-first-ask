@@ -162,9 +162,33 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // the hover check's hovered wins over phase 1's pre-hover baseline,
       // and it fills readyState when phase 1 had none.
       let hoverCheck = null;
+      // R26 item 1 — hover-move error (set when a hover move throws).
+      // A throwing hover move is no longer fully silent: the error is
+      // recorded so a failure can tell "the mouse never got there" from
+      // "the mouse got there but hover did not apply". Still never a
+      // delete failure — the click goes ahead either way.
+      let hoverMoveError = null;
       const hydrationDiagnostics = () => {
-        const merged = { ...(phase1Hydration || {}), ...(hoverCheck || {}) };
+        const merged = { ...(phase1Hydration || {}), ...(hoverCheck || {}), ...(hoverMoveError ? { hoverMoveError } : {}) };
         return Object.keys(merged).length ? merged : null;
+      };
+      // R26 item 1 — click-point probe result (set before the click, see
+      // below). Null unless the probe found a real topmost element that
+      // is NOT the button or one of its descendants (an overlay, a
+      // tooltip, a neighbouring row): a topmost that IS the button
+      // carries no signal, so it never mints a key — same only-when-real
+      // rule as phase1TabState / settle / hydration.
+      let clickPoint = null;
+      const pickClickPoint = (value) => {
+        if (!value || typeof value !== "object" || value.success !== true) return null;
+        if (value.isButton) return null;
+        const top = value.topmost;
+        if (!top || typeof top !== "object") return null;
+        const out = {};
+        if (typeof top.tag === "string") out.tag = top.tag;
+        if (typeof top.class === "string") out.class = top.class;
+        if (typeof top.ariaLabel === "string") out.ariaLabel = top.ariaLabel;
+        return Object.keys(out).length ? out : null;
       };
       // R22 item 1 — phase 1 hoisted out of the two-phase block so the
       // settle diagnostics below can read the rect phase 1 captured.
@@ -198,10 +222,13 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         // only when at least one read carried a real value (see
         // hydrationDiagnostics); the hover check's hovered wins over
         // phase 1's pre-hover baseline.
+        // R26 item 1: the click-point diagnostics join the same object,
+        // only when the probe found a real occluding element (see
+        // pickClickPoint); a topmost that is the button never mints it.
         const tabState = pickTabState(value) || phase1TabState;
         const settle = settleDiagnostics();
         const hydration = hydrationDiagnostics();
-        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}) };
+        const diagnostics = { ...(value?.diagnostics || {}), ...(tabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}) };
         return {
           success: false,
           reason: value?.reason || "delete_eval_failed",
@@ -298,7 +325,7 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
           // follow the submit path exactly: a randomised point inside the
           // button rect (randomPointInRect) with a curved Bezier approach
           // (randomApproachStart), same WFA_MOUSE_TRAJECTORY kill-switch.
-          const point = randomPointInRect(phase1.rect, random);
+          let point = randomPointInRect(phase1.rect, random);
           if (point) {
             const trajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier";
             // R21 item 2 — activate the delete tab to the foreground
@@ -325,34 +352,101 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
             // Bezier path the click uses (shared moveMouseTo helper, no
             // second Bezier copy), then rests HOVER_DWELL_MS so the
             // hover state can apply, and only then is the click
-            // dispatched. A failed hover move is never a delete failure:
-            // it is swallowed and the click still goes ahead. A driver
-            // without moveMouseTo (older mocks) simply skips the hover
-            // and the click keeps its old approach.
-            const approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
-            let hoverDone = false;
-            if (typeof driver?.moveMouseTo === "function") {
-              try {
-                await driver.moveMouseTo(cdp, tab.sessionId, point, {
-                  from: approachFrom,
-                  trajectory,
-                  random,
-                  sleep,
-                });
-                hoverDone = true;
-              } catch {}
-              await sleep(HOVER_DWELL_MS);
-              // Post-hover, pre-click hover-state read (adapter-gated,
-              // best-effort): the value that can confirm or refute the
-              // hydration hypothesis on a failure. Never blocks the
-              // click — any failure leaves hoverCheck null.
-              if (typeof adapter?.buildDeleteHoverCheckJs === "function") {
+            // dispatched. A driver without moveMouseTo (older mocks)
+            // simply skips the hover and the click keeps its old
+            // approach.
+            //
+            // R26 item 1 — hoverAndCheck: one hover + dwell + hover-state
+            // read, shared by the first hover and the retry below so the
+            // two cannot drift. Returns { done, check }: done is true
+            // when the mouse move itself succeeded (the mouse is on the
+            // button, so the click can go in place); check is the
+            // hover-state read (null when the adapter has no hover-check
+            // function or the read threw). A failed hover move is
+            // recorded in hoverMoveError (see above) but never a delete
+            // failure: the dwell and the check still run, and the click
+            // still goes ahead.
+            const hoverAndCheck = async (pt, approach) => {
+              let done = false;
+              if (typeof driver?.moveMouseTo === "function") {
                 try {
-                  const check = await evalJs(adapter.buildDeleteHoverCheckJs(conversationUrl));
-                  hoverCheck = pickHydration(check?.success ? check : null);
-                } catch {
-                  hoverCheck = null;
+                  await driver.moveMouseTo(cdp, tab.sessionId, pt, {
+                    from: approach,
+                    trajectory,
+                    random,
+                    sleep,
+                  });
+                  done = true;
+                } catch (error) {
+                  hoverMoveError = error?.message || String(error);
                 }
+                await sleep(HOVER_DWELL_MS);
+                // Post-hover, pre-click hover-state read (adapter-gated,
+                // best-effort): the value that can confirm or refute the
+                // hydration hypothesis on a failure. Never blocks the
+                // click — any failure leaves the check null.
+                if (typeof adapter?.buildDeleteHoverCheckJs === "function") {
+                  try {
+                    const check = await evalJs(adapter.buildDeleteHoverCheckJs(conversationUrl));
+                    return { done, check: pickHydration(check?.success ? check : null) };
+                  } catch {
+                    return { done, check: null };
+                  }
+                }
+              }
+              return { done, check: null };
+            };
+            let approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
+            let hover = await hoverAndCheck(point, approachFrom);
+            let hoverDone = hover.done;
+            hoverCheck = hover.check;
+            // R26 item 1 — hover retry: the r25 live failure sample
+            // (delete_menu_not_opened with readyState=complete,
+            // hovered=false, a settled rect, a visible + focused tab)
+            // refuted the r24 assumption that the hover takes effect:
+            // the trusted hover move does not always put the button into
+            // hover state. When the check reads hovered=false, re-locate
+            // the button (a fresh phase-1 lookup — fresh rect, fresh
+            // menu token, fresh tab/hydration state) and hover + dwell
+            // once more, then re-read the hover state. At most one retry:
+            // a still-false hover never blocks the click, it is only
+            // recorded. A retry phase 1 that fails (or a degenerate
+            // fresh rect) keeps the original phase 1 / point and the
+            // delete proceeds unchanged.
+            if (hoverCheck?.hovered === false) {
+              let retryPhase1 = null;
+              try {
+                retryPhase1 = await evalJs(adapter.buildDeleteMenuButtonJs(conversationUrl));
+              } catch {
+                retryPhase1 = null;
+              }
+              if (retryPhase1?.success) {
+                phase1 = retryPhase1;
+                const freshTabState = pickTabState(phase1);
+                if (freshTabState) phase1TabState = freshTabState;
+                const freshHydration = pickHydration(phase1);
+                if (freshHydration) phase1Hydration = freshHydration;
+                const retryPoint = randomPointInRect(phase1.rect, random);
+                if (retryPoint) {
+                  point = retryPoint;
+                  approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
+                  hover = await hoverAndCheck(point, approachFrom);
+                  hoverDone = hover.done;
+                  hoverCheck = hover.check;
+                }
+              }
+            }
+            // R26 item 1 — click-point probe: just before the trusted
+            // click, read which element is topmost at the actual click
+            // point (adapter-gated, best-effort). Never blocks the click
+            // — any failure leaves clickPoint null. Only a real occluding
+            // element mints diagnostics.clickPoint (see pickClickPoint).
+            if (typeof adapter?.buildDeleteClickPointJs === "function") {
+              try {
+                const cp = await evalJs(adapter.buildDeleteClickPointJs(conversationUrl, point));
+                clickPoint = pickClickPoint(cp);
+              } catch {
+                clickPoint = null;
               }
             }
             try {
@@ -392,9 +486,11 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               // exists no diagnostics key is minted, as before.
               // R24 item 1: the hydration diagnostics ride along the
               // same way (only when a read carried a real value).
+              // R26 item 1: the click-point diagnostics ride along the
+              // same way (only when the probe found a real occluder).
               const settle = settleDiagnostics();
               const hydration = hydrationDiagnostics();
-              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}) };
+              const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}) };
               return {
                 success: false,
                 reason: error?.message || String(error),

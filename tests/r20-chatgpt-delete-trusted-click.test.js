@@ -259,7 +259,7 @@ function evaluatingCdp(doc, location, win) {
 // rect by default, so del's settle ends after two probes; pass settle: null
 // to model a button the settle never sees (the mock then falls back to the
 // unexpected-script value, which del treats as no rect).
-function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { success: true, rect: { x: 100, y: 50, width: 20, height: 10 } } } = {}) {
+function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { success: true, rect: { x: 100, y: 50, width: 20, height: 10 } }, clickpoint = null } = {}) {
   const calls = [];
   const cdp = {
     calls,
@@ -269,6 +269,11 @@ function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settle = { s
       let kind = "unknown";
       let value = null;
       if (expr.includes("settle probe")) { kind = "settle"; value = settle; }
+      // R26 item 1: the click-point probe ("click point:
+      // elementFromPoint") is answered with the scripted value (default:
+      // a failure, i.e. no click-point data — del treats it as no
+      // signal, so the r20 expectations only gain the call itself).
+      else if (expr.includes("click point: elementFromPoint")) { kind = "clickpoint"; value = clickpoint; }
       else if (expr.includes("delete_pre_click_token_missing")) { kind = "phase2"; value = phase2; }
       else if (expr.includes("menuButton: {")) { kind = "phase1"; value = phase1; }
       else if (expr.includes("clickButton(menuBtn)")) { kind = "legacy"; value = legacy; }
@@ -470,7 +475,8 @@ test("R20 item 2 del: trusted click throws -> falls back to the legacy single ev
   assert.equal(trustedCalls.length, 1);
   assert.deepEqual(trustedCalls[0], { x: 110, y: 55 });
   // R22 item 1: two settle probes (stable rect) before phase 1.
-  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "legacy"]);
+  // R26 item 1: the click-point probe runs before the click.
+  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "clickpoint", "legacy"]);
 });
 
 test("R20 item 2 del: phase 2 receives the token phase 1 returned", async () => {
@@ -590,7 +596,8 @@ test("R20 item 2 del: phase 2 failure is reported with its reason and diagnostic
   assert.equal(res.reason, "delete_menu_not_opened");
   assert.equal(res.diagnostics.waitedMs, 5000);
   // R22 item 1: two settle probes (stable rect) before phase 1.
-  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "phase2"]);
+  // R26 item 1: the click-point probe runs before the click.
+  assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "clickpoint", "phase2"]);
 });
 
 test("R20 item 2: the two-phase functions exist on the ChatGPT adapter only as an addition — legacy builder kept", () => {

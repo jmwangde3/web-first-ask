@@ -161,7 +161,7 @@ function makePhase1Document({ readyState = "complete", hovered = false } = {}) {
 
 const SETTLE_RECT = { x: 100, y: 50, width: 20, height: 10 };
 
-function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settleRects = null, settleThrows = false, hoverCheck = null, hoverCheckThrows = false } = {}, events = null) {
+function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settleRects = null, settleThrows = false, hoverCheck = null, hoverCheckThrows = false, clickpoint = null } = {}, events = null) {
   const calls = [];
   let settleIdx = 0;
   const nextSettleRect = () => {
@@ -188,6 +188,15 @@ function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settleRects 
         if (events) events.push("hovercheck");
         if (hoverCheckThrows) throw new Error("session_detached");
         return { result: { value: hoverCheck ?? { success: false, reason: "unexpected_script:hovercheck" } } };
+      }
+      // R26 item 1: the click-point probe ("click point:
+      // elementFromPoint") is answered with the scripted value (default:
+      // a failure, i.e. no click-point data — del treats it as no
+      // signal, so the r24 expectations only gain the call itself).
+      if (expr.includes("click point: elementFromPoint")) {
+        calls.push("clickpoint");
+        if (events) events.push("clickpoint");
+        return { result: { value: clickpoint ?? { success: false, reason: "unexpected_script:clickpoint" } } };
       }
       let kind = "unknown";
       let value = null;
@@ -392,7 +401,9 @@ test("R24 item 1 del: navigate -> settle -> phase 1 -> activate -> hover -> dwel
   const del = delDeps({ cdp, driver, sleeps });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
-  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "click", "phase2"]);
+  // R26 item 1: the click-point probe runs between the hover check and
+  // the click (answered with a failure here, so no clickPoint is minted).
+  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
   // One 500 ms settle interval between the two probes, one 500 ms dwell.
   assert.deepEqual(sleeps, [500, 500]);
   assert.equal(del.stats.deletes, 1);
@@ -417,7 +428,11 @@ test("R24 item 1 del: a throwing hover move still dispatches the click (hover fa
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
-  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "click", "phase2"]);
+  // R26 item 1: the hover check reads hovered=false, so del retries once
+  // (fresh phase 1 -> hover -> hover check) before the click; the retry
+  // hover throws again, but the click still goes ahead — a failed hover
+  // (or a failed retry) is never a delete failure.
+  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "phase1", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
   // No hover to stay on: the click keeps the old Bezier approach.
   assert.deepEqual(driver.clickCalls[0].opts.from, { x: 0, y: 55 });
 });
@@ -433,7 +448,9 @@ test("R24 item 1 del: a throwing hover check never blocks the click", async () =
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
-  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "click", "phase2"]);
+  // R26 item 1: the click-point probe runs between the hover check and
+  // the click.
+  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
 });
 
 test("R24 item 1 del: a driver without moveMouseTo keeps the old order exactly (no hover, no dwell)", async () => {
@@ -457,7 +474,10 @@ test("R24 item 1 del: a driver without moveMouseTo keeps the old order exactly (
   const del = delDeps({ cdp, driver, sleeps });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
-  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "click", "phase2"]);
+  // R26 item 1: no hover without moveMouseTo, but the click-point probe
+  // still runs before the click (it needs no driver mouse capability —
+  // it is a page-side elementFromPoint read).
+  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
   // Only the settle interval sleep: no dwell without a hover.
   assert.deepEqual(sleeps, [500]);
 });

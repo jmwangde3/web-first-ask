@@ -163,7 +163,7 @@ const SETTLE_RECT = { x: 100, y: 50, width: 20, height: 10 };
 // null (default) means one stable rect. settle: null also means "never
 // found" (the mock falls back to the unexpected-script value, which del
 // treats as no rect).
-function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settleRects = null, settleThrows = false } = {}, events = null) {
+function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settleRects = null, settleThrows = false, clickpoint = null } = {}, events = null) {
   const calls = [];
   let settleIdx = 0;
   const nextSettleRect = () => {
@@ -189,6 +189,11 @@ function scriptedCdp({ phase1 = null, phase2 = null, legacy = null, settleRects 
       let kind = "unknown";
       let value = null;
       if (expr.includes("delete_pre_click_token_missing")) { kind = "phase2"; value = phase2; }
+      // R26 item 1: the click-point probe ("click point:
+      // elementFromPoint") is answered with the scripted value (default:
+      // a failure, i.e. no click-point data — del treats it as no
+      // signal, so the r22 expectations only gain the call itself).
+      else if (expr.includes("click point: elementFromPoint")) { kind = "clickpoint"; value = clickpoint; }
       else if (expr.includes("menuButton: {")) { kind = "phase1"; value = phase1; }
       else if (expr.includes("clickButton(menuBtn)")) { kind = "legacy"; value = legacy; }
       calls.push(kind);
@@ -305,7 +310,7 @@ test("R22 item 1 del: stable rect runs navigate -> settle -> phase 1 -> activate
   assert.deepEqual(res, { success: true });
   // Two settle probes (first read, then the confirming second read), then
   // the unchanged phase 1 -> activate -> click -> phase 2 order.
-  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "click", "phase2"]);
+  assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
   assert.equal(del.stats.deletes, 1);
 });
 
@@ -322,7 +327,7 @@ test("R22 item 1 del: rect changing keeps polling until two consecutive reads ag
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
-  assert.deepEqual(events, ["openTab", "settle", "settle", "settle", "phase1", "activate", "click", "phase2"]);
+  assert.deepEqual(events, ["openTab", "settle", "settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
 });
 
 test("R22 item 1 del: settle timeout still enters phase 1 (never blocks the delete)", async () => {
@@ -339,7 +344,7 @@ test("R22 item 1 del: settle timeout still enters phase 1 (never blocks the dele
   assert.deepEqual(res, { success: true });
   // 11 probes (5 s / 500 ms + the first read), then phase 1 as usual.
   assert.equal(events.filter((e) => e === "settle").length, 11);
-  assert.deepEqual(events.slice(12), ["phase1", "activate", "click", "phase2"]);
+  assert.deepEqual(events.slice(12), ["phase1", "activate", "clickpoint", "click", "phase2"]);
 });
 
 test("R22 item 1 del: settle probes throwing do not stop the delete", async () => {
@@ -354,7 +359,7 @@ test("R22 item 1 del: settle probes throwing do not stop the delete", async () =
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
   assert.deepEqual(res, { success: true });
   assert.equal(events.filter((e) => e === "settle").length, 11);
-  assert.deepEqual(events.slice(12), ["phase1", "activate", "click", "phase2"]);
+  assert.deepEqual(events.slice(12), ["phase1", "activate", "clickpoint", "click", "phase2"]);
 });
 
 test("R22 item 1 del: stable-rect phase-2 failure carries the settle diagnostics", async () => {

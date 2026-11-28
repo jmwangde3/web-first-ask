@@ -1075,6 +1075,70 @@ export function buildDeleteHoverCheckJs(targetUrl) {
 })()`;
 }
 
+// R26 item 1 — click-point probe: read, just before del's trusted click,
+// which element is topmost at the click point (document.elementFromPoint)
+// and whether it is the menu button itself or one of its descendants.
+// The point is the actual click point del computed from the phase-1 rect
+// (a random point inside the rect), not the button centre: the question
+// is what THIS click will hit. Reuses the phase-1 lookup with the
+// probe's short waits (500/500) and, like the settle probe and hover
+// check, never clicks and never stamps a menu. Returns { success: true,
+// topmost: { tag, class, ariaLabel } | null, isButton } or
+// { success: false, reason }. del mints diagnostics.clickPoint only when
+// a real topmost element is NOT the button/descendant — so a failure can
+// show what the click actually hit (an overlay, a tooltip, a neighbour
+// row) instead of guessing. A topmost that IS the button or its
+// descendant (e.g. an icon inside the button) carries no signal: the
+// click lands on the button either way. A page without elementFromPoint
+// reports topmost null, which del also treats as no signal.
+export function buildDeleteClickPointJs(targetUrl, point) {
+  const px = point && typeof point.x === "number" ? point.x : 0;
+  const py = point && typeof point.y === "number" ? point.y : 0;
+  return `(async () => {
+  // R26 item 1 — click point: elementFromPoint, never clicks.
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitFor = async (fn, timeoutMs, intervalMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try { const v = fn(); if (v) return v; } catch (e) {}
+      await sleep(intervalMs || 150);
+    }
+    return null;
+  };
+  try {
+  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+  ${deleteMenuButtonLookupBodyJs({ linkTimeoutMs: 500, buttonTimeoutMs: 500 })}
+    const top = (typeof document !== "undefined" && typeof document.elementFromPoint === "function")
+      ? document.elementFromPoint(${JSON.stringify(px)}, ${JSON.stringify(py)})
+      : null;
+    let isButton = false;
+    let n = top;
+    while (n) {
+      if (n === menuBtn) { isButton = true; break; }
+      n = n.parentElement;
+    }
+    const info = (el) => {
+      if (!el) return null;
+      return {
+        tag: (typeof el.tagName === "string" ? el.tagName : null),
+        class: (typeof el.className === "string" ? el.className : (typeof el.getAttribute === "function" ? el.getAttribute("class") : null)),
+        ariaLabel: (typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null),
+      };
+    };
+    return { success: true, topmost: info(top), isButton };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
+
 export function buildDeleteMenuPollJs(targetUrl, preClickMenuToken, menuButton = null) {
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
