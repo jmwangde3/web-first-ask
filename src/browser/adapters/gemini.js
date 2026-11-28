@@ -425,6 +425,39 @@ export function buildAttachmentVerifyJs(fileNames) {
   const texts = chips.map((el) => String(chipText(el) || "").trim());
 ${attachmentNameMatchJs}
   const matched = bases.map((b) => texts.some((t) => nameMatches(t, b)));
+  // R27 item 1 — same unified visibility predicate as chatgpt.js: a
+  // chip counts as visible only with a non-zero rect AND computed style
+  // not display:none / visibility:hidden|collapse / opacity:0. Before
+  // this the verdict counted any chip in the DOM, so a matched-but-
+  // invisible chip could pass (when sendReady was true) and a
+  // matched chip with sendReady=false was misreported as "chip not
+  // visible". inViewport is diagnostic only, never part of present.
+  const describeChipVisibility = (el) => {
+    let rect = null;
+    try {
+      const r = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : null;
+      if (r) rect = { x: Math.round(r.x != null ? r.x : (r.left || 0)), y: Math.round(r.y != null ? r.y : (r.top || 0)), width: Math.round(r.width || 0), height: Math.round(r.height || 0) };
+    } catch (e) {}
+    let display = null;
+    let visibility = null;
+    let opacity = null;
+    try {
+      const cs = (typeof window !== "undefined" && typeof window.getComputedStyle === "function") ? window.getComputedStyle(el) : null;
+      if (cs) { display = (cs.display != null ? String(cs.display) : null); visibility = (cs.visibility != null ? String(cs.visibility) : null); opacity = (cs.opacity != null ? String(cs.opacity) : null); }
+    } catch (e) {}
+    const rectOk = Boolean(rect && rect.width > 0 && rect.height > 0);
+    const styleOk = (display === null || display !== "none") && (visibility === null || (visibility !== "hidden" && visibility !== "collapse")) && (opacity === null || (opacity !== "0" && opacity !== "0.0"));
+    let inViewport = null;
+    try {
+      if (rect && typeof window !== "undefined" && Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight)) {
+        inViewport = rect.x < window.innerWidth && (rect.x + rect.width) > 0 && rect.y < window.innerHeight && (rect.y + rect.height) > 0;
+      }
+    } catch (e) {}
+    return { rect, display, visibility, opacity, inViewport, visible: rectOk && styleOk };
+  };
+  const chipVisibility = chips.map((el) => describeChipVisibility(el));
+  const chipVisibleCount = chipVisibility.filter((v) => v.visible).length;
+  const visibleMatched = bases.map((b) => texts.some((t, i) => chipVisibility[i] && chipVisibility[i].visible && nameMatches(t, b)));
   const input = document.querySelector(${JSON.stringify(fileInputSelector)});
   const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
   const isVisible = (el) => {
@@ -434,13 +467,78 @@ ${attachmentNameMatchJs}
   };
   const sendReady = sendBtns.some((b) => isVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
   return {
-    present: chips.length > 0 && matched.every(Boolean) && sendReady,
+    present: chips.length > 0 && visibleMatched.every(Boolean) && sendReady,
     matched,
+    visibleMatched,
     chipCount: chips.length,
+    chipVisibleCount,
     chipTexts: texts.slice(0, 8),
+    chipVisibility: chipVisibility.slice(0, 8),
     sendReady,
     inputFiles: input && input.files ? [...input.files].map((f) => f.name) : [],
   };
+})()`;
+}
+
+// R27 item 3 — remove this attach's leftover chips only (same scope and
+// matcher as the verify: chipText + nameMatches, so a stem-only /
+// ellipsis-truncated chip is still recognised). Uses the chip's own
+// remove/close control when found, else removes the chip node. Best
+// effort; the driver never lets a cleanup failure change the outcome.
+export function buildRemoveAttachmentChipsJs(fileNames) {
+  const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  return `(() => {
+  // __wfaRemoveAttachmentChips__
+  const bases = ${JSON.stringify(bases)};
+  const chipText = (el) => {
+    const parts = [
+      el.innerText,
+      el.textContent,
+      typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null,
+      typeof el.getAttribute === "function" ? el.getAttribute("title") : null,
+    ];
+    if (el.querySelectorAll) {
+      for (const d of el.querySelectorAll("[aria-label], [title]")) {
+        parts.push(typeof d.getAttribute === "function" ? d.getAttribute("aria-label") : null);
+        parts.push(typeof d.getAttribute === "function" ? d.getAttribute("title") : null);
+      }
+    }
+    return parts.filter(Boolean).join(" ");
+  };
+  const textOf = (el) => String(chipText(el) || "").trim();
+${attachmentNameMatchJs}
+  const labelOf = (el) => {
+    const attr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+    return [el.innerText, el.textContent, attr("aria-label"), attr("title")].filter(Boolean).join(" ");
+  };
+  const isRemoveControl = (el) => /移除|Remove|remove|close|Close|关闭|删除|Delete/i.test(labelOf(el));
+  let removed = 0;
+  const removedFileNames = [];
+  for (const chip of [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})]) {
+    const text = textOf(chip);
+    const hit = bases.find((b) => nameMatches(text, b));
+    if (!hit) continue;
+    let clicked = false;
+    try {
+      const controls = (typeof chip.querySelectorAll === "function") ? [...chip.querySelectorAll("button, [role=\\"button\\"]")] : [];
+      const btn = controls.find(isRemoveControl) || null;
+      if (btn && typeof btn.click === "function") { btn.click(); clicked = true; }
+    } catch (e) {}
+    if (!clicked) {
+      try { if (typeof chip.remove === "function") chip.remove(); } catch (e) {}
+    }
+    removed += 1;
+    if (removedFileNames.indexOf(hit) === -1) removedFileNames.push(hit);
+  }
+  let remainingMatched = 0;
+  try {
+    const still = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
+    for (const el of still) {
+      const t = textOf(el);
+      if (bases.some((b) => nameMatches(t, b))) remainingMatched += 1;
+    }
+  } catch (e) {}
+  return { removed, removedFileNames, remainingMatched };
 })()`;
 }
 

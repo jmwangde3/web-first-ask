@@ -1137,14 +1137,36 @@ export async function runCdpTurn({
               intervalMs: 200,
             });
             if (recheck && !recheck.present) {
+              // R27 item 3 — the prompt is not submitted, but a chip
+              // that is still in the composer (e.g. visible chip with
+              // sendReady=false) would be left behind exactly as in the
+              // attachFiles failure. Best-effort only, same remover as
+              // the driver path; a missing remover on a mocked driver
+              // simply skips the cleanup.
+              let leftoverCleanup = null;
+              if (typeof driver.removeLeftoverAttachmentChips === "function") {
+                try {
+                  leftoverCleanup = await driver.removeLeftoverAttachmentChips(cdp, sessionId, adapter, files);
+                } catch {
+                  leftoverCleanup = null;
+                }
+              }
               return {
                 reverifyFailed: true,
                 verify: {
                   present: false,
                   matched: recheck.matched ?? null,
+                  // R27 item 1 — the re-verify evidence carries the same
+                  // unified visibility fields as the attach failure, so
+                  // a pre-submit failure can also tell "matched but not
+                  // visible" from "send button not ready".
+                  visibleMatched: recheck.visibleMatched ?? null,
                   chipCount: recheck.chipCount ?? 0,
+                  chipVisibleCount: recheck.chipVisibleCount ?? null,
                   chipTexts: recheck.chipTexts ?? [],
+                  chipVisibility: recheck.chipVisibility ?? null,
                   sendReady: recheck.sendReady ?? null,
+                  leftoverCleanup,
                 },
               };
             }

@@ -1349,6 +1349,17 @@ async function handleAsk(argv, deps) {
     ...(repoFallback ? { repoFallback } : {}),
     ...(codeTask ? { codeTask } : {}),
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
+    // Round 27, item 2: the turn record carries the session URL
+    // (engine -> runner -> broker turn record), but this reassembly
+    // copied only sendCommittedAt/geminiMode, so --no-cleanup and
+    // --conversation-id results came back with conversationUrl null
+    // even though the URL was known — the same drop pattern as the
+    // round-14 geminiMode loss. Record it in every cleanup mode;
+    // null only when the turn genuinely carries none (ask never
+    // submitted). Never fabricate a URL.
+    conversationUrl: typeof turn.conversationUrl === "string" && turn.conversationUrl
+      ? turn.conversationUrl
+      : null,
     // Round 14, item 3: the engine (round 13, item 4) records the Gemini
     // mode on the turn as a string ("task"/"chat"), but this reassembly
     // copied only evidence/sendCommittedAt, so the CLI JSON top level

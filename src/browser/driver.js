@@ -1122,6 +1122,31 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     } catch {
       pollState = null;
     }
+    // R27 item 1 — the failure reason is now told apart instead of
+    // blaming the chip for every shape (r26 live: chipCount=4,
+    // matched=[true], sendReady=false was reported as "chip not
+    // visible"). visibleMatched is absent on pre-R27 / canned diags, so
+    // an unknown visibility half keeps the old generic wording rather
+    // than guessing a new one.
+    const allMatched = Array.isArray(diag?.matched) && diag.matched.length > 0 && diag.matched.every(Boolean);
+    const hasVisibleInfo = Array.isArray(diag?.visibleMatched);
+    const allVisibleMatched = hasVisibleInfo && diag.visibleMatched.length > 0 && diag.visibleMatched.every(Boolean);
+    let attachFailureReason = "chip_not_matched_or_absent";
+    let failureHead = `Attachment chip not visible within ${attachmentVerifyTimeoutMs}ms for ${adapter?.id || "unknown"}.`;
+    if (allMatched && hasVisibleInfo && !allVisibleMatched) {
+      attachFailureReason = "chip_matched_not_visible";
+      failureHead = `Attachment chip matched but not visible within ${attachmentVerifyTimeoutMs}ms for ${adapter?.id || "unknown"} (filename present in the DOM, no visible chip).`;
+    } else if (allMatched && (!hasVisibleInfo || allVisibleMatched) && diag?.sendReady === false) {
+      attachFailureReason = "send_button_not_ready";
+      failureHead = `Attachment chip visible but send button not ready within ${attachmentVerifyTimeoutMs}ms for ${adapter?.id || "unknown"}.`;
+    }
+    // R27 item 3 — the failed attach's chip stays in the composer
+    // otherwise (r26 live: the verifier removed it by hand). Remove
+    // only this attach's chips, after the failure snapshots above, so
+    // the diagnostics still describe the pre-cleanup page. Cleanup is
+    // best-effort and silent: a null only means the cleanup itself
+    // failed or the adapter has no remover, never a new failure.
+    const leftoverCleanup = await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths);
     // D3（2026-11-26，r3 排查）：旧消息只带 inputFiles / chipCount，丢掉了
     // 恰好能区分失败原因的字段——matched（chip 里有无文件名）、chipTexts
     // （命中的 chip 是不是空壳）、sendReady（chip 对了但发送按钮未就绪）。
@@ -1129,12 +1154,16 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     // 带出，成功判定不变（仍 fail-closed，不提交）。
     throw new WfaError(
       "ATTACH_UPLOAD_FAILED",
-      `Attachment chip not visible within ${attachmentVerifyTimeoutMs}ms for ${adapter?.id || "unknown"}. ` +
+      failureHead + " " +
         `diagnostics=${JSON.stringify({
+          attachFailureReason,
           inputFiles: diag?.inputFiles ?? null,
           chipCount: diag?.chipCount ?? 0,
+          chipVisibleCount: diag?.chipVisibleCount ?? null,
           matched: diag?.matched ?? null,
+          visibleMatched: diag?.visibleMatched ?? null,
           chipTexts: diag?.chipTexts ?? null,
+          chipVisibility: diag?.chipVisibility ?? null,
           sendReady: diag?.sendReady ?? null,
           setterInputFiles,
           setterInputFound,
@@ -1144,6 +1173,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           inputDesc,
           inputDescAfter,
           pollState,
+          leftoverCleanup,
         })}`
     );
   }
@@ -1201,6 +1231,30 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
   }
   if (!diag) return null;
   return { ...diag, pollCount, maxChipCount };
+}
+
+// R27 item 3 — remove the leftover chips of a failed attach (see
+// adapter buildRemoveAttachmentChipsJs). Best-effort only: no remover on
+// the adapter, an evaluate failure, or a malformed return all yield
+// null, and the caller must never turn that into a new failure. Only
+// chips matching this attach's filenames are ever touched — the page JS
+// decides the scope, this function only runs it.
+export async function removeLeftoverAttachmentChips(cdp, sessionId, adapter, filePaths = []) {
+  if (!filePaths || !filePaths.length) return null;
+  if (typeof adapter?.buildRemoveAttachmentChipsJs !== "function") return null;
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: adapter.buildRemoveAttachmentChipsJs(filePaths),
+      returnByValue: true,
+    }, sessionId);
+    const result = res?.result;
+    if (!result || result.exceptionDetails || !("value" in result)) return null;
+    const v = result.value;
+    if (!v || typeof v !== "object" || !("removed" in v)) return null;
+    return v;
+  } catch {
+    return null;
+  }
 }
 
 // D3 提交后确认（2026-11-26 真机复现）：prompt 发出后，在会话里按文件名

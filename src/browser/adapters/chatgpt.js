@@ -180,6 +180,44 @@ export function buildAttachmentVerifyJs(fileNames) {
   const texts = chips.map((el) => String((el && (el.innerText || el.textContent)) || "").trim());
 ${attachmentNameMatchJs}
   const matched = bases.map((b) => texts.some((t) => nameMatches(t, b)));
+  // R27 item 1 — the verify verdict and the diagnostics now share ONE
+  // visibility predicate. Before this, the verdict counted any chip in
+  // the DOM (no rect / style check at all) while the r26 live failure
+  // (chipCount=4, matched=[true], sendReady=false) was reported as
+  // "chip not visible": the message blamed the chip when the send button
+  // was the not-ready half. A chip counts as visible only when it has a
+  // non-zero rect AND its computed style is not display:none /
+  // visibility:hidden|collapse / opacity:0. When getComputedStyle is
+  // unavailable the style half is unknown, not a failure — only the rect
+  // half then decides (this keeps the check usable in stubbed DOMs).
+  // inViewport is diagnostic only: a chip scrolled out of view is still
+  // attached, so it never flips present.
+  const describeChipVisibility = (el) => {
+    let rect = null;
+    try {
+      const r = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : null;
+      if (r) rect = { x: Math.round(r.x != null ? r.x : (r.left || 0)), y: Math.round(r.y != null ? r.y : (r.top || 0)), width: Math.round(r.width || 0), height: Math.round(r.height || 0) };
+    } catch (e) {}
+    let display = null;
+    let visibility = null;
+    let opacity = null;
+    try {
+      const cs = (typeof window !== "undefined" && typeof window.getComputedStyle === "function") ? window.getComputedStyle(el) : null;
+      if (cs) { display = (cs.display != null ? String(cs.display) : null); visibility = (cs.visibility != null ? String(cs.visibility) : null); opacity = (cs.opacity != null ? String(cs.opacity) : null); }
+    } catch (e) {}
+    const rectOk = Boolean(rect && rect.width > 0 && rect.height > 0);
+    const styleOk = (display === null || display !== "none") && (visibility === null || (visibility !== "hidden" && visibility !== "collapse")) && (opacity === null || (opacity !== "0" && opacity !== "0.0"));
+    let inViewport = null;
+    try {
+      if (rect && typeof window !== "undefined" && Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight)) {
+        inViewport = rect.x < window.innerWidth && (rect.x + rect.width) > 0 && rect.y < window.innerHeight && (rect.y + rect.height) > 0;
+      }
+    } catch (e) {}
+    return { rect, display, visibility, opacity, inViewport, visible: rectOk && styleOk };
+  };
+  const chipVisibility = chips.map((el) => describeChipVisibility(el));
+  const chipVisibleCount = chipVisibility.filter((v) => v.visible).length;
+  const visibleMatched = bases.map((b) => texts.some((t, i) => chipVisibility[i] && chipVisibility[i].visible && nameMatches(t, b)));
   const input = document.querySelector(${JSON.stringify(fileInputSelector)});
   const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
   const isVisible = (el) => {
@@ -189,13 +227,68 @@ ${attachmentNameMatchJs}
   };
   const sendReady = sendBtns.some((b) => isVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
   return {
-    present: chips.length > 0 && matched.every(Boolean) && sendReady,
+    present: chips.length > 0 && visibleMatched.every(Boolean) && sendReady,
     matched,
+    visibleMatched,
     chipCount: chips.length,
+    chipVisibleCount,
     chipTexts: texts.slice(0, 8),
+    chipVisibility: chipVisibility.slice(0, 8),
     sendReady,
     inputFiles: input && input.files ? [...input.files].map((f) => f.name) : [],
   };
+})()`;
+}
+
+// R27 item 3 — remove the leftover chips of THIS attach only, after a
+// verify failure left them in the composer (r26 live: the failed attach's
+// chip stayed behind and the verifier had to remove it by hand). Only
+// chips whose text matches one of this attach's basenames (same
+// nameMatches as the verify, so an ellipsis-truncated chip is still
+// recognised) are touched; every other chip is left alone. Removal uses
+// the chip's own remove control when one is found (ChatGPT's is labelled
+// "移除 <filename>"); otherwise the chip node itself is removed. The
+// return is diagnostic only — the driver treats a failure here as silent
+// (leftoverCleanup null) and never turns it into a new ask failure.
+export function buildRemoveAttachmentChipsJs(fileNames) {
+  const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  return `(() => {
+  // __wfaRemoveAttachmentChips__
+  const bases = ${JSON.stringify(bases)};
+  const textOf = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
+${attachmentNameMatchJs}
+  const labelOf = (el) => {
+    const attr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+    return [el.innerText, el.textContent, attr("aria-label"), attr("title")].filter(Boolean).join(" ");
+  };
+  const isRemoveControl = (el) => /移除|Remove|remove|close|Close|关闭|删除|Delete/i.test(labelOf(el));
+  let removed = 0;
+  const removedFileNames = [];
+  for (const chip of [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})]) {
+    const text = textOf(chip);
+    const hit = bases.find((b) => nameMatches(text, b));
+    if (!hit) continue;
+    let clicked = false;
+    try {
+      const controls = (typeof chip.querySelectorAll === "function") ? [...chip.querySelectorAll("button, [role=\\"button\\"]")] : [];
+      const btn = controls.find(isRemoveControl) || null;
+      if (btn && typeof btn.click === "function") { btn.click(); clicked = true; }
+    } catch (e) {}
+    if (!clicked) {
+      try { if (typeof chip.remove === "function") chip.remove(); } catch (e) {}
+    }
+    removed += 1;
+    if (removedFileNames.indexOf(hit) === -1) removedFileNames.push(hit);
+  }
+  let remainingMatched = 0;
+  try {
+    const still = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
+    for (const el of still) {
+      const t = textOf(el);
+      if (bases.some((b) => nameMatches(t, b))) remainingMatched += 1;
+    }
+  } catch (e) {}
+  return { removed, removedFileNames, remainingMatched };
 })()`;
 }
 
