@@ -267,7 +267,7 @@ test("R21 item 2 del: activateTab runs once between phase 1 and the trusted clic
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // R22 item 1: two settle probes (stable rect) before phase 1.
   assert.deepEqual(events, ["settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
   // Exactly once, on the delete tab, with the (cdp, targetId) signature.
@@ -285,7 +285,7 @@ test("R21 item 2 del: activateTab throwing does not stop the delete", async () =
   const driver = recordingDriver(events, { activateThrows: true });
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // The click still went ahead and phase 2 still ran.
   // R22 item 1: two settle probes (stable rect) before phase 1.
   assert.deepEqual(events, ["settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
@@ -303,7 +303,7 @@ test("R21 item 2 del: a driver without activateTab still deletes (old mocks)", a
   };
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // R22 item 1: two settle probes (stable rect) before phase 1.
   assert.deepEqual(events, ["settle", "settle", "phase1", "clickpoint", "click", "phase2"]);
 });

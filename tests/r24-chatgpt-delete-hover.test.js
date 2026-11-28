@@ -400,7 +400,7 @@ test("R24 item 1 del: navigate -> settle -> phase 1 -> activate -> hover -> dwel
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver, sleeps });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // R26 item 1: the click-point probe runs between the hover check and
   // the click (answered with a failure here, so no clickPoint is minted).
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
@@ -427,7 +427,7 @@ test("R24 item 1 del: a throwing hover move still dispatches the click (hover fa
   const driver = recordingDriver(events, { hoverThrows: true });
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // R26 item 1: the hover check reads hovered=false, so del retries once
   // (fresh phase 1 -> hover -> hover check) before the click; the retry
   // hover throws again, but the click still goes ahead — a failed hover
@@ -447,7 +447,7 @@ test("R24 item 1 del: a throwing hover check never blocks the click", async () =
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // R26 item 1: the click-point probe runs between the hover check and
   // the click.
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
@@ -473,7 +473,7 @@ test("R24 item 1 del: a driver without moveMouseTo keeps the old order exactly (
   };
   const del = delDeps({ cdp, driver, sleeps });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // R26 item 1: no hover without moveMouseTo, but the click-point probe
   // still runs before the click (it needs no driver mouse capability —
   // it is a page-side elementFromPoint read).
@@ -499,7 +499,7 @@ test("R24 item 1 del: an adapter without buildDeleteHoverCheckJs hovers but skip
   };
   const del = delDeps({ cdp, driver, adapters });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "click", "phase2"]);
   assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "phase2"]);
 });

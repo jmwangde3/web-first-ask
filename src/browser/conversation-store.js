@@ -468,6 +468,11 @@ export async function cleanupCreatedConversations(home, provider, conversationId
       await markDeleted(home, provider, conversationId, url, "deleted").catch(() => {});
       result.deleted.push(url);
       entry.status = "deleted";
+      // R28 item 2: the menu-open latency rides along on the per-URL
+      // record, only when the delete outcome carried it (same
+      // only-when-present rule as diagnostics below — a legacy outcome
+      // without the field leaves the bare shape untouched).
+      if (outcome?.menuOpenMs !== undefined) entry.menuOpenMs = outcome.menuOpenMs;
     } else {
       const reason = outcome?.reason || "delete_failed";
       await markDeleted(home, provider, conversationId, url, "failed").catch(() => {});
@@ -479,6 +484,12 @@ export async function cleanupCreatedConversations(home, provider, conversationId
       const diagnostics = outcome?.diagnostics;
       const failedEntry = { conversationUrl: url, reason };
       if (diagnostics) failedEntry.diagnostics = diagnostics;
+      // R28 item 2: same passthrough for the menu-open latency — a
+      // number when the menu was seen, null when it never opened.
+      if (outcome?.menuOpenMs !== undefined) {
+        failedEntry.menuOpenMs = outcome.menuOpenMs;
+        entry.menuOpenMs = outcome.menuOpenMs;
+      }
       result.failed.push(failedEntry);
       entry.status = "failed";
       entry.reason = reason;

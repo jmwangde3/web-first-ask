@@ -393,7 +393,7 @@ test("R26 item 1 del: hovered=false re-locates the button and retries the hover 
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver, sleeps });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "phase1", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
   // Settle interval + first dwell + retry dwell.
   assert.deepEqual(sleeps, [500, 500, 500]);
@@ -422,7 +422,7 @@ test("R26 item 1 del: a second hovered=false still clicks and does not block the
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // Exactly ONE retry (one extra phase 1 + hover + hover check), then the
   // click goes ahead anyway — a still-false hover is recorded, not fatal.
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "phase1", "hover", "hovercheck", "clickpoint", "click", "phase2"]);
@@ -443,7 +443,7 @@ test("R26 item 1 del: a failing retry phase 1 keeps the original rect and still 
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // Retry lookup ran and failed; no retry hover, no second hover check —
   // the delete proceeds with the original phase 1 / point.
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "phase1", "clickpoint", "click", "phase2"]);
@@ -568,7 +568,7 @@ test("R26 item 1 del: an adapter without buildDeleteClickPointJs skips the probe
   };
   const del = delDeps({ cdp, driver, adapters });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "hover", "hovercheck", "click", "phase2"]);
   // The hover check ran; only the click-point probe is absent.
   assert.deepEqual(cdp.calls, ["settle", "settle", "phase1", "hovercheck", "phase2"]);

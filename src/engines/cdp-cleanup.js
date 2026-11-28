@@ -179,6 +179,26 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // carries no signal, so it never mints a key — same only-when-real
       // rule as phase1TabState / settle / hydration.
       let clickPoint = null;
+      // R28 item 2 — menu-open latency (menuOpenMs): the trusted-click
+      // dispatch timestamp, and whether the click actually went out.
+      // The clock starts at dispatch, not at navigation or phase 1, so
+      // settle / hover / dwell time is deliberately excluded — the field
+      // measures click dispatch -> menu visible only. The flag matters:
+      // a click that threw never opened the menu, so a legacy fallback
+      // afterwards must not inherit this timestamp (its synthetic click
+      // is a different interaction with no del-side dispatch time).
+      let clickDispatchedAt = null;
+      let trustedClickDispatched = false;
+      // R28 item 2 — menuOpenMs from a phase-2 value: the menu-seen
+      // timestamp (page clock, same machine wall clock as Date.now()
+      // here) minus the trusted-click dispatch timestamp. Null when no
+      // trusted click went out, or when phase 2 never saw a menu (or
+      // the adapter never reported one) — never fabricated.
+      const menuOpenMs = (phase2Value) => {
+        if (!trustedClickDispatched || typeof clickDispatchedAt !== "number") return null;
+        const seenAt = phase2Value && typeof phase2Value === "object" ? phase2Value.menuSeenAt : null;
+        return typeof seenAt === "number" ? seenAt - clickDispatchedAt : null;
+      };
       const pickClickPoint = (value) => {
         if (!value || typeof value !== "object" || value.success !== true) return null;
         if (value.isButton) return null;
@@ -232,6 +252,11 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         return {
           success: false,
           reason: value?.reason || "delete_eval_failed",
+          // R28 item 2 — every two-phase failure carries the latency:
+          // a number when the menu was seen, null when it never opened
+          // (or no trusted click went out). A legacy-fallback failure
+          // also lands here with null (no trusted-click timestamp).
+          menuOpenMs: menuOpenMs(value),
           ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
         };
       };
@@ -450,6 +475,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               }
             }
             try {
+              // R28 item 2 — start the menu-open clock at dispatch; the
+              // flag flips only once the click actually went out, so a
+              // throwing dispatch leaves menuOpenMs null (see above).
+              clickDispatchedAt = Date.now();
               await driver.dispatchTrustedClick(cdp, tab.sessionId, point, {
                 // Mouse already on the button after a successful hover:
                 // click in place instead of travelling away and back
@@ -462,6 +491,7 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                 random,
                 sleep,
               });
+              trustedClickDispatched = true;
             } catch {
               // The trusted click itself threw: fall back to the legacy
               // single evaluate (synthetic click sequence).
@@ -494,11 +524,18 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               return {
                 success: false,
                 reason: error?.message || String(error),
+                // R28 item 2 — the phase-2 evaluate threw, so no menu
+                // sighting was observed: null, never fabricated (the
+                // menu may have opened, but del did not see it).
+                menuOpenMs: null,
                 ...(Object.keys(extra).length ? { diagnostics: extra } : {}),
               };
             }
             stats.deletes += 1;
-            return phase2?.success ? { success: true } : failResult(phase2);
+            // R28 item 2 — success carries the latency too: the menu
+            // was seen (the delete item was clicked), so menuSeenAt is
+            // a real timestamp and menuOpenMs is a real number.
+            return phase2?.success ? { success: true, menuOpenMs: menuOpenMs(phase2) } : failResult(phase2);
           }
           // Degenerate rect (no point): no click dispatched — same as the
           // submit path, fall through to the legacy single evaluate.
@@ -581,10 +618,14 @@ export async function deleteOneOffConversation({
     deleteConversation = makeDeleteConversation({ cdp, driver: driverImpl, adapters: adaptersImpl });
     const outcome = await deleteConversation({ provider, conversationUrl });
     return outcome?.success
-      ? { status: "deleted", provider, conversationUrl }
+      // R28 item 2 — the cleanup record carries the menu-open latency:
+      // a number from the two-phase delete, null when the menu never
+      // opened or the path never measured it (legacy adapters) — the
+      // r27 record had only status / provider / conversationUrl.
+      ? { status: "deleted", provider, conversationUrl, menuOpenMs: outcome?.menuOpenMs ?? null }
       // Round 18, item 1: pass the adapter's delete diagnostics through so
       // result.cleanup carries them (menu-not-opened vs item-not-found).
-      : { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed", ...(outcome?.diagnostics ? { diagnostics: outcome.diagnostics } : {}) };
+      : { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed", menuOpenMs: outcome?.menuOpenMs ?? null, ...(outcome?.diagnostics ? { diagnostics: outcome.diagnostics } : {}) };
   } finally {
     if (deleteConversation && typeof deleteConversation.close === "function") {
       try { await deleteConversation.close(); } catch {}

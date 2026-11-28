@@ -876,6 +876,13 @@ function deletePreClickMenuStampJs() {
 // 量). 假定调用方已定义 beforePath / beforeTitle / findSidebarLink.
 function deleteMenuPollAndConfirmJs(menuButtonExpr) {
   return `    let menuSeen = false;
+    // R28 item 2 — menu-open latency: the timestamp (page clock — the
+    // browser runs on the same machine as del, so this wall clock is
+    // directly comparable to del's Date.now()) of the first poll read
+    // that sees a visible menu. del subtracts its trusted-click
+    // dispatch timestamp to get menuOpenMs. Null when no menu was ever
+    // seen (delete_menu_not_opened) — never fabricated.
+    let menuSeenAt = null;
     let seenMenuItems = [];
     const describeBtn = (btn) => ({
       tag: btn ? btn.tagName : null,
@@ -915,6 +922,10 @@ function deleteMenuPollAndConfirmJs(menuButtonExpr) {
         .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
       if (menus.length > 0) {
         menuSeen = true;
+        // R28 item 2 — first sighting only: later polls re-see the same
+        // menu, and the latency is click -> first visible, not click ->
+        // last poll.
+        if (menuSeenAt === null) menuSeenAt = Date.now();
         // Latest snapshot of what the visible menu(s) hold, for the
         // delete_menu_item_not_found diagnostics below.
         seenMenuItems = menus.map((m) =>
@@ -935,6 +946,9 @@ function deleteMenuPollAndConfirmJs(menuButtonExpr) {
         return {
           success: false,
           reason: "delete_menu_not_opened",
+          // R28 item 2 — no menu was ever seen, so no sighting time
+          // exists; del reads this as menuOpenMs null.
+          menuSeenAt,
           diagnostics: {
             detail: "按钮已点击但无可见菜单",
             menuButton: ${menuButtonExpr},
@@ -945,6 +959,9 @@ function deleteMenuPollAndConfirmJs(menuButtonExpr) {
       return {
         success: false,
         reason: "delete_menu_item_not_found",
+        // R28 item 2 — the menu DID open (menuSeenAt is a timestamp);
+        // only the delete item was missing, so the latency is real.
+        menuSeenAt,
         diagnostics: { menuItems: seenMenuItems },
       };
     }
@@ -967,7 +984,7 @@ function deleteMenuPollAndConfirmJs(menuButtonExpr) {
         return t === "删除聊天" || t === "Delete chat" || t === "删除" || t === "Delete";
       }) || null;
     }, 5000);
-    if (!confirmBtn) return { success: false, reason: "confirm_button_not_found" };
+    if (!confirmBtn) return { success: false, reason: "confirm_button_not_found", menuSeenAt };
     confirmBtn.click();
     const verified = await waitFor(() => {
       if (location.pathname !== beforePath) return "route_changed";
@@ -977,8 +994,8 @@ function deleteMenuPollAndConfirmJs(menuButtonExpr) {
       if (body.indexOf("找不到聊天") !== -1 || body.indexOf("Chat not found") !== -1 || body.indexOf("无法找到") !== -1) return "not_found_state";
       return null;
     }, 8000);
-    if (!verified) return { success: false, reason: "delete_unverified" };
-    return { success: true, verified };
+    if (!verified) return { success: false, reason: "delete_unverified", menuSeenAt };
+    return { success: true, verified, menuSeenAt };
 `;
 }
 

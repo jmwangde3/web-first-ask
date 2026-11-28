@@ -431,7 +431,12 @@ test("R20 item 2 del: phase 1 -> trusted click at the rect centre -> phase 2 del
   };
   const del = delDeps({ cdp: evaluatingCdp(doc, location, makeWindow()), driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.equal(res.success, true);
+  // R28 item 2 — the real adapter reports menuSeenAt, so the success
+  // carries a real latency: the menu was already visible when the click
+  // landed, so it is ~0 ms (same-millisecond clock reads).
+  assert.equal(typeof res.menuOpenMs, "number");
+  assert.ok(res.menuOpenMs >= 0 && res.menuOpenMs < 5000);
   assert.equal(trustedCalls.length, 1);
   assert.equal(trustedCalls[0].sessionId, "s1");
   // random () => 0.5 puts randomPointInRect exactly on the rect centre.
@@ -451,7 +456,10 @@ test("R20 item 2 del: stale menu present — phase 1 stamps it, phase 2 uses the
   };
   const del = delDeps({ cdp: evaluatingCdp(doc, location, makeWindow()), driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.equal(res.success, true);
+  // R28 item 2 — real adapter, real menuSeenAt: a real latency number.
+  assert.equal(typeof res.menuOpenMs, "number");
+  assert.ok(res.menuOpenMs >= 0 && res.menuOpenMs < 5000);
   assert.equal(refs.currentItems[6].clicked, true);
   assert.equal(refs.state.staleDeleteClicked, false);
 });
@@ -500,7 +508,7 @@ test("R20 item 2 del: phase 2 receives the token phase 1 returned", async () => 
   };
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.ok(phase2Expr && phase2Expr.includes('"wfa-test-token-1"'), "phase 2 must carry the phase-1 token");
   assert.deepEqual(trustedPoints, [{ x: 110, y: 55 }]);
 });
@@ -520,7 +528,7 @@ test("R20 item 2 del: phase 1 reports button-not-found -> reason returned direct
   };
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: false, reason: "session_menu_button_not_found" });
+  assert.deepEqual(res, { success: false, reason: "session_menu_button_not_found", menuOpenMs: null });
   assert.equal(trustedCalls.length, 0);
   // 11 fruitless settle probes, then phase 1 failing closed as before.
   assert.equal(cdp.calls.filter((k) => k === "settle").length, 11);

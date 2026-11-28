@@ -307,7 +307,7 @@ test("R22 item 1 del: stable rect runs navigate -> settle -> phase 1 -> activate
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // Two settle probes (first read, then the confirming second read), then
   // the unchanged phase 1 -> activate -> click -> phase 2 order.
   assert.deepEqual(events, ["openTab", "settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
@@ -326,7 +326,7 @@ test("R22 item 1 del: rect changing keeps polling until two consecutive reads ag
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.deepEqual(events, ["openTab", "settle", "settle", "settle", "phase1", "activate", "clickpoint", "click", "phase2"]);
 });
 
@@ -341,7 +341,7 @@ test("R22 item 1 del: settle timeout still enters phase 1 (never blocks the dele
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   // 11 probes (5 s / 500 ms + the first read), then phase 1 as usual.
   assert.equal(events.filter((e) => e === "settle").length, 11);
   assert.deepEqual(events.slice(12), ["phase1", "activate", "clickpoint", "click", "phase2"]);
@@ -357,7 +357,7 @@ test("R22 item 1 del: settle probes throwing do not stop the delete", async () =
   const driver = recordingDriver(events);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.equal(events.filter((e) => e === "settle").length, 11);
   assert.deepEqual(events.slice(12), ["phase1", "activate", "clickpoint", "click", "phase2"]);
 });
@@ -420,7 +420,7 @@ test("R22 item 1 del: a settle that never sees the button mints no diagnostics k
   const driver = recordingDriver([]);
   const del = delDeps({ cdp, driver });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: false, reason: "session_menu_button_not_found" });
+  assert.deepEqual(res, { success: false, reason: "session_menu_button_not_found", menuOpenMs: null });
   assert.equal("diagnostics" in res, false);
   // 11 fruitless probes, then phase 1 failing closed as before.
   assert.equal(cdp.calls.filter((k) => k === "settle").length, 11);
@@ -444,7 +444,7 @@ test("R22 item 1 del: an adapter without buildDeleteButtonRectJs skips the settl
   };
   const del = delDeps({ cdp, driver, adapters });
   const res = await del({ provider: "chatgpt", conversationUrl: TARGET_URL });
-  assert.deepEqual(res, { success: true });
+  assert.deepEqual(res, { success: true, menuOpenMs: null });
   assert.deepEqual(events, ["openTab", "phase1", "activate", "click", "phase2"]);
   assert.deepEqual(cdp.calls, ["phase1", "phase2"]);
 });
