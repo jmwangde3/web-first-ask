@@ -379,6 +379,25 @@ async function readCurrentUrl(cdp, sessionId) {
   }
 }
 
+// R32 item 3: browser-authoritative URL of one tab, from the target
+// list — it reports the tab URL without touching the page's JS context,
+// so it still answers when Runtime.evaluate fails (timeout, detached
+// session, wedged main world). Only the exact targetId is ever adopted;
+// another tab's URL, or a missing entry, yields "" and the caller keeps
+// the previous URL honestly instead of fabricating one.
+async function readTargetListUrl(cdp, targetId) {
+  if (!cdp || typeof targetId !== "string" || !targetId) return "";
+  try {
+    const targets = await cdp.send("Target.getTargets", {});
+    const match = Array.isArray(targets?.targetInfos)
+      ? targets.targetInfos.find((target) => target?.targetId === targetId)
+      : null;
+    return typeof match?.url === "string" ? match.url : "";
+  } catch {
+    return "";
+  }
+}
+
 export function isSameProviderConversationUrl(adapterUrl, targetUrl) {
   try {
     const provider = new URL(adapterUrl);
@@ -620,6 +639,10 @@ export async function runCdpTurn({
   let targetId = null;
   let anchorTargetId = null;
   let conversationUrl = "";
+  // R32 item 3: which source the completion-time URL refresh used
+  // ("evaluate" | "targets" | "none"); null until the refresh runs, so
+  // only the completion path carries it in evidence.
+  let urlRefresh = null;
   let submitted = false;
   let submittedAt = null;
   // Round 12, item 3 follow-up: per-poll ACK samples from submitTurn
@@ -1392,12 +1415,32 @@ export async function runCdpTurn({
         throw err;
       }
 
-      const finalUrl = await readCurrentUrl(cdp, sessionId);
+      // R32 item 3: a fresh session only learns its real /c/<id> URL
+      // here — the submit-time handle still carries the landing URL by
+      // design, and the broker + read paths faithfully persist whatever
+      // this returns, so a silent miss strands the completed turn on
+      // the landing URL (R31 item 6). Runtime.evaluate swallows every
+      // failure to "", so when it yields nothing, consult the
+      // browser's own target list for this exact tab before giving up;
+      // an unusable read leaves the landing URL honestly in place and
+      // records source "none" in evidence — never fabricate a URL.
+      let finalUrl = await readCurrentUrl(cdp, sessionId);
+      let urlRefreshSource = "evaluate";
+      if (!finalUrl) {
+        finalUrl = await readTargetListUrl(cdp, targetId);
+        urlRefreshSource = finalUrl ? "targets" : "none";
+      }
+      urlRefresh = { source: urlRefreshSource };
       if (finalUrl) {
         conversationUrl = finalUrl;
       }
+      // Await the publish (the submit signal above is awaited too):
+      // the broker merge + snapshot persist must land before the
+      // runner returns and finish() snapshots the terminal turn, or
+      // the running-state snapshot can overwrite the terminal one in
+      // the turn store.
       if (typeof onProgress === "function") {
-        onProgress({ conversationUrl, targetId });
+        await onProgress({ conversationUrl, targetId });
       }
 
       const finalStatus = completionInvalidated ? "failed" : completion.status;
@@ -1497,6 +1540,11 @@ export async function runCdpTurn({
         evidence: {
           ...(completion.evidence || {}),
           replacedChars: typeRes?.replacedChars ?? 0,
+          // R32 item 3: which source the completion-time URL refresh
+          // used ("evaluate" | "targets" | "none") — so a live run can
+          // tell whether the real /c/ URL came from the page read, the
+          // target-list fallback, or neither (landing kept honestly).
+          ...(urlRefresh ? { urlRefresh } : {}),
           ...(geminiModeResult ? { geminiMode: geminiModeResult } : {}),
           ...(sessionCleanupEvidence ? { sessionCleanup: sessionCleanupEvidence } : {}),
           ...(pauseSummary ? { pauseSummary } : {}),

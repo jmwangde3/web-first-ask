@@ -199,10 +199,13 @@ function firstScreenHrefs(count) {
 
 // Fast scroll tuning for the probe (500 ms link wait): no grace, a scroll
 // every 100 ms, cap 3 — the cap is reached inside one probe run, so the
-// exhaustion path is exercised without a 10 s phase-1 wait. Production
-// defaults (grace 300 ms / throttle 500 ms / cap 5) are asserted on the
-// generated phase-1 text below and used by the phase-1 tests.
-const FAST_SCROLL = { scroll: { maxScrolls: 3, throttleMs: 100, graceMs: 0 } };
+// exhaustion path is exercised without a 10 s phase-1 wait. R32 adds the
+// restore settle to the fast tuning (100 ms): the production restore
+// settle is 2000 ms, which a 500 ms probe can never reach, so the probe
+// would never restore at all without it. Production defaults (grace
+// 300 ms / throttle 500 ms / cap 5 / restore settle 2000 ms) are asserted
+// on the generated phase-1 text below and used by the phase-1 tests.
+const FAST_SCROLL = { scroll: { maxScrolls: 3, throttleMs: 100, graceMs: 0, restoreSettleMs: 100 } };
 
 test("R30 phase 1: target below the first screen is loaded by scrolling, then the delete proceeds on the target row", async () => {
   const { doc, location, nav, rows } = makeSidebarDocument({

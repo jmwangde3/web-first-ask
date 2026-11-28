@@ -704,12 +704,37 @@ ${assistantSiblingFallbackJs("answerBody")}
 //  - 会话真的不存在: 链接永远不会出现, 如实失败 (不改判、不报成功).
 //  - 列表是虚拟化 + 卸载的极端形状: 靠滚回顶部兜底, 但若目标在卸载区且
 //    滚回顶部后仍不在 DOM 里, 仍会失败.
+// R32 — 滚动诊断 + 延迟滚回顶部.
+//
+// 诊断: 链接等待失败时, describeSidebarScrollFailure() 把滚动状态快照
+// 成 diagnostics.scroll, 由调用方 (阶段一 / 旧单次路径共用的失败返回)
+// 原样带出, del 的 failResult 经已有的 value?.diagnostics 展开透传到
+// cleanup.diagnostics.scroll. 只在有真实值时建键 (r18/r21 规则):
+//  - scrolledSteps: 实际滚到底的步数 (>0 才出现);
+//  - scrollerFound: 找过滚动容器才出现 (true/false 都是真实信号);
+//  - targetSeenDuringScroll: 某次轮询时目标 href 已在 DOM 里 (即使当
+//    时不可见——可见校验仍由 findSidebarLink 决定, 这里只记"出现过");
+//  - restoredToTop: 滚回顶部执行过才出现; 只有这时才另记
+//    targetVisibleAfterRestore / targetInDomAfterRestore (滚回顶部后
+//    目标是否仍可见 / 是否还在 DOM 里).
+// 判读: targetSeenDuringScroll=true + restoredToTop=true +
+// targetInDomAfterRestore=false = 目标在滚动中加载出来、滚回顶部后被
+// 卸载 (虚拟化指纹, R31 的 6b09e4a1 形状); targetSeenDuringScroll 缺
+// 席 + scrolledSteps 到上限 = 滚了也没加载出来 (懒加载太慢 / 会话太深);
+// scrollerFound=false = 根本没找到可滚容器.
+// 延迟滚回顶部: 滚回顶部只在最后一次滚动过去 restoreSettleMs (默认
+// 2000 ms) 后才执行. R31 真机证据: 单次滚动后目标 1.2 s 才出现, 另一次
+// 1.6 s 仍未出现; 而 R30 的滚回顶部在最后一次滚动后仅 ~500 ms (一次节
+// 流间隔) 就触发——渲染完成前视口已被拉回顶部, 虚拟化列表随即卸载刚加
+// 载的行, 之后 7 s 的轮询只看首屏, 目标再也找不到. 等渲染窗口过去再
+// 滚回顶部, 既保留 R30 滚回顶部对顶部目标的兜底 (首屏渲染慢、目标初
+// 始未挂载时), 又让深层目标有时间在底部视口里渲染出来并被轮询命中.
 // 本片段只有这一份定义, 由 deleteMenuButtonLookupHeadJs (阶段一 / 三个
 // 探针 / 阶段二共用) 与旧单次路径 buildDeleteConversationJs 两处内联同
 // 一份文本 — 不要再造副本.
-function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300 } = {}) {
+function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300, restoreSettleMs = 2000 } = {}) {
   return `    // R30 sidebar scroll — begin
-    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restored: false };
+    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false };
     const findSidebarScrollContainer = () => {
       try {
         const links = [...document.querySelectorAll('a[href^="/c/"]')];
@@ -731,8 +756,15 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         if (Date.now() - sidebarScroll.start < sidebarScroll.graceMs) return;
         if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.throttleMs) return;
         const container = findSidebarScrollContainer();
+        sidebarScroll.containerFound = Boolean(container);
         if (!container) return;
         if (sidebarScroll.scrolls >= sidebarScroll.maxScrolls) {
+          // R32: restore only after the last scroll's render window has
+          // passed — restoring one throttle interval after the last
+          // scroll yanks the viewport away before the lazy loader
+          // renders (R31: 1.2 s to appear, once >1.6 s), and a
+          // virtualised list then unmounts the just-loaded rows.
+          if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.restoreSettleMs) return;
           try { container.scrollTop = 0; } catch (e) {}
           sidebarScroll.restored = true;
           return;
@@ -741,6 +773,24 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         sidebarScroll.scrolls += 1;
         sidebarScroll.lastScroll = Date.now();
       } catch (e) {}
+    };
+    // R32: failure-time snapshot of the scroll state, for the link
+    // wait's current_session_link_not_found return (see the callers).
+    // Only real values mint keys (r18/r21 rule); null means "no scroll
+    // signal at all" and the caller omits diagnostics entirely.
+    // findSidebarLink / beforePath are the caller's own bindings in the
+    // same evaluate scope (head fragment / legacy inline head).
+    const describeSidebarScrollFailure = () => {
+      const scroll = {};
+      if (sidebarScroll.scrolls > 0) scroll.scrolledSteps = sidebarScroll.scrolls;
+      if (sidebarScroll.containerFound !== null) scroll.scrollerFound = sidebarScroll.containerFound;
+      if (sidebarScroll.targetSeen) scroll.targetSeenDuringScroll = true;
+      if (sidebarScroll.restored) {
+        scroll.restoredToTop = true;
+        try { scroll.targetVisibleAfterRestore = Boolean(findSidebarLink()); } catch (e) {}
+        try { scroll.targetInDomAfterRestore = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => a.getAttribute("href") === beforePath); } catch (e) {}
+      }
+      return Object.keys(scroll).length ? { scroll } : null;
     };
     // R30 sidebar scroll — end
 `;
@@ -774,6 +824,17 @@ function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs =
       if (active.length === 1) return active[0];
       const found = findSidebarLink();
       if (found) return found;
+      // R32: remember whether the target href is in the DOM at all on
+      // this poll (even if not visible) — a target that was in the DOM
+      // while scrolled down and is gone after restore-to-top is the
+      // virtualisation fingerprint; a target never in the DOM despite
+      // scrolling is the lazy-load-too-slow / too-deep shape. The
+      // visibility check above still decides what counts as found.
+      if (!sidebarScroll.targetSeen) {
+        try {
+          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => a.getAttribute("href") === beforePath);
+        } catch (e) {}
+      }
       // R30: the sidebar lazy-loads — a session below the first screen is
       // not in the DOM yet, so scroll the sidebar to load more entries
       // and let the next poll re-check. Scrolling never picks a link:
@@ -781,7 +842,13 @@ function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs =
       scrollSidebarForLink();
       return null;
     }, ${linkTimeoutMs});
-    if (!link) return { success: false, reason: "current_session_link_not_found" };
+    if (!link) {
+      // R32: the failure carries the scroll snapshot (only when there is
+      // a real scroll signal — no signal, no diagnostics key); the
+      // reason and the delete decision are unchanged.
+      const scrollDiagnostics = describeSidebarScrollFailure();
+      return { success: false, reason: "current_session_link_not_found", ...(scrollDiagnostics ? { diagnostics: scrollDiagnostics } : {}) };
+    }
     let hoverTried = false;
     const menuBtn = await waitFor(() => {
       // Item-scoped lookup (r14 item 2): the old walk swept the whole subtree
@@ -1073,7 +1140,10 @@ function deleteMenuPollAndConfirmJs(menuButtonExpr) {
 `;
 }
 
-export function buildDeleteMenuButtonJs(targetUrl) {
+// R32: optional second parameter { scroll } tunes the R30 scroll bounds
+// (same shape as buildDeleteButtonRectJs) so tests can exhaust the scroll
+// budget fast; del never passes it, so production behaviour is unchanged.
+export function buildDeleteMenuButtonJs(targetUrl, { scroll } = {}) {
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -1118,7 +1188,7 @@ export function buildDeleteMenuButtonJs(targetUrl) {
     ? document.readyState
     : null;
   try {
-  ${deleteMenuButtonLookupHeadJs(targetUrl)}
+  ${deleteMenuButtonLookupHeadJs(targetUrl, scroll)}
   ${deleteMenuButtonLookupBodyJs()}
   ${deletePreClickMenuStampJs()}
     // 找到按钮: 只返回 rect 与按钮信息, 绝不在这里点按钮. 可信点击由
@@ -1479,12 +1549,23 @@ ${deleteSidebarScrollJs()}
       if (active.length === 1) return active[0];
       const found = findSidebarLink();
       if (found) return found;
+      // R32: 与阶段一同一份出现记录 (见 deleteMenuButtonLookupBodyJs) —
+      // 目标 href 在某次轮询时是否已在 DOM 里 (即使当时不可见).
+      if (!sidebarScroll.targetSeen) {
+        try {
+          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => a.getAttribute("href") === beforePath);
+        } catch (e) {}
+      }
       // R30: 与阶段一同一份滚动逻辑 (deleteSidebarScrollJs) — 侧边栏懒加
       // 载时滚到底加载更早的条目, 再由下一次轮询按 href + 可见校验.
       scrollSidebarForLink();
       return null;
     }, 10000);
-    if (!link) return { success: false, reason: "current_session_link_not_found" };
+    if (!link) {
+      // R32: 与阶段一同一份失败诊断 — 有真实滚动信号才带 diagnostics.
+      const scrollDiagnostics = describeSidebarScrollFailure();
+      return { success: false, reason: "current_session_link_not_found", ...(scrollDiagnostics ? { diagnostics: scrollDiagnostics } : {}) };
+    }
     let hoverTried = false;
     const menuBtn = await waitFor(() => {
       // Item-scoped lookup (r14 item 2): the old walk swept the whole subtree
