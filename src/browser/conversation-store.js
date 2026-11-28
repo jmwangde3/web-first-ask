@@ -317,7 +317,10 @@ export async function markDeleted(home, provider, conversationId, targetUrl, sta
     if (retired[i].conversationUrl === targetUrl) {
       retired[i] = {
         ...retired[i],
-        deletedAt: status === "deleted" ? (retired[i].deletedAt || now) : retired[i].deletedAt,
+        // R31 defect B — "gone" (positively confirmed absent) leaves the
+        // cleanup set like "deleted"; "failed" keeps deletedAt null so a
+        // real failure stays listed for a later retry.
+        deletedAt: status === "deleted" || status === "gone" ? (retired[i].deletedAt || now) : retired[i].deletedAt,
         cleanupStatus: status,
         cleanupAttemptedAt: now,
       };
@@ -329,7 +332,7 @@ export async function markDeleted(home, provider, conversationId, targetUrl, sta
     retired.push({
       conversationUrl: targetUrl,
       invalidatedReason: existing.invalidatedReason || "invalidated",
-      deletedAt: status === "deleted" ? now : null,
+      deletedAt: status === "deleted" || status === "gone" ? now : null,
       cleanupStatus: status,
       cleanupAttemptedAt: now,
       createdByRun: existing.createdByRun ?? false,
@@ -436,6 +439,7 @@ export async function cleanupCreatedConversations(home, provider, conversationId
     dryRun: Boolean(dryRun),
     deleted: [],
     failed: [],
+    gone: [],
     skipped: [],
     wouldDelete: targets.map((t) => t.conversationUrl),
   };
@@ -473,6 +477,19 @@ export async function cleanupCreatedConversations(home, provider, conversationId
       // only-when-present rule as diagnostics below — a legacy outcome
       // without the field leaves the bare shape untouched).
       if (outcome?.menuOpenMs !== undefined) entry.menuOpenMs = outcome.menuOpenMs;
+    } else if (outcome?.reason === "target_url_mismatch" && outcome?.actual === "/") {
+      // R31 defect B — the adapter refused the target because opening
+      // the URL landed on "/" (the landing page, no session content):
+      // the conversation is positively confirmed gone, not a delete
+      // failure. It is reclaimed in the ledger (markDeleted "gone"
+      // stamps deletedAt) so the next run never retries it, and it
+      // never counts as failed. Only an exact "/" counts: a mismatch
+      // onto another /c/<id>, or a mismatch with no actual pathname,
+      // stays a real failure below.
+      await markDeleted(home, provider, conversationId, url, "gone").catch(() => {});
+      result.gone.push({ conversationUrl: url, reason: "conversation_gone" });
+      entry.status = "gone";
+      entry.reason = "conversation_gone";
     } else {
       const reason = outcome?.reason || "delete_failed";
       await markDeleted(home, provider, conversationId, url, "failed").catch(() => {});

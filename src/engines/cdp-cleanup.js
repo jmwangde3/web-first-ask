@@ -35,6 +35,23 @@ const DEFAULT_ADAPTERS = {
 
 const CLEANUP_PROVIDERS = ["chatgpt", "gemini", "claude"];
 
+// R31 defect A — infer the provider from a conversation URL host so
+// `cleanup --url <url>` works without --provider. The host alone is NOT
+// trusted: callers still validate the full URL with
+// isValidConversationUrl(provider, url), which checks the path shape.
+function inferProviderFromConversationUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (parsed.hostname === "chatgpt.com") return "chatgpt";
+  if (parsed.hostname === "gemini.google.com") return "gemini";
+  if (parsed.hostname === "claude.ai") return "claude";
+  return undefined;
+}
+
 // R22 item 1 — settle wait (ChatGPT two-phase path only): after navigation,
 // poll the menu button rect until it is stable across two consecutive
 // reads SETTLE_INTERVAL_MS apart, bounded by SETTLE_TIMEOUT_MS. A single
@@ -257,6 +274,13 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
           // (or no trusted click went out). A legacy-fallback failure
           // also lands here with null (no trusted-click timestamp).
           menuOpenMs: menuOpenMs(value),
+          // R31 defect B — the adapter's target-binding evidence rides
+          // along so the bulk layer can tell "session already gone"
+          // (actual "/") from a real mismatch (another /c/<id>).
+          // Only when present, so outcomes without it keep the bare
+          // shape; nothing about the delete flow itself changes.
+          ...(typeof value?.actual === "string" ? { actual: value.actual } : {}),
+          ...(typeof value?.expected === "string" ? { expected: value.expected } : {}),
           ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
         };
       };
@@ -617,15 +641,24 @@ export async function deleteOneOffConversation({
     cdp = await connectFn(recovery.chrome.port);
     deleteConversation = makeDeleteConversation({ cdp, driver: driverImpl, adapters: adaptersImpl });
     const outcome = await deleteConversation({ provider, conversationUrl });
-    return outcome?.success
+    if (outcome?.success) {
       // R28 item 2 — the cleanup record carries the menu-open latency:
       // a number from the two-phase delete, null when the menu never
       // opened or the path never measured it (legacy adapters) — the
       // r27 record had only status / provider / conversationUrl.
-      ? { status: "deleted", provider, conversationUrl, menuOpenMs: outcome?.menuOpenMs ?? null }
-      // Round 18, item 1: pass the adapter's delete diagnostics through so
-      // result.cleanup carries them (menu-not-opened vs item-not-found).
-      : { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed", menuOpenMs: outcome?.menuOpenMs ?? null, ...(outcome?.diagnostics ? { diagnostics: outcome.diagnostics } : {}) };
+      return { status: "deleted", provider, conversationUrl, menuOpenMs: outcome?.menuOpenMs ?? null };
+    }
+    // R31 defect B (integration) — the session is positively confirmed
+    // gone: opening the URL landed on "/" (no session content). Report
+    // it as gone, not a delete failure, so the --url entry and the
+    // auto-cleanup callers agree with the bulk path. Only an exact "/"
+    // counts; any other mismatch stays a real failure below.
+    if (outcome?.reason === "target_url_mismatch" && outcome?.actual === "/") {
+      return { status: "gone", provider, conversationUrl, reason: "conversation_gone" };
+    }
+    // Round 18, item 1: pass the adapter's delete diagnostics through so
+    // result.cleanup carries them (menu-not-opened vs item-not-found).
+    return { status: "failed", provider, conversationUrl, reason: outcome?.reason || "delete_failed", menuOpenMs: outcome?.menuOpenMs ?? null, ...(outcome?.diagnostics ? { diagnostics: outcome.diagnostics } : {}) };
   } finally {
     if (deleteConversation && typeof deleteConversation.close === "function") {
       try { await deleteConversation.close(); } catch {}
@@ -660,6 +693,7 @@ export async function runCdpCleanup({
   provider,
   conversationId,
   runId,
+  url,
   dryRun = false,
   keepUnfinished = false,
   keepNamed = false,
@@ -683,6 +717,106 @@ export async function runCdpCleanup({
   }
   if (conversationId !== undefined && provider === undefined) {
     throw new WfaError("INVALID_ARGUMENT", "--conversation-id requires --provider.");
+  }
+
+  // R31 defect A — --url deletes exactly one conversation by URL.
+  //
+  // One-off sessions never reach the conversation store (runCdpTurn only
+  // saves a session when a conversationId exists), so the store-based bulk
+  // path cannot see them; a failed auto-cleanup leaves them orphaned with
+  // no second chance. --url is the second chance: it deletes through
+  // deleteOneOffConversation, the same delete flow the auto-cleanup uses
+  // (makeDeleteConversation + adapter delete JS, including the R30
+  // sidebar scroll and the target_url_mismatch binding check) — no new
+  // delete path is built. The provider is inferred from the URL host when
+  // --provider is omitted; a --provider that disagrees with the URL, or
+  // any URL that is not a provider conversation URL, is rejected with
+  // INVALID_ARGUMENT before any browser opens (fail-closed: nothing but
+  // the named conversation can be deleted). --keep-unfinished /
+  // --keep-named do not apply here: they filter store-derived bulk sets,
+  // and --url names one conversation explicitly. The store is never read
+  // on this path, so a named (stored) session is untouched.
+  if (url !== undefined) {
+    const targetUrl = String(url).trim();
+    if (!targetUrl) {
+      throw new WfaError("INVALID_ARGUMENT", "Option --url must be a non-empty string.");
+    }
+    if (conversationId !== undefined || runId !== undefined) {
+      throw new WfaError("INVALID_ARGUMENT", "Option --url cannot be combined with --conversation-id or --run-id.");
+    }
+    const effectiveProvider = provider ?? inferProviderFromConversationUrl(targetUrl);
+    const isValidUrl = typeof store.isValidConversationUrl === "function"
+      ? store.isValidConversationUrl
+      : defaultConversationStore.isValidConversationUrl;
+    if (effectiveProvider === undefined || !isValidUrl(effectiveProvider, targetUrl)) {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid --url "${targetUrl}". Must be a provider conversation URL, such as https://chatgpt.com/c/<id>.`);
+    }
+    const urlSession = {
+      provider: effectiveProvider,
+      conversationId: null,
+      conversationUrl: targetUrl,
+      wouldDelete: [targetUrl],
+      deleted: [],
+      failed: [],
+      gone: [],
+      skipped: [],
+    };
+    const urlAggregate = {
+      status: "done",
+      dryRun: Boolean(dryRun),
+      sessions: [urlSession],
+      deleted: [],
+      failed: [],
+      gone: [],
+      skipped: [],
+      wouldDelete: [targetUrl],
+      bulk: { tabsOpened: 0, navigations: 0, deletes: 0 },
+    };
+    if (dryRun) return urlAggregate;
+    // Same chromePath parity as the bulk path: the bulk recover call
+    // carries it, so the one-off delete recover call carries it too.
+    const urlRecover = chromePath === undefined && recover === undefined
+      ? undefined
+      : async (args) => (recover || recoverBrowser)({ ...args, ...(chromePath ? { chromePath } : {}) });
+    const outcome = await deleteOneOffConversation({
+      home: effectiveHome,
+      provider: effectiveProvider,
+      conversationUrl: targetUrl,
+      ...(urlRecover !== undefined ? { recover: urlRecover } : {}),
+      ...(connect !== undefined ? { connect } : {}),
+      ...(driver !== undefined ? { driver } : {}),
+      ...(adapters !== undefined ? { adapters } : {}),
+    });
+    urlSession.wouldDelete = [];
+    if (outcome?.status === "deleted") {
+      urlSession.deleted = [targetUrl];
+      urlAggregate.deleted = [targetUrl];
+      urlAggregate.wouldDelete = [];
+    } else if (outcome?.status === "gone") {
+      // R31 defect B (integration) — the session was already gone
+      // (opening the URL landed on "/"): a non-failure outcome, same
+      // shape as the bulk path's gone entries; the run stays "done"
+      // so the CLI exit code is 0.
+      const goneEntry = { conversationUrl: targetUrl, reason: "conversation_gone" };
+      urlSession.gone = [goneEntry];
+      urlAggregate.gone = [goneEntry];
+      urlAggregate.wouldDelete = [];
+    } else {
+      // A "skipped" outcome can only come from the pre-validated provider
+      // / URL checks; treat any non-deleted outcome as a failure so it is
+      // reported honestly, never silently dropped.
+      const failedEntry = { conversationUrl: targetUrl, reason: outcome?.reason || "delete_failed" };
+      if (outcome?.menuOpenMs !== undefined) failedEntry.menuOpenMs = outcome.menuOpenMs;
+      if (outcome?.diagnostics) failedEntry.diagnostics = outcome.diagnostics;
+      urlSession.failed = [failedEntry];
+      urlAggregate.failed = [failedEntry];
+      // Same rule as the bulk path (cleanupCreatedConversations): any
+      // failed delete makes the run partial; the CLI exit-code mapping
+      // in handleCleanup is untouched and reports it as code 1.
+      urlAggregate.status = "partial";
+      urlAggregate.wouldDelete = [targetUrl];
+    }
+    return urlAggregate;
   }
 
   const identities = conversationId !== undefined
@@ -748,6 +882,7 @@ export async function runCdpCleanup({
       wouldDelete,
       deleted: [],
       failed: [],
+      gone: [],
       skipped,
     });
   }
@@ -758,6 +893,7 @@ export async function runCdpCleanup({
     sessions,
     deleted: [],
     failed: [],
+    gone: [],
     skipped: sessions.flatMap((s) => s.skipped),
     wouldDelete: sessions.flatMap((s) => s.wouldDelete),
     bulk: { tabsOpened: 0, navigations: 0, deletes: 0 },
@@ -808,10 +944,12 @@ export async function runCdpCleanup({
       });
       session.deleted = result.deleted;
       session.failed = result.failed;
+      session.gone = result.gone || [];
       session.skipped = result.skipped;
       session.wouldDelete = [];
       aggregate.deleted.push(...result.deleted);
       aggregate.failed.push(...result.failed);
+      aggregate.gone.push(...(result.gone || []));
       aggregate.skipped.push(...result.skipped);
       if (result.status === "partial") aggregate.status = "partial";
       // Longer pause between batches (requirements §三.5): close the

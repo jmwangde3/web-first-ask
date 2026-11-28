@@ -178,15 +178,18 @@ Commands:
                  with an integrity self-check; a truncated answer is
                  refused, nothing is written. Never writes into a repo.
   wfa cdp cleanup [--provider <chatgpt|gemini|claude>] [--conversation-id <id>]
-                 [--run-id <id>] [--all] [--keep-unfinished] [--keep-named] [--dry-run] [--json]
+                 [--run-id <id>] [--all] [--url <url>] [--keep-unfinished] [--keep-named] [--dry-run] [--json]
                  Delete only the conversations this tool created (F7);
                  pre-existing conversations are never touched, and a
                  second run deletes nothing. --dry-run lists what would
-                 be deleted without opening a browser. Bulk mode (D11)
-                 uses ONE provider tab for the whole sweep, navigates it
-                 to each conversation in turn, waits a randomized 4–6 s
-                 between deletes and 10–20 s between batches. No automatic
-                 cleanup exists: this explicit command is the only trigger.
+                 be deleted without opening a browser. --url (R31) deletes
+                 exactly one conversation by URL — the one-off sessions
+                 the store never sees — and rejects any other URL.
+                 Bulk mode (D11) uses ONE provider tab for the whole sweep,
+                 navigates it to each conversation in turn, waits a
+                 randomized 4–6 s between deletes and 10–20 s between
+                 batches. No automatic cleanup exists: this explicit
+                 command is the only trigger.
 
 Options:
   --provider <name>          chatgpt, gemini, or claude
@@ -263,7 +266,10 @@ Options:
                              and never while a sign-in/2FA form is present.
                              Without this flag the tab is never redirected; a
                              manual login is never interrupted.
-  --url <url>                Conversation URL for wfa cdp read
+  --url <url>                Conversation URL for wfa cdp read; with
+                             wfa cdp cleanup, delete exactly this
+                             conversation by URL (R31). Rejects
+                             --conversation-id / --run-id / --all.
   --task-id <id>             Broker turn ID for wfa cdp read
   --wait <seconds>           Read-only observation window (default: 0)
   --no-reopen                Do not open a missing conversation tab
@@ -1580,10 +1586,20 @@ async function handleCleanup(argv, deps = {}) {
   if (runId !== undefined && !runId) {
     throw new WfaError("INVALID_ARGUMENT", "Option --run-id must be a non-empty string.");
   }
+  // R31 defect A: --url names exactly one conversation to delete. It is
+  // a narrowing flag like --conversation-id / --run-id, so it contradicts
+  // them and --all the same way.
+  const url = options.url === undefined ? undefined : String(options.url).trim();
+  if (url !== undefined && !url) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --url must be a non-empty string.");
+  }
   // D11: --all is the explicit bulk scope (the default when nothing
   // narrows it); it contradicts the narrowing flags.
   if (options.all !== undefined && (conversationId !== undefined || runId !== undefined)) {
     throw new WfaError("INVALID_ARGUMENT", "Option --all cannot be combined with --conversation-id or --run-id.");
+  }
+  if (url !== undefined && (conversationId !== undefined || runId !== undefined || options.all !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --url cannot be combined with --conversation-id, --run-id, or --all.");
   }
 
   const cleanupFn = deps.runCdpCleanup || defaultRunCdpCleanup;
@@ -1592,6 +1608,7 @@ async function handleCleanup(argv, deps = {}) {
     ...(provider !== undefined ? { provider } : {}),
     ...(conversationId !== undefined ? { conversationId } : {}),
     ...(runId !== undefined ? { runId } : {}),
+    ...(url !== undefined ? { url } : {}),
     dryRun: Boolean(options["dry-run"]),
     keepUnfinished: Boolean(options["keep-unfinished"]),
     keepNamed: Boolean(options["keep-named"]),
@@ -1617,6 +1634,12 @@ async function handleCleanup(argv, deps = {}) {
       stdout.write("[cdp] pre-existing conversations are never deleted; re-run without --dry-run to delete these\n");
     }
   } else if (!result.deleted.length && !result.failed.length) {
+    // R31 defect B — gone sessions are reported on stdout (never the
+    // stderr failure lines); "nothing to delete" still holds for this
+    // run, since nothing was actually deleted.
+    for (const gone of result.gone || []) {
+      stdout.write(`[cdp] cleanup: already gone ${gone.conversationUrl} (conversation_gone)\n`);
+    }
     if (result.skipped?.length) {
       for (const kept of result.skipped) {
         stdout.write(`[cdp] cleanup: kept ${kept.conversationUrl} (${kept.reason})\n`);
@@ -1625,13 +1648,16 @@ async function handleCleanup(argv, deps = {}) {
     stdout.write("[cdp] cleanup: nothing created by this tool to delete\n");
   } else {
     for (const url of result.deleted) stdout.write(`[cdp] cleanup: deleted ${url}\n`);
+    for (const gone of result.gone || []) {
+      stdout.write(`[cdp] cleanup: already gone ${gone.conversationUrl} (conversation_gone)\n`);
+    }
     for (const failure of result.failed) {
       stderr.write(`[cdp] cleanup: failed to delete ${failure.conversationUrl}: ${failure.reason}\n`);
     }
     for (const kept of result.skipped || []) {
       stdout.write(`[cdp] cleanup: kept ${kept.conversationUrl} (${kept.reason})\n`);
     }
-    stdout.write(`[cdp] cleanup: deleted ${result.deleted.length}, failed ${result.failed.length}, kept ${result.skipped?.length || 0}\n`);
+    stdout.write(`[cdp] cleanup: deleted ${result.deleted.length}, failed ${result.failed.length}, kept ${result.skipped?.length || 0}, gone ${result.gone?.length || 0}\n`);
   }
 
   return { code: result.status === "partial" ? 1 : 0, result };
