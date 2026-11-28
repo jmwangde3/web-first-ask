@@ -11,7 +11,7 @@ import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import { sleep as defaultSleep } from "../util.js";
 import { readBrokerRecord, isInstanceAlive } from "../broker/lifecycle.js";
-import { ensureBroker, createTurn, waitForTurn, waitForSubmission } from "../broker/client.js";
+import { ensureBroker, createTurn, waitForTurn, waitForSubmission, diagnoseBrokerUnreachable } from "../broker/client.js";
 import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
@@ -357,6 +357,27 @@ const OFF_ORIGIN_SIGNIN_FORM_EXPR = `/* wfa-signin-form-check */(() => {
   return { hasForm: matched.length > 0 || twoFa, matched, twoFa };
 })()`;
 
+// R34/W5 — background 模式 + 已登出快速失败的探针判定。注意登录探针
+// （各 adapter 的 buildLoginProbeJs）本身不返回 `loggedOut` 字段，那是
+// read-state 探针（ask/read 路径）的字段；这里按 provider 从登录探针
+// 实际返回的字段推导"肯定已登出"，宁可漏判（退回原来的轮询至超时）
+// 也不误判：
+// - gemini/claude：signedOut 为真且 signedIn 为假（登出链接出现，同时
+//   无任何已登录标记）。两者同时出现时页面状态不明，不快速失败。
+// - chatgpt：/api/auth/session 正常返回且无用户（apiError 为空），同时
+//   DOM 里没有编辑器。接口报错时无法区分登出与网络/验证页，不快速失败。
+// offOrigin（正在跳转登录页）与已登录一律不触发。
+function isLoginProbeLoggedOut(provider, val) {
+  if (!val || val.loggedIn || val.offOrigin) return false;
+  if (provider === "gemini" || provider === "claude") {
+    return val.signedOut === true && val.signedIn === false;
+  }
+  if (provider === "chatgpt") {
+    return val.user == null && !val.apiError && val.editor === false;
+  }
+  return false;
+}
+
 async function handleLogin(argv, deps) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
@@ -461,6 +482,7 @@ async function handleLogin(argv, deps) {
     const deadline = startTime + timeoutSec * 1000;
 
     let loggedIn = false;
+    let loggedOutFastFail = false; // R34/W5: background 模式 + 肯定已登出
     let finalTitle = "";
     let finalUser = null;
     let offOriginSince = null;
@@ -587,6 +609,13 @@ async function handleLogin(argv, deps) {
               finalUser = val.user ?? null;
               break;
             }
+            // R34/W5: background 模式下窗口被隐藏，人无法手动登录；探针已
+            // 肯定登出时继续轮询只会烧满 900 秒超时，立即失败并指明改用
+            // --mode visible。visible/headless 模式不受影响。
+            if (mode === "background" && !isChallenged && isLoginProbeLoggedOut(provider, val)) {
+              loggedOutFastFail = true;
+              break;
+            }
           }
         }
       } catch (err) {
@@ -594,6 +623,19 @@ async function handleLogin(argv, deps) {
       }
 
       await sleepFn(pollIntervalMs);
+    }
+
+    // R34/W5: background 模式 + 肯定已登出：不烧满超时，直接返回 code 1
+    // 并明说改用 --mode visible 人工登录。与 timeout 路径一致，不发
+    // Browser.close（只关 CDP 连接，见 finally）。
+    if (loggedOutFastFail) {
+      const message = "登录已登出：登录需要可见窗口，请用 --mode visible 人工登录（background 模式无法恢复登录态）";
+      if (options.json) {
+        await writeJson(stdout, { status: "logged_out", provider, title: finalTitle, message });
+      } else {
+        stdout.write(`[cdp] ${message}\n`);
+      }
+      return { code: 1, result: { status: "logged_out", provider, title: finalTitle, message } };
     }
 
     if (loggedIn) {
@@ -937,6 +979,25 @@ async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdo
   return { code: result.status === "completed" ? 0 : 1, result };
 }
 
+// R34/W3: attach the submission diagnosis to a SUBMISSION_NOT_CONFIRMED
+// error that does not already carry one, using the same fields and message
+// shape as the BROKER_UNREACHABLE attachment in src/broker/client.js
+// (submissionState / safeToResend / livePage). Best-effort: a diagnosis
+// failure never masks the original error.
+async function attachSubmissionDiagnosis(error, { home, turnId, lastTurn = null, deps } = {}) {
+  let diag;
+  try {
+    diag = await diagnoseBrokerUnreachable({ home, turnId, lastTurn, deps });
+  } catch {
+    return error;
+  }
+  error.submissionState = diag.submissionState;
+  error.safeToResend = diag.safeToResend;
+  error.livePage = diag.livePage;
+  error.message = `${error.message || String(error)} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  return error;
+}
+
 async function handleAsk(argv, deps) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
@@ -1232,6 +1293,14 @@ async function handleAsk(argv, deps) {
         });
       } catch (error) {
         const code = error?.code || "SUBMISSION_NOT_CONFIRMED";
+        // R34/W3: waitForSubmission normally attaches the diagnosis itself
+        // (src/broker/client.js); only diagnose here when the error arrived
+        // without one — e.g. a bare throw, or the defaulted code above.
+        // Any other code passes through unchanged.
+        if (code === "SUBMISSION_NOT_CONFIRMED" && error !== null && typeof error === "object" &&
+            error.submissionState === undefined) {
+          await attachSubmissionDiagnosis(error, { home, turnId, lastTurn: error.turn ?? null, deps });
+        }
         const message = error?.message || String(error);
         stderr.write(
           `wfa: ${code}: ${message}; inspect with wfa read --task-id ${turnId} before retrying\n`
@@ -1245,6 +1314,10 @@ async function handleAsk(argv, deps) {
         "SUBMISSION_NOT_CONFIRMED",
         `Turn ${turnId} did not expose sendCommittedAt`
       );
+      // R34/W3: waitForSubmission returned a turn without the submission
+      // signal, so diagnose from that turn itself — a queued turn means
+      // nothing was submitted (safe to resend); anything else is not.
+      await attachSubmissionDiagnosis(error, { home, turnId, lastTurn: submittedTurn, deps });
       stderr.write(
         `wfa: ${error.code}: ${error.message}; inspect with wfa read --task-id ${turnId} before retrying\n`
       );

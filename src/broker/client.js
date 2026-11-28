@@ -316,12 +316,69 @@ export async function diagnoseBrokerUnreachable({ home, turnId, lastTurn = null,
   return { submissionState, safeToResend, livePage };
 }
 
+// R34/W6: attach the submission diagnosis to a BROKER_TIMEOUT, using the
+// same fields and message shape as the BROKER_UNREACHABLE attachment in
+// waitForSubmission/waitForTurn (submissionState / safeToResend / livePage,
+// plus turnId). Only called when the caller knows the turn; without a turnId
+// the timeout error is left untouched. Diagnosis is best-effort: a failure
+// here must never mask the original timeout.
+async function attachBrokerTimeoutDiagnosis(error, { home, turnId, deps = {} } = {}) {
+  let diag;
+  try {
+    diag = await diagnoseBrokerUnreachable({ home, turnId, deps });
+  } catch {
+    return error;
+  }
+  error.turnId = turnId;
+  error.submissionState = diag.submissionState;
+  error.safeToResend = diag.safeToResend;
+  error.livePage = diag.livePage;
+  error.message = `BROKER_TIMEOUT: broker did not respond for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  return error;
+}
+
+// R34/W3: attach the submission diagnosis to a SUBMISSION_NOT_CONFIRMED
+// error, using the same fields and message shape as the BROKER_UNREACHABLE
+// attachment in waitForSubmission/waitForTurn and W6's BROKER_TIMEOUT
+// attach above (submissionState / safeToResend / livePage, plus the
+// turnId the caller already set). Only called when the caller knows the
+// turn; without a turnId the error is left untouched. Diagnosis is
+// best-effort: a failure here must never mask the original error.
+async function attachSubmissionNotConfirmedDiagnosis(error, { home, turnId, lastTurn = null, deps = {} } = {}) {
+  let diag;
+  try {
+    diag = await diagnoseBrokerUnreachable({ home, turnId, lastTurn, deps });
+  } catch {
+    return error;
+  }
+  error.submissionState = diag.submissionState;
+  error.safeToResend = diag.safeToResend;
+  error.livePage = diag.livePage;
+  error.message = `${error.message} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  return error;
+}
+
 export async function discoverBroker(home) {
   const record = await readBrokerRecord(home);
   return record && await isInstanceAlive(record) ? record : null;
 }
 
-export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000 } = {}) {
+export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000, turnId = null, deps = {} } = {}) {
+  try {
+    return await ensureBrokerRecord({ home, spawnBroker, timeoutMs });
+  } catch (error) {
+    // R34/W6: when the caller knows the turn, a broker-start timeout gets
+    // the same submission diagnosis as BROKER_UNREACHABLE; without a turnId
+    // the error is unchanged. This runs after the inner finally released
+    // the start lock, so diagnosis never holds it.
+    if (error?.code === "BROKER_TIMEOUT" && turnId) {
+      await attachBrokerTimeoutDiagnosis(error, { home, turnId, deps });
+    }
+    throw error;
+  }
+}
+
+async function ensureBrokerRecord({ home, spawnBroker, timeoutMs = 30000 } = {}) {
   if (typeof spawnBroker !== "function" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw coded("INVALID_ARGUMENT");
   }
@@ -375,7 +432,7 @@ export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000 } = {}
   throw coded("BROKER_TIMEOUT");
 }
 
-export async function request(record, method, route, body) {
+export async function request(record, method, route, body, options = {}) {
   if (!record || record.host !== "127.0.0.1" || !Number.isInteger(record.port) ||
       record.port < 1 || record.port > 65535 || typeof record.token !== "string" ||
       typeof route !== "string" || !route.startsWith("/") || route.startsWith("//")) {
@@ -393,7 +450,15 @@ export async function request(record, method, route, body) {
     return { status: response.status, json };
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
-      throw coded("BROKER_TIMEOUT", error);
+      const timeoutError = coded("BROKER_TIMEOUT", error);
+      // R34/W6: when the caller knows the turn, attach the submission
+      // diagnosis (same fields as the BROKER_UNREACHABLE attachment);
+      // without a turnId the error shape is unchanged.
+      const { home, turnId, deps } = options || {};
+      if (turnId) {
+        await attachBrokerTimeoutDiagnosis(timeoutError, { home, turnId, deps });
+      }
+      throw timeoutError;
     }
     throw coded("BROKER_UNREACHABLE", error);
   }
@@ -473,6 +538,16 @@ export async function waitForSubmission({
               `Turn ${turnId} ended with state=${turn.state} before sendCommittedAt was recorded`;
             error.turnId = turnId;
             error.turn = turn;
+            // R34/W3: the turn ended before the submission was confirmed,
+            // so the caller needs the diagnosis on the error itself to tell
+            // whether a retry is safe (committed / uncertain → do not
+            // resend; not_submitted → safe) without a separate read.
+            await attachSubmissionNotConfirmedDiagnosis(error, {
+              home: effectiveHome,
+              turnId,
+              lastTurn: turn,
+              deps,
+            });
             throw error;
           }
         }

@@ -125,6 +125,14 @@ async function parseBody(req) {
   }
 }
 
+// R34/W8: a running turn restored from disk never re-enters the scheduler,
+// so one whose record has not been updated for longer than this is dead,
+// not in flight — startBroker sweeps it to stalled (see the restore loop
+// below). One hour: long enough to cover a slow provider turn plus a
+// broker restart, short enough that the 49 long-stuck running records in
+// the 2026-11-28 user report do not sit for days.
+export const RECOVERED_RUNNING_STALE_MS = 60 * 60 * 1000;
+
 export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 60000,
   idleGraceMs = 5000,
   maxPerProvider = DEFAULT_MAX_PER_PROVIDER, maxTotal = DEFAULT_MAX_TOTAL,
@@ -532,7 +540,30 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
 
     for (const record of persistedTurns) {
       if (!record?.turnId || !TURN_STATES.includes(record.state)) continue;
-      turns.set(record.turnId, restoreTurnFromStore(record, startedAt));
+      const restored = restoreTurnFromStore(record, startedAt);
+      turns.set(record.turnId, restored);
+      // R34/W8: sweep stale recovered running turns to stalled. running ->
+      // stalled is a legal edge in turns.js; the change is persisted via
+      // persistTurnSnapshot (recordTurn rewrites the record with a fresh
+      // updatedAt), so the next restart sees the terminal state. Only
+      // recovered running turns older than RECOVERED_RUNNING_STALE_MS are
+      // swept — other states and fresh running turns are untouched, and an
+      // unparseable updatedAt fails closed (kept running). pruneTurns is
+      // deliberately not touched: its 7-day / 500-record deletion still
+      // applies afterwards, now to a stalled record instead of a running one.
+      if (record.state === "running") {
+        const updatedAtMs = Date.parse(record.updatedAt ?? "");
+        if (Number.isFinite(updatedAtMs) &&
+            Date.now() - updatedAtMs > RECOVERED_RUNNING_STALE_MS) {
+          const stalled = transition(restored, "stalled", {
+            finishedAt: new Date().toISOString(),
+            reason: "recovered_running_stale",
+          });
+          turns.set(record.turnId, stalled);
+          log("turn_recovered_stale", { turnId: record.turnId });
+          await persistTurnSnapshot(stalled);
+        }
+      }
     }
 
     const persistedResults = await resultStore.readResults(home).catch((error) => {

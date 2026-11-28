@@ -755,6 +755,58 @@ ${assistantSiblingFallbackJs("answerBody")}
 // 不增长, 旧行被卸载) 会被误读为无增长 — 但 R31/R32 的累计计数
 // (19→21) 证明当前观测到的形状是追加不是回收; 若未来真机出现计数
 // 不变但内容变化, 再以窗口位置作信号.
+// R34 — scrollTop 从不增大: 容器找错了, 不是滚动没发生.
+//
+// R33 真机证据 (目标 f204b5b, REPORT-93b5ea2c.md §7): 删除失败
+// diagnostics.scroll = { scrollerFound: true } —— 没有 scrolledSteps、
+// 没有 linksSeen、没有 noGrowthAfterSettle. 第 4 项 fan-out3 的 ChatGPT
+// 侧清理失败同型 (刚创建、理应首屏的会话, 同样只有 scrollerFound).
+// R32 是 scrolledSteps: 5, R33 是 0 — 但 R32 的计数是无条件计次
+// (setter 尝试即计次, 见 6861ae5^ 的 scrollSidebarForLink), 证明不了
+// 滚动真的动过; R30/R31 根本没有滚动诊断. 所以 R33 不是回归: R33 的
+// "只计有效滚动"只是第一次真正测量了滚动移动, 揭示了它从不动.
+// Mock 对照实验 (本机, /tmp/r34-experiment.mjs, 改动前跑的; 探针
+// buildDeleteButtonRectJs, 500 ms 等待, 快调 cap 3 / 节流 100 ms /
+// grace 0 / settle 100 ms):
+//  - A overflow:visible 包装元素 (sh>ch) 在真正滚动容器之下: 复现真机
+//    签名一字不差. 当前 findSidebarScrollContainer 只查 sh>ch, 不查
+//    overflow — overflow:visible 的元素内容溢出时同样 sh>ch, 但设置
+//    scrollTop 对它完全无效 (读回仍是 0). 这正是真机症状.
+//  - B 真正滚动容器已在最大 scrollTop (复用标签情形): 同样复现签名 —
+//    setter 被钳制到同一值, 不产生滚动事件, 也不触发加载器.
+//  - C 第一个 /c/ 链接在主内容区、主内容容器已到底: 同样复现签名.
+//  - D 对照 (正确滚动容器、目标在第 2 批): 当前代码成功 — 实验台有效.
+//  - F parentElement 链断开时 (如 shadow 边界): 当前代码
+//    scrollerFound:false, 根本不看 document.scrollingElement.
+// 结论 (a) 是: 找到的容器可能是错的元素 — sh>ch 不等于可滚,
+// overflow:visible 的包装元素会冒充滚动容器; (b) setter 在真机上对
+// 这类元素不生效 (读回仍是 0), 不是页面重置它; (c) R33 的增大检查
+// 本身没有 bug (同一 container 变量读/写、前后比较顺序正确), 它正确
+// 地报告了零移动; (d) fan-out3 不是滚动问题: 诊断里没有
+// targetSeenDuringScroll, 即刚创建会话的链接在整个 10 s 等待里从未
+// 进入 DOM — 时序/列表新鲜度问题 (会话刚创建、侧边栏列表尚未包含
+// 它), 本轮不修, 下次验证观察 targetSeenDuringScroll 有无 + 一分钟
+// 后重试是否成功; (e) 不是回归 (见上).
+// 修法 (只改本片段, 三处调用共用):
+//  - 只接受真正可滚的祖先: sh>ch 且计算样式 overflow-y 不是 visible /
+//    clip (接受 auto/scroll/hidden; 取不到 overflowY 时按未知处理、
+//    仍按 sh>ch 接受, 保证旧 mock 兼容).
+//  - 锚点取前 3 个 /c/ 链接的祖先逐个试; 某次 setter 没让 scrollTop
+//    增大且不在底部时, 把该容器记入 stuck 列表, 下次查找跳过它、试
+//    下一个候选; 没有候选时试 document.scrollingElement (有 sh>ch
+//    且未 stuck 时才用; mock 里没有它时 guard 住, 不报错).
+//  - 已在底部 (setter 没动但 topBefore >= sh-ch) 时不记 stuck, 记
+//    exhausted (滚回顶部兜底后如实失败, 诊断出 noGrowthAfterSettle),
+//    不无限重试.
+//  - 新诊断 scrollTopStuck: 容器找到、尝试过 setter、scrollTop 从未
+//    增大 (且不在已到底情形) 时为真; 只在有真实值时建键. 未来真机可
+//    区分"容器找到但 scrollTop 从不动" (scrollTopStuck) 与"滚了但
+//    目标没加载" (linksSeen/noGrowthAfterSettle) 与"根本没找到可滚
+//    容器" (scrollerFound:false).
+// 局限: 形状 C (第一个链接在主内容区、主内容容器已到底) 修后仍失败,
+// 只是诊断变诚实 (noGrowthAfterSettle + restoredToTop) — 已到底的容
+// 器不触发换候选, 换候选只在 stuck 时发生; 若真机出现此形, 再考虑
+// "耗尽后试下一个锚点的容器". fan-out3 的时序问题本轮不修 (见 (d)).
 // R32 — 滚动诊断 + 延迟滚回顶部.
 //
 // 诊断: 链接等待失败时, describeSidebarScrollFailure() 把滚动状态快照
@@ -766,6 +818,10 @@ ${assistantSiblingFallbackJs("answerBody")}
 //  - linksSeen (R33): 等待中见到的最大 /c/ 链接数 (滚动发生过才出现);
 //  - noGrowthAfterSettle (R33): 一个完整渲染窗口内链接数与 scrollHeight
 //    都无增长 (耗尽信号, 只有为真时才出现);
+//  - scrollTopStuck (R34): 容器找到、尝试过 setter、scrollTop 从未增大
+//    (且不在已到底情形, 只有为真时才出现) — 容器找到但滚不动的信号,
+//    区别于"滚了但目标没加载" (linksSeen / noGrowthAfterSettle) 与
+//    "根本没找到可滚容器" (scrollerFound: false).
 //  - targetSeenDuringScroll: 某次轮询时目标 href 已在 DOM 里 (即使当
 //    时不可见——可见校验仍由 findSidebarLink 决定, 这里只记"出现过");
 //  - restoredToTop: 滚回顶部执行过才出现; 只有这时才另记
@@ -789,7 +845,7 @@ ${assistantSiblingFallbackJs("answerBody")}
 // 一份文本 — 不要再造副本.
 function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300, restoreSettleMs = 2000 } = {}) {
   return `    // R30 sidebar scroll — begin
-    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false, linksAtLastScroll: null, heightAtLastScroll: 0, exhausted: false, maxLinks: 0 };
+    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false, linksAtLastScroll: null, heightAtLastScroll: 0, exhausted: false, maxLinks: 0, scrollTopStuck: false, stuckContainers: [] };
     const countSidebarLinks = () => {
       try { return [...document.querySelectorAll('a[href^="/c/"]')].length; } catch (e) { return 0; }
     };
@@ -803,18 +859,54 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
       try { if (container.scrollHeight > sidebarScroll.heightAtLastScroll) return true; } catch (e) {}
       return false;
     };
+    // R34: sh > ch alone does not mean scrollable — an overflow:visible
+    // element overflows the same way but setting scrollTop on it does
+    // nothing (read back stays 0), which is exactly the R33 live
+    // symptom. Only accept a container whose computed overflow-y can
+    // actually scroll. When the computed style says nothing about
+    // overflow-y (mock DOMs), treat it as unknown and keep the old
+    // sh > ch acceptance.
+    const isScrollableContainer = (node) => {
+      try {
+        const sh = node.scrollHeight;
+        const ch = node.clientHeight;
+        if (typeof sh !== "number" || typeof ch !== "number" || !(sh > ch)) return false;
+        try {
+          const style = window.getComputedStyle(node);
+          const oy = style && style.overflowY;
+          if (typeof oy === "string" && oy !== "") {
+            if (oy === "visible" || oy === "clip") return false;
+          }
+        } catch (e) {}
+        return true;
+      } catch (e) { return false; }
+    };
     const findSidebarScrollContainer = () => {
       try {
         const links = [...document.querySelectorAll('a[href^="/c/"]')];
-        let anchor = links.length > 0 ? links[0] : null;
-        if (!anchor && typeof document.querySelector === "function") anchor = document.querySelector("nav");
-        let node = anchor;
-        while (node) {
-          const sh = node.scrollHeight;
-          const ch = node.clientHeight;
-          if (typeof sh === "number" && typeof ch === "number" && sh > ch) return node;
-          node = node.parentElement;
+        // R34: do not anchor on the first link only — its ancestors may
+        // be a stuck wrapper or the main-content scroller. Try the
+        // first three links' ancestors in turn, skipping any container
+        // a previous scroll attempt proved stuck.
+        const anchors = links.length > 0 ? links.slice(0, 3) : [];
+        if (anchors.length === 0 && typeof document.querySelector === "function") {
+          const nav = document.querySelector("nav");
+          if (nav) anchors.push(nav);
         }
+        for (const anchor of anchors) {
+          let node = anchor;
+          while (node) {
+            if (isScrollableContainer(node) && sidebarScroll.stuckContainers.indexOf(node) === -1) return node;
+            node = node.parentElement;
+          }
+        }
+        // R34: last resort — a fixed sidebar whose list is driven by
+        // the window scroll. Guarded: mock DOMs have no
+        // scrollingElement, and it must never throw.
+        try {
+          const se = document.scrollingElement;
+          if (se && isScrollableContainer(se) && sidebarScroll.stuckContainers.indexOf(se) === -1) return se;
+        } catch (e) {}
       } catch (e) {}
       return null;
     };
@@ -824,7 +916,13 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         if (Date.now() - sidebarScroll.start < sidebarScroll.graceMs) return;
         if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.throttleMs) return;
         const container = findSidebarScrollContainer();
-        sidebarScroll.containerFound = Boolean(container);
+        // R34: sticky-true once any container was found during this
+        // wait — a later lookup finding nothing (e.g. every candidate
+        // proved stuck) must not rewrite that history to false; but a
+        // wait that never found any container still reports false
+        // (the old R32 signal), not silence.
+        if (container) sidebarScroll.containerFound = true;
+        else if (sidebarScroll.containerFound === null) sidebarScroll.containerFound = false;
         if (!container) return;
         // R33: high-water mark of loaded links (diagnostics only).
         try {
@@ -872,6 +970,25 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
           sidebarScroll.lastScroll = Date.now();
           sidebarScroll.linksAtLastScroll = linksBefore;
           sidebarScroll.heightAtLastScroll = heightBefore;
+        } else {
+          // R34: the setter did not move scrollTop. Two shapes, two
+          // very different meanings — do not conflate them. Already at
+          // the bottom: the container is right, the list is just
+          // exhausted, so mark it exhausted (the restore path above
+          // rolls back to the top and the failure stays honest, with
+          // noGrowthAfterSettle). Anywhere else: the container cannot
+          // scroll at all (it passed the overflow check but the page
+          // resets scrollTop, or it is a stuck wrapper) — record it as
+          // stuck so the next lookup skips it and tries the next
+          // candidate, and raise scrollTopStuck for the diagnostics.
+          let atBottom = false;
+          try { atBottom = topBefore >= container.scrollHeight - container.clientHeight; } catch (e) {}
+          if (atBottom) {
+            sidebarScroll.exhausted = true;
+          } else {
+            if (sidebarScroll.stuckContainers.indexOf(container) === -1) sidebarScroll.stuckContainers.push(container);
+            sidebarScroll.scrollTopStuck = true;
+          }
         }
       } catch (e) {}
     };
@@ -889,6 +1006,12 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
       // keeps its previous shape.
       if (sidebarScroll.scrolls > 0 && sidebarScroll.maxLinks > 0) scroll.linksSeen = sidebarScroll.maxLinks;
       if (sidebarScroll.exhausted) scroll.noGrowthAfterSettle = true;
+      // R34: a container was found and the setter was tried, but
+      // scrollTop never moved (and it was not the at-bottom shape) —
+      // distinct from "scrolled but the target never loaded"
+      // (linksSeen / noGrowthAfterSettle) and from "no scrollable
+      // container at all" (scrollerFound: false).
+      if (sidebarScroll.scrollTopStuck) scroll.scrollTopStuck = true;
       if (sidebarScroll.targetSeen) scroll.targetSeenDuringScroll = true;
       if (sidebarScroll.restored) {
         scroll.restoredToTop = true;

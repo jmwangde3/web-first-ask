@@ -280,9 +280,29 @@ async function doctor(config) {
   // terminal while Chrome is being repaired reads as a hang.
   process.stderr.write("Checking Chrome startup repair and the ask-bridge binary...\n");
   const chrome = await prepareChromeStartup({ apply: true });
-  const result = await checkAskBridge(config);
+  // R34/W7: ask-bridge is legacy-only (`wfa ask`); a missing binary must not
+  // fail the whole doctor run — `wfa cdp` / `wfa broker` never use it. Any
+  // other checkAskBridge failure (e.g. an installed but outdated binary)
+  // still throws, as before.
+  let result = null;
+  let askBridgeWarning = null;
+  try {
+    result = await checkAskBridge(config);
+  } catch (error) {
+    if (error?.code !== "ASK_BRIDGE_NOT_FOUND") throw error;
+    askBridgeWarning = error.message;
+  }
   process.stdout.write(`Node.js: ${process.versions.node} OK\n`);
-  process.stdout.write(`ask-bridge: ${result.version}\nBatch command: available\nData directory: ${getHomeDir()}\n`);
+  if (result) {
+    process.stdout.write(`ask-bridge: ${result.version}\nBatch command: available\n`);
+  } else {
+    process.stdout.write("ask-bridge: not installed (legacy `wfa ask` only; `wfa cdp` does not need it)\n");
+  }
+  process.stdout.write(`Data directory: ${getHomeDir()}\n`);
+  if (askBridgeWarning) {
+    // R34/W7: warn, do not fail — only legacy `wfa ask` needs ask-bridge.
+    process.stdout.write(`Warning: ask-bridge is not installed, so legacy \`wfa ask\` is unavailable. ${askBridgeWarning}\n`);
+  }
   const probe = await probeStoreWrites(getHomeDir());
   const show = (ms) => (ms === null ? "n/a" : `${ms} ms`);
   const slow = (probe.overwriteMs ?? 0) > 2000 || (probe.renameMs ?? 0) > 2000;
