@@ -684,14 +684,22 @@ export function normalizePromptText(str) {
 export function foldEditorLines(str) {
   return String(str ?? "")
     .replace(/\r\n?/g, "\n")
-    .replace(/\n{2,}/g, "\n")
-    .replace(/^\n+|\n+$/g, "");
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/, ""))
+    .filter((line) => line.length > 0)
+    .join("\n");
+}
+
+function normalizeProseMirrorUrlBreaks(str) {
+  // ChatGPT ProseMirror linkifies http(s):// URLs and may insert a line break immediately before a URL chip.
+  return String(str ?? "").replace(/[ \t]*\n+[ \t]*(?=https?:\/\/)/gi, " ");
 }
 
 export function isPromptTextMatch(expected, observed) {
   const a = foldEditorLines(normalizePromptText(expected));
   const b = foldEditorLines(normalizePromptText(observed));
-  return a === b;
+  if (a === b) return true;
+  return normalizeProseMirrorUrlBreaks(a) === normalizeProseMirrorUrlBreaks(b);
 }
 
 export async function typePrompt(cdp, sessionId, adapter, text) {
@@ -757,19 +765,62 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
       return el.innerText || el.textContent || "";
     })()`;
 
-    const readRes = await cdp.send("Runtime.evaluate", {
+    let readRes = await cdp.send("Runtime.evaluate", {
       expression: readBackExpr,
       returnByValue: true,
     }, sessionId);
 
-    const observedText = readRes?.result?.value;
+    let observedText = readRes?.result?.value;
+    if (!isPromptTextMatch(text, observedText)) {
+      // Single read-only settle re-check in case ProseMirror has not finished flushing a large paste.
+      await new Promise((r) => setTimeout(r, 80));
+      readRes = await cdp.send("Runtime.evaluate", {
+        expression: readBackExpr,
+        returnByValue: true,
+      }, sessionId);
+      observedText = readRes?.result?.value;
+    }
+
     if (!isPromptTextMatch(text, observedText)) {
       const normObserved = normalizePromptText(observedText);
       const normExpected = normalizePromptText(text);
-      throw new WfaError(
+      const foldedObserved = foldEditorLines(normObserved);
+      const foldedExpected = foldEditorLines(normExpected);
+      let firstDiffOffset = 0;
+      const minLen = Math.min(foldedObserved.length, foldedExpected.length);
+      while (firstDiffOffset < minLen && foldedObserved[firstDiffOffset] === foldedExpected[firstDiffOffset]) {
+        firstDiffOffset += 1;
+      }
+      // Clear leftover editor text so it does not pollute the next request.
+      const clearExpr = `(() => {
+        const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
+        if (!el) return false;
+        el.focus();
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        const s = getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+        try { document.execCommand("delete", false, null); } catch {}
+        return true;
+      })()`;
+      try {
+        await cdp.send("Runtime.evaluate", { expression: clearExpr, returnByValue: true }, sessionId);
+      } catch {}
+      const err = new WfaError(
         "PROMPT_NOT_TYPED",
-        `Prompt text mismatch in editor for ${adapter.id} (observed length ${normObserved.length}, expected ${normExpected.length})`
+        `Prompt text mismatch in editor for ${adapter.id} (observed length ${normObserved.length}, expected ${normExpected.length}, folded ${foldedObserved.length}/${foldedExpected.length}, diff@${firstDiffOffset})`
       );
+      err.details = {
+        observedLength: normObserved.length,
+        expectedLength: normExpected.length,
+        foldedObservedLength: foldedObserved.length,
+        foldedExpectedLength: foldedExpected.length,
+        firstDiffOffset,
+        expectedSnippet: foldedExpected.slice(Math.max(0, firstDiffOffset - 16), firstDiffOffset + 32),
+        observedSnippet: foldedObserved.slice(Math.max(0, firstDiffOffset - 16), firstDiffOffset + 32),
+      };
+      throw err;
     }
 
     return { typedChars: text.length, replacedChars };

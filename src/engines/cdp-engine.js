@@ -559,7 +559,7 @@ export async function runCdpTurn({
           status: "needs_human",
           text: "",
           reason: "login_required",
-          evidence: { title: initialState.title || "", adapter: adapter.id, loggedOut: true },
+          evidence: { title: initialState.title || "", adapter: adapter.id, loggedOut: true, nextStep: `wfa cdp login --provider ${adapter.id} --mode visible` },
           conversationUrl,
           browser: {
             pid: recovery.chrome?.pid ?? null,

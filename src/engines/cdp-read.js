@@ -348,7 +348,7 @@ export async function readConversation({
       });
       const unreachable = coded(
         "BROKER_UNREACHABLE",
-        `Persisted turn ${taskId} exists, but its broker is not running (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+        `Persisted turn ${taskId} exists, but its broker is not running (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})${persistedTurnRecord?.conversationUrl ? `; verify read-only via: wfa cdp read --url "${persistedTurnRecord.conversationUrl}" --provider ${persistedTurnRecord.provider}` : ""}`
       );
       unreachable.turnId = taskId;
       unreachable.submissionState = diag.submissionState;

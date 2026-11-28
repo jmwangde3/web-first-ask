@@ -129,6 +129,13 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   const resultStore = deps?.resultStore || defaultResultStore;
   const requestStore = deps?.requestStore || defaultRequestStore;
   const turnStore = deps?.turnStore || defaultTurnStore;
+  if (typeof turnStore.reconcileStaleActiveTurns === "function") {
+    const orphans = typeof journal.listOrphans === "function"
+      ? await journal.listOrphans(home).catch(() => [])
+      : [];
+    const excludeTurnIds = new Set(orphans.map((o) => o?.turnId).filter(Boolean));
+    await turnStore.reconcileStaleActiveTurns(home, { excludeTurnIds }).catch(() => {});
+  }
   const instanceId = lock.instanceId;
   const token = randomUUID();
   const startedAt = new Date().toISOString();

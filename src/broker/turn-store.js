@@ -204,3 +204,24 @@ export async function pruneTurns(home, {
     return 0;
   }
 }
+
+export async function reconcileStaleActiveTurns(home, { excludeTurnIds = null } = {}) {
+  const records = await readTurns(home).catch(() => []);
+  const now = new Date().toISOString();
+  let reconciled = 0;
+  for (const rec of records) {
+    if (rec.state !== "running" && rec.state !== "queued") continue;
+    if (excludeTurnIds && excludeTurnIds.has(rec.turnId)) continue;
+    const nextState = rec.state === "running" ? "stalled" : "failed";
+    try {
+      await recordTurn(home, {
+        ...rec,
+        state: nextState,
+        reason: rec.reason || "broker_terminated",
+        finishedAt: rec.finishedAt || now,
+      });
+      reconciled += 1;
+    } catch {}
+  }
+  return reconciled;
+}

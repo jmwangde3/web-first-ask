@@ -263,14 +263,11 @@ async function doctor(config) {
   const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
   const supported = (nodeMajor === 20 && nodeMinor >= 19)
     || (nodeMajor === 22 && nodeMinor >= 12) || nodeMajor >= 23;
-  if (!supported) throw new WfaError("NODE_VERSION", `ask-bridge requires Node.js ^20.19.0, ^22.12.0 or >=23.0.0; found ${process.versions.node}.`);
-  // Say what is being checked before the two slow external probes run: an empty
-  // terminal while Chrome is being repaired reads as a hang.
-  process.stderr.write("Checking Chrome startup repair and the ask-bridge binary...\n");
+  if (!supported) throw new WfaError("NODE_VERSION", `wfa requires Node.js ^20.19.0, ^22.12.0 or >=23.0.0; found ${process.versions.node}.`);
+  process.stderr.write("Checking Chrome startup repair and local store...\n");
   const chrome = await prepareChromeStartup({ apply: true });
-  const result = await checkAskBridge(config);
   process.stdout.write(`Node.js: ${process.versions.node} OK\n`);
-  process.stdout.write(`ask-bridge: ${result.version}\nBatch command: available\nData directory: ${getHomeDir()}\n`);
+  process.stdout.write(`Engine: native CDP (ask-bridge not required)\nData directory: ${getHomeDir()}\n`);
   const probe = await probeStoreWrites(getHomeDir());
   const show = (ms) => (ms === null ? "n/a" : `${ms} ms`);
   const slow = (probe.overwriteMs ?? 0) > 2000 || (probe.renameMs ?? 0) > 2000;

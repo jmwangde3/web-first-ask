@@ -316,7 +316,12 @@ export async function diagnoseBrokerUnreachable({ home, turnId, lastTurn = null,
 
 export async function discoverBroker(home) {
   const record = await readBrokerRecord(home);
-  return record && await isInstanceAlive(record) ? record : null;
+  if (!record) return null;
+  if (await isInstanceAlive(record)) return record;
+  if (record.pid && !pidAlive(record.pid)) {
+    await clearBrokerRecord(home, record.instanceId).catch(() => {});
+  }
+  return null;
 }
 
 export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000 } = {}) {
