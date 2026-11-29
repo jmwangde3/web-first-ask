@@ -365,9 +365,17 @@ export async function readConversation({
       if (!hasTaskId || !bound) return null;
       let probeCdp = null;
       try {
+        // R38/item 1: this probe is read-only — it checks whether the bound
+        // tab of a broker-down turn is gone. It must never launch a browser
+        // to answer that: recoverBrowser used to SAFE_START a real Chrome
+        // here (detached, never terminated), which held the temp profile's
+        // lockfile open and broke the restart test's cleanup with EBUSY on
+        // Windows. allowLaunch:false makes the probe return null (unprovable)
+        // when no browser is already running, keeping BROKER_UNREACHABLE.
         const recovery = await recoverFn({
           home: effectiveHome,
           mode,
+          allowLaunch: false,
           ...(deps.chromePath ? { chromePath: deps.chromePath } : {}),
           probes: deps.probes,
         });

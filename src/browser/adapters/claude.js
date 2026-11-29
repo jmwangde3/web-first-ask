@@ -407,11 +407,20 @@ export function buildReadStateJs() {
 })()`;
 }
 
-// UNVERIFIED delete flow, mirroring the ChatGPT/Gemini shape: target-URL
-// binding, sidebar entry -> actions menu -> Delete item -> confirm dialog
-// -> route/sidebar verification. Every hook (sidebar href prefix /chat/,
-// menu button label, dialog text) is a placeholder until checked live;
-// a wrong hook fails closed with a distinct reason and deletes nothing.
+// Delete flow, mirroring the ChatGPT/Gemini shape: target-URL binding,
+// sidebar entry -> actions menu -> Delete item -> confirm dialog ->
+// route/sidebar verification. A wrong hook fails closed with a distinct
+// reason and deletes nothing. R38/item 4 — verified live 2026-11-29
+// (claude-delete-dom-probe, session 16d42aeb, sidebar title "Reply with
+// exact text"): menu button aria-label "<title> 的更多选项" (1st
+// ancestor of the link, visible before hover); delete item DIV
+// role=menuitem, text "删除\nD"; confirm dialog class cds-dialog-regions,
+// text "删除 1 个会话？这 1 个会话将被永久删除。此操作无法撤销。",
+// buttons "取消" / "删除" (no aria-labels). The sidebar href prefix
+// /chat/ and the menu container shape ([role="menu"] fallback to
+// document-wide [role="menuitem"]) are still UNVERIFIED — the capture
+// states the menu DIV class (group/menu-popup) but not its role, and the
+// delete item is found via the fallback in the mock.
 export function buildDeleteConversationJs(targetUrl) {
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -453,7 +462,13 @@ export function buildDeleteConversationJs(targetUrl) {
       let node = link.parentElement;
       for (let depth = 0; depth < 6 && node; depth += 1) {
         if (node.tagName === "NAV" || node.tagName === "BODY") break;
-        const btns = [...node.querySelectorAll('button[aria-label*="actions"], button[aria-label*="操作"], button[aria-label*="More"]')].filter(isVisible);
+        // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
+        // menu button's aria-label is "<session title> 的更多选项"
+        // (three-dot icon, 1st ancestor of the link, visible before
+        // hover). "更多选项" contains none of "actions" / "操作" /
+        // "More", so the old selector matched nothing live. The EN
+        // variants are kept for an English UI.
+        const btns = [...node.querySelectorAll('button[aria-label*="actions"], button[aria-label*="操作"], button[aria-label*="More"], button[aria-label*="更多选项"]')].filter(isVisible);
         if (btns.length === 1) return btns[0];
         if (btns.length > 1) return null;
         node = node.parentElement;
@@ -480,9 +495,16 @@ export function buildDeleteConversationJs(targetUrl) {
     deleteItem.click();
     const confirmBtn = await waitFor(() => {
       const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [role="dialog"]')].filter(isVisible);
+      // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
+      // confirm dialog says "删除 1 个会话？这 1 个会话将被永久删除。
+      // 此操作无法撤销。" with "取消" / "删除" buttons (no aria-labels).
+      // None of "Delete chat" / "删除聊天" / "Delete conversation"
+      // appears, so the old finder failed with
+      // confirm_button_not_found. Accept the live wording too; the
+      // confirm-button text "删除" already matches the button list.
       const dlg = dialogs.find((d) => {
         const text = String(d.innerText || "");
-        return text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("Delete conversation") !== -1;
+        return text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("Delete conversation") !== -1 || text.indexOf("删除 1 个会话") !== -1 || text.indexOf("永久删除") !== -1;
       });
       if (!dlg) return null;
       const btns = [...dlg.querySelectorAll("button")].filter(isVisible);

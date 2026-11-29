@@ -355,7 +355,18 @@ const attachmentNameMatchJs = `
     const i = b.lastIndexOf(".");
     return i > 0 ? b.slice(i + 1) : "";
   };
-  const nameMatches = (t, b) => {
+  // R38/item 3 — dedup suffix (live 2026-11-29, six-file turn
+  // 6b0bd8f5, ChatGPT rendering; kept in sync with chatgpt.js):
+  // a multi-file attachment renders with "(n)" before the extension
+  // ("cdp-cli(1).js" for "cdp-cli.js"); the exact name occurs zero
+  // times in innerText/outerHTML, so exact matching can never match.
+  // Strip every "(n)" and try again — deliberately NOT limited to the
+  // pre-extension position (a suffix-only strip is a no-op: the old
+  // stem branch already matches "X(n).ext" for base "X.ext"). The raw
+  // text is always tried first, so a file genuinely named
+  // "report (1).pdf" still matches exactly.
+  const dedupOf = (t) => String(t).replace(/\\(\\d+\\)/g, "");
+  const matchName = (t, b) => {
     if (t.includes(b)) return true;
     const stem = stemOf(b);
     const ext = extOf(b);
@@ -384,6 +395,11 @@ const attachmentNameMatchJs = `
       if (stem.startsWith(pre) && stem.endsWith(post)) return true;
     }
     return false;
+  };
+  const nameMatches = (t, b) => {
+    if (matchName(t, b)) return true;
+    const deduped = dedupOf(t);
+    return deduped !== t && matchName(deduped, b);
   };
 `;
 

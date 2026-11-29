@@ -305,6 +305,7 @@ test("R32 probe: target never appears — failure carries scroll diagnostics and
       scrolledSteps: 1,
       scrollerFound: true,
       linksSeen: 20,
+      linksAtLastScroll: 20,
       noGrowthAfterSettle: true,
       restoredToTop: true,
       targetVisibleAfterRestore: false,
@@ -380,6 +381,7 @@ test("R32 probe: restore does not fire before its settle window", async () => {
       scrolledSteps: 1,
       scrollerFound: true,
       linksSeen: 20,
+      linksAtLastScroll: 20,
     });
     assert.equal(nav.scrollTopValues.includes(0), false);
   } finally {

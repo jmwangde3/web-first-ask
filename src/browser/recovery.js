@@ -189,9 +189,15 @@ export async function recoverBrowser(options = {}) {
   }
   const {
     home = getHomeDir(), hasUncollectedWork, mode = "headless", chromePath, probes = {},
+    // R38/item 1: a read-only probe (the bound-tab check in cdp-read.js)
+    // must never start — or kill — a browser to answer its question. When
+    // false, recovery only ADOPTs a browser that is already running; any
+    // other decision returns with chrome: null instead of launching one.
+    allowLaunch = true,
   } = options;
   if (typeof home !== "string" || !home || !["headless", "headful", "background", "visible"].includes(mode) ||
       (chromePath != null && typeof chromePath !== "string") ||
+      (allowLaunch != null && typeof allowLaunch !== "boolean") ||
       !probes || typeof probes !== "object" || Array.isArray(probes)) {
     throw invalidArgument("Invalid browser recovery arguments");
   }
@@ -215,6 +221,16 @@ export async function recoverBrowser(options = {}) {
     });
     evidence = decision.evidence;
     if (decision.action === "RECOVERY_REQUIRED") return required(decision.reason);
+
+    // R38/item 1: a no-launch caller only ever adopts a running browser.
+    // Any other decision means there is no browser to adopt — report that
+    // instead of killing a stale Chrome or launching a new one, neither of
+    // which a read-only probe may do. The caller checks chrome?.port, so a
+    // null chrome is the whole signal.
+    if (allowLaunch === false && decision.action !== "ADOPT") {
+      return { action: decision.action, reason: "browser_not_running",
+        evidence, paths, chrome: null };
+    }
 
     const broker = {
       brokerPid: process.pid, brokerInstanceId: randomUUID(), brokerStartedAt: new Date().toISOString(),

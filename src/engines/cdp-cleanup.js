@@ -202,12 +202,26 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // failures the same way as the settle diagnostics, so a
       // delete_menu_not_opened failure finally carries the scroll fields
       // the r34 verification was missing (it had none at all).
+      // R38 — the snapshot also rides nested under diagnostics.scroll
+      // on the link-wait / button-not-found failure returns (the
+      // adapter attaches it there, not top-level). A settle probe that
+      // scrolled to load the target and then failed its short wait
+      // (the r37 live shape: the 1200 ms render lands after the
+      // probe's 500 ms wait) must still have its scroll survive into
+      // the success diagnostics when phase 1 later finds the link
+      // without scrolling — the old top-level-only read dropped it.
+      // The nested read only fires when there is no top-level scroll,
+      // so a fresh top-level snapshot always wins.
       let deleteScroll = null;
       let buttonScrolledIntoView = false;
       const captureDeleteScroll = (value) => {
         if (!value || typeof value !== "object") return;
         if (value.scroll && typeof value.scroll === "object" && Object.keys(value.scroll).length) {
           deleteScroll = value.scroll;
+        } else if (value.diagnostics && typeof value.diagnostics === "object"
+          && value.diagnostics.scroll && typeof value.diagnostics.scroll === "object"
+          && Object.keys(value.diagnostics.scroll).length) {
+          deleteScroll = value.diagnostics.scroll;
         }
         if (value.scrolledIntoView === true) buttonScrolledIntoView = true;
       };
@@ -312,7 +326,18 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
         if (!legacyScript) return { success: false, reason: "adapter_delete_not_supported" };
         const value = await evalJs(legacyScript);
         stats.deletes += 1;
-        return value?.success ? { success: true } : failResult(value);
+        // R38: the legacy evaluate's lookup may have scrolled to find
+        // the link — capture its scroll story the same way the
+        // two-phase path does, and carry it on success (the old code
+        // returned a bare { success: true } and dropped it). A legacy
+        // failure already flows through failResult, which merges the
+        // value's own diagnostics plus the captured scroll.
+        captureDeleteScroll(value);
+        if (value?.success) {
+          const scroll = scrollDiagnostics();
+          return { success: true, ...(Object.keys(scroll).length ? { diagnostics: scroll } : {}) };
+        }
+        return failResult(value);
       };
       if (hasTwoPhase && typeof driver?.dispatchTrustedClick === "function") {
         // R22 item 1 — settle wait: the delete runs right after

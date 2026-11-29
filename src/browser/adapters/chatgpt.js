@@ -135,7 +135,25 @@ const attachmentNameMatchJs = `
     const i = b.lastIndexOf(".");
     return i > 0 ? b.slice(i + 1) : "";
   };
-  const nameMatches = (t, b) => {
+  // R38/item 3 — dedup suffix (live 2026-11-29, six-file turn
+  // 6b0bd8f5): ChatGPT renders each multi-file attachment with "(n)"
+  // before the extension ("cdp-cli(1).js" for "cdp-cli.js"); the exact
+  // name occurs zero times in innerText/outerHTML, so exact matching
+  // can never match. Strip every "(n)" and try again. The strip is
+  // deliberately NOT limited to the pre-extension position: a
+  // suffix-only strip is a no-op (the old stem branch already matches
+  // "X(n).ext" for base "X.ext" — the stem is contiguous), so only the
+  // broad strip changes behaviour, repairing a "(n)" that splits the
+  // stem. The raw text is always tried first, so a file genuinely
+  // named "report (1).pdf" still matches exactly, and a bare rendering
+  // never matches a genuine "(1)" base. Honest caveat: the old stem
+  // branch already matches the live suffix rendering, so the live
+  // matched=false is not fully explained by the matcher — the turn
+  // text at verify time most likely lacked the names (resource cards
+  // render into the turn after the 10 s poll); r39 must capture
+  // turnTextPreview to settle it.
+  const dedupOf = (t) => String(t).replace(/\\(\\d+\\)/g, "");
+  const matchName = (t, b) => {
     if (t.includes(b)) return true;
     const stem = stemOf(b);
     const ext = extOf(b);
@@ -164,6 +182,11 @@ const attachmentNameMatchJs = `
       if (stem.startsWith(pre) && stem.endsWith(post)) return true;
     }
     return false;
+  };
+  const nameMatches = (t, b) => {
+    if (matchName(t, b)) return true;
+    const deduped = dedupOf(t);
+    return deduped !== t && matchName(deduped, b);
   };
 `;
 
@@ -1054,10 +1077,14 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
         }
       } catch (e) {}
     };
-    // R32: failure-time snapshot of the scroll state, for the link
-    // wait's current_session_link_not_found return (see the callers).
-    // Only real values mint keys (r18/r21 rule); null means "no scroll
-    // signal at all" and the caller omits diagnostics entirely.
+    // R32: snapshot of the scroll state, for the link wait's
+    // current_session_link_not_found return and for the phase-1 /
+    // probe success returns (see the callers). R38: also attached to
+    // session_menu_button_not_found and to the legacy success return,
+    // so a lookup that scrolled to find the link is visible on every
+    // outcome, not only on a link-wait failure. Only real values mint
+    // keys (r18/r21 rule); null means "no scroll signal at all" and
+    // the caller omits diagnostics entirely.
     // findSidebarLink / beforePath are the caller's own bindings in the
     // same evaluate scope (head fragment / legacy inline head).
     const describeSidebarScrollFailure = () => {
@@ -1067,6 +1094,10 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
       // R33: only when scrolling actually happened — a no-scroll failure
       // keeps its previous shape.
       if (sidebarScroll.scrolls > 0 && sidebarScroll.maxLinks > 0) scroll.linksSeen = sidebarScroll.maxLinks;
+      // R38: how many links were loaded at the last effective scroll —
+      // the loading position, as opposed to linksSeen (the high-water
+      // mark). Only when a scroll actually moved scrollTop.
+      if (sidebarScroll.linksAtLastScroll !== null) scroll.linksAtLastScroll = sidebarScroll.linksAtLastScroll;
       if (sidebarScroll.exhausted) scroll.noGrowthAfterSettle = true;
       // R34: a container was found and the setter was tried, but
       // scrollTop never moved (and it was not the at-bottom shape) —
@@ -1303,7 +1334,14 @@ function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs =
         }
       } catch (e) {}
     }
-    if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
+    // R38: the lookup may have scrolled to find the link — a
+    // button-not-found failure after a scrolled lookup carries the
+    // scroll snapshot, like the link-not-found return above. Only
+    // when there is a real scroll signal; no signal, no key.
+    if (!menuBtn) {
+      const scrollDiagnostics = describeSidebarScrollFailure();
+      return { success: false, reason: "session_menu_button_not_found", ...(scrollDiagnostics ? { diagnostics: scrollDiagnostics } : {}) };
+    }
 `;
 }
 
@@ -2034,7 +2072,12 @@ ${deleteSidebarScrollJs()}
       }
       return null;
     }, 4000);
-    if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
+    // R38: same scroll snapshot as the two-phase body above — a
+    // button-not-found failure after a scrolled lookup carries it.
+    if (!menuBtn) {
+      const scrollDiagnostics = describeSidebarScrollFailure();
+      return { success: false, reason: "session_menu_button_not_found", ...(scrollDiagnostics ? { diagnostics: scrollDiagnostics } : {}) };
+    }
   // Stamp the menus already visible BEFORE the click with a per-run
   // token (R20 item 2): a menu that was open before the click cannot be
   // the one this click opened — it is a stale menu (e.g. another
@@ -2181,7 +2224,12 @@ ${deleteSidebarScrollJs()}
       return null;
     }, 8000);
     if (!verified) return { success: false, reason: "delete_unverified" };
-    return { success: true, verified };
+    // R38: the lookup may have scrolled to find the link — a legacy
+    // success carries the scroll snapshot, like the phase-1 success
+    // return. (No scrolledIntoView here: the legacy path never runs
+    // the scrollIntoView block, it clicks synthetically.)
+    const scrollSnapshot = describeSidebarScrollFailure();
+    return { success: true, verified, ...(scrollSnapshot ? { scroll: scrollSnapshot.scroll } : {}) };
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
   }
