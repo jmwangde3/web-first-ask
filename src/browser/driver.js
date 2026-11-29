@@ -1440,8 +1440,12 @@ export async function removeLeftoverAttachmentChips(cdp, sessionId, adapter, fil
 }
 
 // D3 提交后确认（2026-11-26 真机复现）：prompt 发出后，在会话里按文件名
-// 复核附件是否仍在——最新一条 user turn 必须包含每个文件名，且 userTurns
-// 必须超过提交前基线（否则拿到的可能是旧 turn）。确认失败返回
+// 复核附件是否仍在——提交前基线之后的新 turn 里，资源卡与文本合起来必须
+// 包含每个文件名（R41/item 1：只看最新 turn 是错的——R40 真机里卡片在
+// turn 0、提示词在 turn 1，最新 turn 只有 42 字；确认查全部新 turn 的
+// 并集，证据里带每 turn 的卡片数 turnCardCounts 与单 turn 匹配的
+// matchedTurnIndex），且 userTurns 必须超过提交前基线（否则拿到的可能
+// 是旧 turn）。确认失败返回
 // { confirmed: false, reason }，绝不抛错：prompt 已提交，调用方要的是
 // 一条明确的失败记录，而不是一次异常。adapter 没有
 // buildAttachmentPostSubmitVerifyJs 时返回 { confirmed: null, supported:
@@ -1452,9 +1456,11 @@ export async function removeLeftoverAttachmentChips(cdp, sessionId, adapter, fil
 // 失败不进入 completion 轮询——CLI 绝不能在已提交的无附件 prompt 上
 // 静默等满超时。R40/item 1b：卡片本身可能晚于 30s 出现（R39 真机：30s
 // 末 resourceCards=[]、turnTextLength=112，数分钟后 6 张卡片都在 DOM
-// 里），所以基准预算之后、turn 已渲染且卡片仍缺失时，进入卡片等待
+// 里），所以基准预算之后、有新 turn 已渲染且卡片仍缺失时，进入卡片等待
 // （cardWaitTimeoutMs，自轮询起），等的是卡片本身而不是 turn 文本稳
 // 定；卡片齐全但不匹配仍在 30s 失败（匹配器结论，等再久也不变）。
+// R41/item 1：卡片数按全部新 turn 的并集算——卡片在哪个 turn 里出现
+// 都算出现，resource_cards_not_rendered 只在全部新 turn 都没卡片时才报。
 // 默认不延长（cardWaitTimeoutMs 缺省等于 timeoutMs），延长是调用方
 // 的策略：生产调用（cdp-engine）传 120000。卡片出现时间线
 // （cardsFirstSeenAtMs / cardsTimeline）随成功与失败一并返回，供下一
@@ -1585,6 +1591,12 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
         lastChangeAtMs,
         pollMs: now() - pollStart,
         candidateTurnTexts: diag.candidateTurnTexts ?? null,
+        // R41/item 1 — per-turn card counts + the turn that matched on
+        // its own, so the next round can tell which turn carried the
+        // cards (the R40 live shape: all 6 in turn 0, prompt alone in
+        // turn 1).
+        turnCardCounts: diag.turnCardCounts ?? null,
+        matchedTurnIndex: diag.matchedTurnIndex ?? null,
       };
     }
     // Past the base budget, stop unless the turn is rendered AND its
@@ -1605,6 +1617,8 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
     lastChangeAtMs,
     pollMs: now() - pollStart,
     candidateTurnTexts: diag?.candidateTurnTexts ?? null,
+    turnCardCounts: diag?.turnCardCounts ?? null,
+    matchedTurnIndex: diag?.matchedTurnIndex ?? null,
   };
   if (!rendered) {
     return failureResult(diag, baselineUserTurns, "user_turn_not_rendered", cardEvidence);

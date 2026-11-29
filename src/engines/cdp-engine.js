@@ -664,6 +664,14 @@ export async function runCdpTurn({
   // "js-fallback"); carried into the terminal evidence the same way
   // as the ACK samples, so live verification can tell them apart.
   let submitClickMechanism = null;
+  // R41/item 1b: which submit path submitTurn took ("click" |
+  // "enter-fallback" | "enter"); carried the same way. The R40 live
+  // double-turn question (userTurns=2, baseline 0, no retry) has
+  // exactly one in-code second-submit path — the Enter fallback after
+  // a click whose landing the ACK poll missed — so the method plus the
+  // ACK samples is what settles it from evidence. submitTurn is
+  // called exactly once per turn (see below); nothing else re-submits.
+  let submitMethod = null;
   let typeRes = null;
   let turnLock = null;
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
@@ -1268,6 +1276,7 @@ export async function runCdpTurn({
           submittedAt = submitResult?.submittedAt ?? Date.now();
           submitAckSamples = Array.isArray(submitResult?.ackSamples) ? submitResult.ackSamples : null;
           submitClickMechanism = typeof submitResult?.clickMechanism === "string" ? submitResult.clickMechanism : null;
+          submitMethod = typeof submitResult?.method === "string" ? submitResult.method : null;
         } catch (submitErr) {
           if (["SEND_BUTTON_MISSING", "SEND_BUTTON_DISABLED", "SEND_BUTTON_AMBIGUOUS"].includes(submitErr?.code)) {
             if (typeof deps.onSendAborted === "function") {
@@ -1599,6 +1608,7 @@ export async function runCdpTurn({
           // submitTurn, so a later-delivered answer's wait is visible.
           ...(submitAckSamples ? { ackSamples: submitAckSamples } : {}),
           ...(submitClickMechanism ? { clickMechanism: submitClickMechanism } : {}),
+          ...(submitMethod ? { submitMethod } : {}),
           ...(conversationTurns !== null && conversationTurns >= 40
             ? {
                 conversationTurns,

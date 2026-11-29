@@ -71,7 +71,7 @@ function findAll(root, selector) {
   return out;
 }
 
-function makeNode({ tag = "DIV", attrs = {}, text = "", visible = true, children = [], onClick = null } = {}) {
+function makeNode({ tag = "DIV", attrs = {}, text = "", visible = true, children = [], onClick = null, rect = null } = {}) {
   let shown = visible;
   const el = {
     tagName: tag.toUpperCase(),
@@ -91,7 +91,10 @@ function makeNode({ tag = "DIV", attrs = {}, text = "", visible = true, children
         if (!n.visible) return { left: 0, top: 0, width: 0, height: 0 };
         n = n.parentElement;
       }
-      return { left: 0, top: 0, width: 24, height: 24 };
+      // R41/item 2 — a node may carry its own rect (the menu item sits
+      // below the button live); the default keeps the old 24x24 at
+      // the origin, so the button rect assertions are unchanged.
+      return rect || { left: 0, top: 0, width: 24, height: 24 };
     },
     querySelectorAll: (selector) => findAll(el, selector),
     querySelector: (selector) => findAll(el, selector)[0] || null,
@@ -154,6 +157,9 @@ function makeClaudeDocument({
   const menuItem = makeNode({
     tag: "DIV", attrs: { role: "menuitem", "aria-label": "" },
     text: "删除\nD", visible: false,
+    // R41/item 2 — the item sits below the button, so a trusted click
+    // aimed at it lands on a different point than the button click.
+    rect: { left: 0, top: 100, width: 24, height: 24 },
   });
   const menu = makeNode({
     tag: "DIV", attrs: { class: "group/menu-popup" },
@@ -385,6 +391,12 @@ test("R40/item 2 legacy: with a foreign menu open, the synthetic click still del
 // ---------------------------------------------------------------------------
 
 test("R40/item 2 del: phase 1 -> trusted click opens the Radix menu -> phase 2 deletes (synthetic click cannot open it)", async () => {
+  // R41/item 2 behaviour-change update: the delete item is now also
+  // clicked with a trusted CDP click (R40 live: the synthetic item
+  // click closed the menu without opening the dialog), so the del makes
+  // TWO trusted clicks. The mock routes by click point — the button
+  // rect opens the menu, the item rect (below the button) opens the
+  // dialog — and the item is never synthetically clicked.
   const { doc, location, refs } = (() => {
     const built = makeClaudeDocument({ syntheticOpensMenu: false });
     return { doc: built.doc, location: built.location, refs: built };
@@ -394,10 +406,20 @@ test("R40/item 2 del: phase 1 -> trusted click opens the Radix menu -> phase 2 d
     openTab: async () => ({ targetId: "tab-1", sessionId: "s1" }),
     dispatchTrustedClick: async (_cdp, sessionId, point, opts) => {
       trustedCalls.push({ sessionId, point, opts });
-      // The trusted click is what opens the Radix menu on the live
-      // page; the synthetic click (legacy) cannot.
-      refs.menu.visible = true;
-      refs.menuItem.visible = true;
+      if (point.y >= 100) {
+        // Trusted click on the Delete item: the menu closes and the
+        // confirm dialog opens (the R40 live failure was the synthetic
+        // click doing the first half without the second).
+        refs.menu.visible = false;
+        refs.menuItem.visible = false;
+        refs.dialog.visible = true;
+        refs.confirmBtn.visible = true;
+      } else {
+        // The trusted click is what opens the Radix menu on the live
+        // page; the synthetic click (legacy) cannot.
+        refs.menu.visible = true;
+        refs.menuItem.visible = true;
+      }
       return { x: point.x, y: point.y };
     },
   };
@@ -406,13 +428,16 @@ test("R40/item 2 del: phase 1 -> trusted click opens the Radix menu -> phase 2 d
   assert.equal(res.success, true);
   assert.equal(typeof res.menuOpenMs, "number");
   assert.ok(res.menuOpenMs >= 0 && res.menuOpenMs < 5000);
-  assert.equal(trustedCalls.length, 1);
+  assert.equal(trustedCalls.length, 2);
   assert.equal(trustedCalls[0].sessionId, "s1");
   // random () => 0.5 puts randomPointInRect exactly on the rect centre.
   assert.deepEqual(trustedCalls[0].point, { x: 12, y: 12 });
+  assert.deepEqual(trustedCalls[1].point, { x: 12, y: 112 });
   assert.equal(trustedCalls[0].opts.trajectory, "bezier");
-  assert.equal(refs.menuItem.clicked, true);
+  assert.equal(trustedCalls[1].opts.trajectory, "bezier");
+  assert.equal(refs.menuItem.clicked, false, "the item must never be synthetically clicked");
   assert.equal(refs.menuBtn.clicked, false);
+  assert.equal(refs.confirmBtn.clicked, true, "the dialog confirm keeps its synthetic click");
   assert.equal(location.pathname, "/");
   assert.equal(del.stats.deletes, 1);
 });

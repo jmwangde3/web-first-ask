@@ -368,7 +368,59 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
     }
     return parts.filter(Boolean).join(" ");
   };
-  const text = textOf(latest);
+  // R41/item 1 — aggregate across ALL candidate turns, not just the
+  // latest: R40 live proved the cards can live in an earlier new turn
+  // (candidateTurnTexts listed all 6 (1)-suffixed names while the latest
+  // turn held only the 42-char prompt; the card-wait then watched the
+  // wrong turn for 120 s and misdiagnosed resource_cards_not_rendered).
+  // resourceCards / matching / link sources are the UNION over
+  // candidates. A union match can combine cards from two turns of one
+  // ask — that is the live shape (one ask, two turns) — never from a
+  // stale turn: candidates start past the baseline. Per-turn evidence
+  // (turnCardCounts, matchedTurnIndex) lets the next round tell which
+  // turn carried the cards; the preview/length below still describe
+  // the latest turn only.
+  const perTurn = candidates.map((el) => {
+    const text = textOf(el);
+    const cards = [];
+    if (el.querySelectorAll) {
+      for (const d of el.querySelectorAll('[class*="resource-card"]')) {
+        const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+        const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
+        if (name && cards.indexOf(name) === -1) cards.push(name);
+        if (cards.length >= 20) break;
+      }
+    }
+    const links = { download: [], href: [], alt: [] };
+    if (el.querySelectorAll) {
+      for (const d of el.querySelectorAll("[download], [href], [alt]")) {
+        const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+        const download = get("download");
+        if (download) links.download.push(download);
+        const href = get("href");
+        if (href) links.href.push(href);
+        const alt = get("alt");
+        if (alt) links.alt.push(alt);
+      }
+    }
+    return { text, cards, links };
+  });
+  const resourceCards = [];
+  for (const p of perTurn) {
+    for (const name of p.cards) {
+      if (resourceCards.indexOf(name) === -1) resourceCards.push(name);
+      if (resourceCards.length >= 20) break;
+    }
+    if (resourceCards.length >= 20) break;
+  }
+  const turnCardCounts = perTurn.map((p) => p.cards.length);
+  const allText = perTurn.map((p) => p.text).filter(Boolean).join(" ");
+  const linkSources = { download: [], href: [], alt: [] };
+  for (const p of perTurn) {
+    linkSources.download.push(...p.links.download);
+    linkSources.href.push(...p.links.href);
+    linkSources.alt.push(...p.links.alt);
+  }
   // R40/item 1b — the preview/length must show the turn as the user
   // sees it, not the matcher text: textOf joins innerText +
   // textContent (both carry the same text, so the R39 live preview
@@ -388,15 +440,6 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
   // resourceCards to tell "still rendering" from "settled without the
   // names". Names are deduped (the outer card div and its button both
   // match the class query) and capped at 20.
-  const resourceCards = [];
-  if (latest && latest.querySelectorAll) {
-    for (const d of latest.querySelectorAll('[class*="resource-card"]')) {
-      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
-      const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
-      if (name && resourceCards.indexOf(name) === -1) resourceCards.push(name);
-      if (resourceCards.length >= 20) break;
-    }
-  }
   const turnTextLength = previewText.length;
   // R37/item 5: a multi-file turn does not list every filename in its
   // visible text — ChatGPT renders attachments as file chips / download
@@ -408,22 +451,10 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
   // candidates the turn carried (linkCount). A count is never
   // confirmation: a file counts only when its own name (or its
   // ellipsis-tolerant stem+ext) appears in one of the sources.
-  const linkSources = { download: [], href: [], alt: [] };
-  if (latest && latest.querySelectorAll) {
-    for (const d of latest.querySelectorAll("[download], [href], [alt]")) {
-      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
-      const download = get("download");
-      if (download) linkSources.download.push(download);
-      const href = get("href");
-      if (href) linkSources.href.push(href);
-      const alt = get("alt");
-      if (alt) linkSources.alt.push(alt);
-    }
-  }
   const linkText = (parts) => parts.filter(Boolean).join(" ");
 ${attachmentNameMatchJs}
   const matchSource = (b) => {
-    if (nameMatches(text, b)) return "text";
+    if (nameMatches(allText, b)) return "text";
     if (nameMatches(linkText(linkSources.download), b)) return "download";
     if (nameMatches(linkText(linkSources.href), b)) return "href";
     if (nameMatches(linkText(linkSources.alt), b)) return "alt";
@@ -432,7 +463,23 @@ ${attachmentNameMatchJs}
   const matchedVia = bases.map(matchSource);
   const matched = matchedVia.map((v) => v !== null);
   const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
-  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts };
+  // R41/item 1 — first candidate turn that matches every file on its
+  // own (null when only the union across turns matches, or nothing
+  // does): the live R40 shape has all 6 cards in turn 0 and the prompt
+  // alone in turn 1, so matchedTurnIndex 0 + turnCardCounts [6, 0]
+  // proves the cards sat in the earlier turn.
+  const perTurnMatched = perTurn.map((p) => bases.map((b) => {
+    if (nameMatches(p.text, b)) return "text";
+    if (nameMatches(linkText(p.links.download), b)) return "download";
+    if (nameMatches(linkText(p.links.href), b)) return "href";
+    if (nameMatches(linkText(p.links.alt), b)) return "alt";
+    return null;
+  }));
+  let matchedTurnIndex = null;
+  for (let i = 0; i < perTurnMatched.length; i += 1) {
+    if (perTurnMatched[i].every((v) => v !== null)) { matchedTurnIndex = turns.indexOf(candidates[i]); break; }
+  }
+  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts, turnCardCounts, matchedTurnIndex };
 })()`;
 }
 

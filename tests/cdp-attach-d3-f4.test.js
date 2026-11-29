@@ -1007,13 +1007,20 @@ test("D3 post-submit verify JS (gemini): filename in the newest user turn -> mat
   assert.deepEqual(res.fileNames, ["d3b-probe.zip"]);
 });
 
-test("D3 post-submit verify JS (gemini): newest user turn without the filename -> matched false", () => {
+// r41 behaviour change (same class as the r40 comment update in
+// r40-attachment-confirm-poll.test.js): the confirm now scans ALL new turns
+// (union), not just the latest — the r40 live shape (cards in turn 0,
+// prompt-only in turn 1) must confirm. A filename present in any new turn
+// matches, so this old latest-only expectation is now matched true.
+test("D3 post-submit verify JS (gemini): newest user turn without the filename but an earlier new turn has it -> matched true (union, r41)", () => {
   const js = geminiAdapter.buildAttachmentPostSubmitVerifyJs(["/tmp/d3b-probe.zip"]);
   const res = runPageJs(js, makePostSubmitDocument({
     userTurns: [makeElement({ text: "Read d3b-probe.zip" }), makeElement({ text: "No attachment or zip file was provided" })],
   }));
   assert.equal(res.userTurns, 2);
-  assert.deepEqual(res.matched, [false]);
+  assert.deepEqual(res.matched, [true]);
+  assert.equal(res.matchedTurnIndex, 0);
+  assert.deepEqual(res.turnCardCounts, [0, 0]);
 });
 
 test("D3 post-submit verify JS (gemini): no user turn rendered yet -> matched false", () => {

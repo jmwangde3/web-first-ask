@@ -101,13 +101,14 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
 
   const del = async ({ provider, conversationUrl }) => {
     const adapter = adapters?.[provider];
-    // R20 item 2 — two-phase delete (ChatGPT only): the adapter exposes
-    // the two-phase functions ONLY when it implements both; Gemini/Claude
-    // keep only buildDeleteConversationJs and always take the legacy path
-    // below. The legacy single evaluate is also the fallback when the
-    // trusted click itself throws (or the phase-1 evaluate fails before
-    // any click), so one failed click never makes the whole delete
-    // unusable — and the fallback is exactly the pre-R20 behaviour.
+    // R20 item 2 — two-phase delete (ChatGPT first, Claude since R40):
+    // the adapter exposes the two-phase functions ONLY when it
+    // implements both; Gemini keeps only buildDeleteConversationJs and
+    // always takes the legacy path below. The legacy single evaluate is
+    // also the fallback when the trusted click itself throws (or the
+    // phase-1 evaluate fails before any click), so one failed click
+    // never makes the whole delete unusable — and the fallback is
+    // exactly the pre-R20 behaviour.
     const hasTwoPhase = typeof adapter?.buildDeleteMenuButtonJs === "function"
       && typeof adapter?.buildDeleteMenuPollJs === "function";
     const legacyScript = typeof adapter?.buildDeleteConversationJs === "function"
@@ -179,6 +180,12 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // the hover check's hovered wins over phase 1's pre-hover baseline,
       // and it fills readyState when phase 1 had none.
       let hoverCheck = null;
+      // R41/item 2 — post-hover, pre-click hover-state read for the
+      // Delete item (set below, only when the adapter offers
+      // buildDeleteMenuItemHoverCheckJs). Merged as itemHovered so it
+      // never overwrites the menu button's hovered above; only a real
+      // boolean mints the key.
+      let itemHoverCheck = null;
       // R26 item 1 — hover-move error (set when a hover move throws).
       // A throwing hover move is no longer fully silent: the error is
       // recorded so a failure can tell "the mouse never got there" from
@@ -186,7 +193,12 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // delete failure — the click goes ahead either way.
       let hoverMoveError = null;
       const hydrationDiagnostics = () => {
-        const merged = { ...(phase1Hydration || {}), ...(hoverCheck || {}), ...(hoverMoveError ? { hoverMoveError } : {}) };
+        const merged = {
+          ...(phase1Hydration || {}),
+          ...(hoverCheck || {}),
+          ...(typeof itemHoverCheck?.hovered === "boolean" ? { itemHovered: itemHoverCheck.hovered } : {}),
+          ...(hoverMoveError ? { hoverMoveError } : {}),
+        };
         return Object.keys(merged).length ? merged : null;
       };
       // R26 item 1 — click-point probe result (set before the click, see
@@ -518,7 +530,11 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
             // recorded in hoverMoveError (see above) but never a delete
             // failure: the dwell and the check still run, and the click
             // still goes ahead.
-            const hoverAndCheck = async (pt, approach) => {
+            // R41/item 2 — the hover check is now a parameter: the
+            // menu-button hover reads buildDeleteHoverCheckJs, the
+            // Delete-item hover reads buildDeleteMenuItemHoverCheckJs.
+            // Same dwell + read shape either way.
+            const hoverAndCheck = async (pt, approach, buildCheckJs = null) => {
               let done = false;
               if (typeof driver?.moveMouseTo === "function") {
                 try {
@@ -537,9 +553,9 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                 // best-effort): the value that can confirm or refute the
                 // hydration hypothesis on a failure. Never blocks the
                 // click — any failure leaves the check null.
-                if (typeof adapter?.buildDeleteHoverCheckJs === "function") {
+                if (typeof buildCheckJs === "function") {
                   try {
-                    const check = await evalJs(adapter.buildDeleteHoverCheckJs(conversationUrl));
+                    const check = await evalJs(buildCheckJs());
                     return { done, check: pickHydration(check?.success ? check : null) };
                   } catch {
                     return { done, check: null };
@@ -549,7 +565,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               return { done, check: null };
             };
             let approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
-            let hover = await hoverAndCheck(point, approachFrom);
+            let hover = await hoverAndCheck(point, approachFrom,
+              typeof adapter?.buildDeleteHoverCheckJs === "function"
+                ? () => adapter.buildDeleteHoverCheckJs(conversationUrl)
+                : null);
             let hoverDone = hover.done;
             hoverCheck = hover.check;
             // R26 item 1 — hover retry: the r25 live failure sample
@@ -583,7 +602,10 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                 if (retryPoint) {
                   point = retryPoint;
                   approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
-                  hover = await hoverAndCheck(point, approachFrom);
+                  hover = await hoverAndCheck(point, approachFrom,
+                    typeof adapter?.buildDeleteHoverCheckJs === "function"
+                      ? () => adapter.buildDeleteHoverCheckJs(conversationUrl)
+                      : null);
                   hoverDone = hover.done;
                   hoverCheck = hover.check;
                 }
@@ -624,6 +646,96 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
               // The trusted click itself threw: fall back to the legacy
               // single evaluate (synthetic click sequence).
               return runLegacy();
+            }
+            // R41/item 2 — trusted click on the Delete item (adapters
+            // that offer buildDeleteMenuItemJs + buildDeleteConfirmJs,
+            // i.e. Claude): the item is located first (phase 2a, never
+            // clicks), the del hovers + dwells + reads the item hover
+            // state and dispatches a trusted CDP click at the item rect
+            // centre, and a second evaluate (phase 2b) waits for the
+            // dialog, confirms and verifies. A synthetic item click
+            // closes the Radix menu without opening the dialog (R40
+            // live, both Claude sessions), so the old single phase-2
+            // evaluate is NOT run here — it only stays as the fallback
+            // below for adapters without the pair (ChatGPT, whose
+            // synthetic item click works live) and for a degenerate
+            // item rect, where no trusted click has a target. A
+            // throwing item click never falls back to the legacy path:
+            // the menu is open, so re-running it would toggle the menu
+            // closed with an unknowable outcome — report
+            // delete_item_click_failed instead.
+            const hasItemClick = typeof adapter?.buildDeleteMenuItemJs === "function"
+              && typeof adapter?.buildDeleteConfirmJs === "function";
+            if (hasItemClick) {
+              let item;
+              try {
+                item = await evalJs(adapter.buildDeleteMenuItemJs(conversationUrl, phase1.preClickMenuToken, phase1.menuButton));
+              } catch (error) {
+                stats.deletes += 1;
+                const settle = settleDiagnostics();
+                const hydration = hydrationDiagnostics();
+                const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics() };
+                return {
+                  success: false,
+                  reason: error?.message || String(error),
+                  menuOpenMs: null,
+                  ...(Object.keys(extra).length ? { diagnostics: extra } : {}),
+                };
+              }
+              if (item?.success) {
+                const itemPoint = randomPointInRect(item.rect, random);
+                if (itemPoint) {
+                  const itemApproachFrom = trajectory === "bezier" ? randomApproachStart(itemPoint, random) : null;
+                  const itemHover = await hoverAndCheck(itemPoint, itemApproachFrom,
+                    typeof adapter?.buildDeleteMenuItemHoverCheckJs === "function"
+                      ? () => adapter.buildDeleteMenuItemHoverCheckJs(conversationUrl, phase1.preClickMenuToken)
+                      : null);
+                  itemHoverCheck = itemHover.check;
+                  try {
+                    await driver.dispatchTrustedClick(cdp, tab.sessionId, itemPoint, {
+                      from: itemHover.done ? itemPoint : itemApproachFrom,
+                      trajectory,
+                      random,
+                      sleep,
+                    });
+                  } catch {
+                    stats.deletes += 1;
+                    return failResult({
+                      reason: "delete_item_click_failed",
+                      menuSeenAt: item.menuSeenAt ?? null,
+                    }, {
+                      ...(item.menuItem && typeof item.menuItem === "object" ? { menuItem: item.menuItem } : {}),
+                    });
+                  }
+                  let confirm;
+                  try {
+                    confirm = await evalJs(adapter.buildDeleteConfirmJs(conversationUrl, phase1.menuButton));
+                  } catch (error) {
+                    stats.deletes += 1;
+                    const settle = settleDiagnostics();
+                    const hydration = hydrationDiagnostics();
+                    const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics() };
+                    return {
+                      success: false,
+                      reason: error?.message || String(error),
+                      menuOpenMs: menuOpenMs(item),
+                      ...(Object.keys(extra).length ? { diagnostics: extra } : {}),
+                    };
+                  }
+                  stats.deletes += 1;
+                  if (confirm?.success) {
+                    const scroll = scrollDiagnostics();
+                    return { success: true, menuOpenMs: menuOpenMs(item), ...(Object.keys(scroll).length ? { diagnostics: scroll } : {}) };
+                  }
+                  return failResult(confirm);
+                }
+                // Degenerate item rect: no trusted-click target — fall
+                // through to the old phase-2 evaluate below (synthetic
+                // item click), the only remaining path.
+              } else {
+                stats.deletes += 1;
+                return failResult(item);
+              }
             }
             // Phase 2: poll the menu the trusted click opened, click the
             // delete item, confirm, verify. A phase-2 evaluate failure is

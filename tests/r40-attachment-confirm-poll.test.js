@@ -247,9 +247,11 @@ test("R40/item 1b: duplicate turns (R39 live userTurns=2) — the latest is judg
   const files = SIX.map((n) => `/tmp/${n}`);
   // Two identical candidate turns: the R39 live shape after one retry
   // submit (userTurns=2, newTurns=2, turnIndex=1, prompt twice in the
-  // preview). The confirm must judge the latest, and the evidence must
-  // show both turns' texts so the next round can tell identical
-  // duplicates from different turns.
+  // preview). R41/item 1: the confirm judges the UNION across
+  // candidates, not the latest alone — with two identical turns the
+  // union is the same text, so the result is unchanged — and the
+  // evidence must show both turns' texts so the next round can tell
+  // identical duplicates from different turns.
   const turn = () => makeUserTurn({
     text: "Please review these files.",
     links: [],

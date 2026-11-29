@@ -746,6 +746,14 @@ test("runCdpTurn retains work tabs for non-completed, empty, resumed, and keepBr
 });
 
 test("wfa cdp ask --no-wait waits for sendCommittedAt before returning six fields", async () => {
+  // R41/item 3 — the ask path persists the task record in <home>/tasks
+  // via the REAL prepare/completeTaskSubmission (not mocked here), so
+  // this test must run against an isolated home: with the shared
+  // default home, a second run finds the first run's record (turnId
+  // already bound) and the handle gains a seventh field replayed:true
+  // — the R40 provider failure (cdp-read.test.js:748/:777).
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-no-wait-"));
+  try {
   const stdout = stream();
   const stderr = stream();
   let waitCalls = 0;
@@ -755,6 +763,7 @@ test("wfa cdp ask --no-wait waits for sendCommittedAt before returning six field
   const result = await runCdpCommand([
     "ask", "--provider", "chatgpt", "--prompt", "send once", "--request-id", "req-no-wait", "--no-wait", "--json",
   ], {
+    home,
     stdout, stderr,
     ensureBroker: async () => ({ host: "127.0.0.1", port: 43210, token: "test" }),
     createTurn: async (_record, payload) => {
@@ -789,13 +798,23 @@ test("wfa cdp ask --no-wait waits for sendCommittedAt before returning six field
   assert.equal(waitCalls, 0);
   assert.equal(stageCalls, 0);
   assert.equal(stderr.output, "");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("wfa cdp ask --no-wait accepts idempotent HTTP 200 after confirming sendCommittedAt", async () => {
+  // R41/item 3 — same isolation as the test above: the real
+  // prepare/completeTaskSubmission writes this id's record into
+  // <home>/tasks, so the shared default home would replay it on the
+  // next run (and the record would linger for other tests).
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-no-wait-200-"));
+  try {
   const stdout = stream();
   const result = await runCdpCommand([
     "ask", "--provider", "gemini", "--prompt", "same request", "--request-id", "same-id", "--no-wait", "--json",
   ], {
+    home,
     stdout,
     ensureBroker: async () => ({ host: "127.0.0.1", port: 43210, token: "test" }),
     createTurn: async () => ({
@@ -814,6 +833,9 @@ test("wfa cdp ask --no-wait accepts idempotent HTTP 200 after confirming sendCom
   assert.equal(result.result.id, "existing-turn");
   assert.equal(result.result.state, "running");
   assert.equal(result.result.provider, "gemini");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("top-level wfa send aliases cdp ask --no-wait and top-level read aliases cdp read", async () => {

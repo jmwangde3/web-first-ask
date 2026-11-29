@@ -211,7 +211,42 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
     }
     return parts.filter(Boolean).join(" ");
   };
-  const text = textOf(latest);
+  // R41/item 1 — aggregate across ALL candidate turns, not just the
+  // latest (same rule as ChatGPT/Gemini): R40 live proved the cards can
+  // live in an earlier new turn while the latest turn holds only the
+  // prompt; a latest-only check then misdiagnoses
+  // resource_cards_not_rendered. resourceCards / matching are the UNION
+  // over candidates. A union match can combine cards from two turns of
+  // one ask — that is the live shape (one ask, two turns) — never from
+  // a stale turn: candidates start past the baseline. Per-turn evidence
+  // (turnCardCounts, matchedTurnIndex) lets the next round tell which
+  // turn carried the cards; the preview/length below still describe
+  // the latest turn only. Matching stays the plain exact-includes this
+  // adapter always had — Claude's multi-file rendering has no live DOM
+  // evidence yet, so no matcher change here.
+  const perTurn = candidates.map((el) => {
+    const text = textOf(el);
+    const cards = [];
+    if (el.querySelectorAll) {
+      for (const d of el.querySelectorAll('[class*="resource-card"]')) {
+        const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+        const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
+        if (name && cards.indexOf(name) === -1) cards.push(name);
+        if (cards.length >= 20) break;
+      }
+    }
+    return { text, cards };
+  });
+  const resourceCards = [];
+  for (const p of perTurn) {
+    for (const name of p.cards) {
+      if (resourceCards.indexOf(name) === -1) resourceCards.push(name);
+      if (resourceCards.length >= 20) break;
+    }
+    if (resourceCards.length >= 20) break;
+  }
+  const turnCardCounts = perTurn.map((p) => p.cards.length);
+  const allText = perTurn.map((p) => p.text).filter(Boolean).join(" ");
   // R40/item 1b — preview/length from innerText only (same rule as
   // ChatGPT/Gemini): textOf joins innerText + textContent, so the R39
   // live preview showed the prompt twice and turnTextLength was
@@ -222,18 +257,16 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
   // R39/item 1 — failure evidence (same rule as ChatGPT/Gemini):
   // resource-card names + full turn text length + preview, so the
   // driver can tell "still rendering" from "settled without the names".
-  const resourceCards = [];
-  if (latest && latest.querySelectorAll) {
-    for (const d of latest.querySelectorAll('[class*="resource-card"]')) {
-      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
-      const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
-      if (name && resourceCards.indexOf(name) === -1) resourceCards.push(name);
-      if (resourceCards.length >= 20) break;
-    }
-  }
   const turnTextLength = previewText.length;
-  const matched = bases.map((b) => text.includes(b));
-  return { userTurns: turns.length, newTurns, turnIndex, matched, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts };
+  const matched = bases.map((b) => allText.includes(b));
+  // R41/item 1 — first candidate turn that matches every file on its
+  // own (null when only the union across turns matches, or nothing
+  // does).
+  let matchedTurnIndex = null;
+  for (let i = 0; i < perTurn.length; i += 1) {
+    if (bases.every((b) => perTurn[i].text.includes(b))) { matchedTurnIndex = turns.indexOf(candidates[i]); break; }
+  }
+  return { userTurns: turns.length, newTurns, turnIndex, matched, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts, turnCardCounts, matchedTurnIndex };
 })()`;
 }
 
@@ -454,12 +487,18 @@ export function buildReadStateJs() {
 // R40/item 2 — the delete is now two-phase, the same proven pattern as
 // ChatGPT (r20): phase 1 (buildDeleteMenuButtonJs) only locates the
 // menu button, reports its rect and stamps menus visible before the
-// click; the del dispatches a trusted CDP click at the rect centre;
-// phase 2 (buildDeleteMenuPollJs) polls for the just-opened menu (the
-// pre-click-stamped menus are excluded), clicks the Delete item,
-// confirms and verifies. R39 live proved the synthetic menuBtn.click()
-// cannot open the Radix menu (the delete item was reached, but the
-// confirm dialog never appeared within 5 s —
+// click; the del dispatches a trusted CDP click at the rect centre.
+// R41/item 2 — phase 2 is split in two because the Delete item's
+// synthetic click closes the Radix menu without opening the dialog
+// (R40 live, both sessions): phase 2a (buildDeleteMenuItemJs) polls for
+// the just-opened menu (pre-click-stamped menus excluded) and reports
+// the item's rect without clicking; the del dispatches a trusted CDP
+// click at the item rect centre; phase 2b (buildDeleteConfirmJs) waits
+// for the dialog, confirms and verifies. The old single phase 2
+// (buildDeleteMenuPollJs, synthetic item click) is kept as the del's
+// fallback when the item rect is degenerate. R39 live proved the
+// synthetic menuBtn.click() cannot open the Radix menu (the delete item
+// was reached, but the confirm dialog never appeared within 5 s —
 // confirm_button_not_found with menuOpenMs=null); the trusted click is
 // the only interaction R19 verified against a Radix menu. The legacy
 // single-evaluate (buildDeleteConversationJs) is kept as the del's
@@ -737,6 +776,169 @@ ${claudeDeleteConfirmDialogJs}
 ${claudeDeleteMenuPollAndConfirmJs(JSON.stringify(menuButton ?? null))}
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+// R41/item 2 — phase 2a: locate the Delete item in the just-opened
+// menu and report its rect — and NEVER click. The del dispatches a
+// trusted CDP click at the rect centre between this and phase 2b.
+// A synthetic deleteItem.click() closes the Radix menu without opening
+// the dialog (R40 live, both sessions: confirm_dialog_not_opened with
+// menuOpenMs 449/223, menu closed afterwards, deleteState all zeros) —
+// the same class as the R19 ChatGPT lesson, where the synthetic click
+// could not open the Radix menu trigger either. The menu button's
+// trusted click already works (menuOpenMs is recorded); only the item
+// click was still synthetic.
+export function buildDeleteMenuItemJs(targetUrl, preClickMenuToken, menuButton = null) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteStateJs}
+  const preClickMenuToken = ${JSON.stringify(preClickMenuToken || null)};
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname, menuSeenAt: null };
+    }
+    if (!preClickMenuToken) {
+      return { success: false, reason: "delete_token_missing", menuSeenAt: null, diagnostics: { deleteState: deleteState() } };
+    }
+    let menuSeen = false;
+    let menuSeenAt = null;
+    let seenMenuItems = [];
+    const deleteItem = await waitFor(() => {
+      const menus = [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible)
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+      if (menus.length > 0) {
+        menuSeen = true;
+        if (menuSeenAt === null) menuSeenAt = Date.now();
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible).map((it) => firstLine(it))
+        );
+      }
+      for (let i = menus.length - 1; i >= 0; i -= 1) {
+        const items = [...menus[i].querySelectorAll('[role="menuitem"]')].filter(isVisible);
+        const hit = items.find((el) => {
+          const t = firstLine(el);
+          return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+        });
+        if (hit) return hit;
+      }
+      return null;
+    }, 5000, 250);
+    if (!deleteItem) {
+      if (!menuSeen) {
+        return { success: false, reason: "delete_menu_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, waitedMs: 5000 } };
+      }
+      return { success: false, reason: "delete_menu_item_not_found", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, seenMenuItems } };
+    }
+    const rect = typeof deleteItem.getBoundingClientRect === "function" ? deleteItem.getBoundingClientRect() : null;
+    let itemHovered = null;
+    try {
+      itemHovered = (typeof deleteItem.matches === "function") ? deleteItem.matches(":hover") : null;
+    } catch (e) {
+      itemHovered = null;
+    }
+    return {
+      success: true,
+      rect: { x: rect ? (rect.x != null ? rect.x : rect.left || 0) : 0, y: rect ? (rect.y != null ? rect.y : rect.top || 0) : 0, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+      menuItem: describeBtn(deleteItem),
+      menuSeenAt,
+      hovered: itemHovered,
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+// R41/item 2 — phase 2b: after the del's trusted click on the Delete
+// item, wait for the confirm dialog, click confirm, verify. The
+// confirm button keeps its synthetic click: the dialog's buttons
+// respond to it on both adapters live (ChatGPT delete passes that way),
+// and the R40 failure was the dialog never appearing, not the button.
+export function buildDeleteConfirmJs(targetUrl, menuButton = null) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteLinkAndButtonJs}
+${claudeDeleteStateJs}
+${claudeDeleteConfirmDialogJs}
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
+    }
+    const beforePath = location.pathname;
+    const beforeTitle = document.title;
+    const dialog = await waitFor(findConfirmDialog, 5000);
+    if (!dialog) {
+      return { success: false, reason: "confirm_dialog_not_opened", diagnostics: { deleteState: deleteState() } };
+    }
+    const confirmBtn = await waitFor(() => {
+      const dlg = findConfirmDialog();
+      if (!dlg) return null;
+      const btns = [...dlg.querySelectorAll("button")].filter(isVisible);
+      return btns.find((b) => {
+        const t = label(b);
+        return t === "删除聊天" || t === "Delete chat" || t === "删除" || t === "Delete";
+      }) || null;
+    }, 5000);
+    if (!confirmBtn) {
+      return { success: false, reason: "confirm_button_not_found", diagnostics: { deleteState: deleteState() } };
+    }
+    confirmBtn.click();
+    const verified = await waitFor(() => {
+      if (location.pathname !== beforePath) return "route_changed";
+      if (!findSidebarLink()) return "sidebar_entry_removed";
+      if (document.title !== beforeTitle) return "title_changed";
+      const body = String(document.body.innerText || "");
+      if (body.indexOf("not found") !== -1 || body.indexOf("找不到") !== -1 || body.indexOf("不存在") !== -1) return "state_changed";
+      return null;
+    }, 8000);
+    if (!verified) {
+      return { success: false, reason: "delete_unverified", diagnostics: { deleteState: deleteState() } };
+    }
+    return { success: true, verified };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
+
+// R41/item 2 — post-hover, pre-click hover-state read for the Delete
+// item (same contract as ChatGPT's buildDeleteHoverCheckJs, but for the
+// menu item instead of the menu button): the del calls it after moving
+// the mouse to the item rect centre and dwelling, so a failure can tell
+// "the mouse never hovered the item" from "hover did not apply". The
+// R40 live failures both carried hovered=false (menu button, phase 1);
+// the item hover is the new signal for the item click.
+export function buildDeleteMenuItemHoverCheckJs(targetUrl, preClickMenuToken) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+  const preClickMenuToken = ${JSON.stringify(preClickMenuToken || null)};
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch" };
+    }
+    if (!preClickMenuToken) return { success: false, reason: "delete_token_missing" };
+    const menus = [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible)
+      .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+    let hovered = null;
+    for (let i = menus.length - 1; i >= 0; i -= 1) {
+      const items = [...menus[i].querySelectorAll('[role="menuitem"]')].filter(isVisible);
+      const hit = items.find((el) => {
+        const t = firstLine(el);
+        return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+      });
+      if (hit) {
+        try { hovered = (typeof hit.matches === "function") ? hit.matches(":hover") : null; } catch (e) { hovered = null; }
+        break;
+      }
+    }
+    return { success: true, hovered, readyState: document.readyState };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
   }
 })()`;
 }
