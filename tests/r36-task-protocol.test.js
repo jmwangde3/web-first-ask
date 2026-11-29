@@ -96,10 +96,11 @@ test("R36/item 6 N1: prepare/complete/bind round-trip, replay, and conflict", as
     assert.equal(stored.requestHash, first.requestHash);
     assert.equal(stored.turnId, null);
     // Exactly one record file, written 0600 like the broker's own store.
+    // (The mode itself is asserted in the separate POSIX-only test
+    // below — R37/item 1.)
     const files = await readdir(path.join(home, "tasks"));
     assert.equal(files.length, 1);
     assert.match(files[0], /^[0-9a-f]{64}\.json$/);
-    assert.equal((await stat(path.join(home, "tasks", files[0]))).mode & 0o777, 0o600);
     // Same id + same payload before any submit: replay, no turn yet.
     const again = await prepareTaskSubmission({ home, requestId: "req-1", payload: PAYLOAD });
     assert.equal(again.replay, true);
@@ -131,6 +132,20 @@ test("R36/item 6 N1: prepare/complete/bind round-trip, replay, and conflict", as
     assert.equal(rebuilt.turnId, "turn-z");
     assert.equal(rebuilt.requestHash, "abc");
     assert.equal((await readTaskRecord(home, "req-nope")).turnId, "turn-z");
+  });
+});
+
+// R37/item 1: the task record file is written 0600 — POSIX only.
+// Windows ignores chmod 0600 and the file comes back 0666 (438), so
+// R36 live failed this assertion as 438 !== 384. The assertion is
+// skipped on win32; product code is unchanged (writeTaskRecord still
+// passes mode: 0o600, a best-effort on Windows).
+test("R37/item 1 N1: task record file is written 0600 (POSIX only)", { skip: process.platform === "win32" }, async () => {
+  await withHome(async (home) => {
+    await prepareTaskSubmission({ home, requestId: "req-1", payload: PAYLOAD });
+    const files = await readdir(path.join(home, "tasks"));
+    assert.equal(files.length, 1);
+    assert.equal((await stat(path.join(home, "tasks", files[0]))).mode & 0o777, 0o600);
   });
 });
 

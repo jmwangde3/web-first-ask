@@ -566,9 +566,37 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R37/item 5: same widening as ChatGPT (same rule: the two stay in
+  // sync) — a multi-file turn may render filenames only in
+  // download/href/alt attributes, not in the turn's visible text.
+  // matchedVia reports, per file, which source matched ("text" |
+  // "download" | "href" | "alt" | null); linkCount counts the link
+  // candidates. A count is never confirmation.
+  const linkSources = { download: [], href: [], alt: [] };
+  if (latest && latest.querySelectorAll) {
+    for (const d of latest.querySelectorAll("[download], [href], [alt]")) {
+      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+      const download = get("download");
+      if (download) linkSources.download.push(download);
+      const href = get("href");
+      if (href) linkSources.href.push(href);
+      const alt = get("alt");
+      if (alt) linkSources.alt.push(alt);
+    }
+  }
+  const linkText = (parts) => parts.filter(Boolean).join(" ");
 ${attachmentNameMatchJs}
-  const matched = bases.map((b) => nameMatches(text, b));
-  return { userTurns: turns.length, matched, fileNames: bases };
+  const matchSource = (b) => {
+    if (nameMatches(text, b)) return "text";
+    if (nameMatches(linkText(linkSources.download), b)) return "download";
+    if (nameMatches(linkText(linkSources.href), b)) return "href";
+    if (nameMatches(linkText(linkSources.alt), b)) return "alt";
+    return null;
+  };
+  const matchedVia = bases.map(matchSource);
+  const matched = matchedVia.map((v) => v !== null);
+  const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
+  return { userTurns: turns.length, matched, matchedVia, linkCount, fileNames: bases };
 })()`;
 }
 

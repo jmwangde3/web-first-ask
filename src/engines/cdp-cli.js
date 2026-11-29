@@ -1619,7 +1619,16 @@ async function handleAsk(argv, deps) {
     id: turn.id ?? turnId,
     provider: turn.provider ?? provider,
     conversationId: turn.conversationId ?? conversationId,
-    mode: turn.mode ?? mode,
+    // R37/item 4 (N2): surface the EFFECTIVE mode, not the requested
+    // one — a ChatGPT --mode headless ask runs as background, and the
+    // turn record now carries browser.{mode,modeRequested,
+    // modeDowngradeReason} (broker finish patch, server.js). When the
+    // broker record has no browser block (old turns), fall back to the
+    // requested mode exactly as before.
+    mode: turn.browser?.mode ?? turn.mode ?? mode,
+    ...(turn.browser?.modeRequested != null ? { modeRequested: turn.browser.modeRequested } : {}),
+    ...(turn.browser?.modeDowngradeReason != null ? { modeDowngradeReason: turn.browser.modeDowngradeReason } : {}),
+    ...(turn.browser != null ? { browser: turn.browser } : {}),
     status: turn.state,
     // R36/item 6 (N1): a replayed result is the ORIGINAL turn, not a
     // second submission.

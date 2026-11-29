@@ -1362,6 +1362,12 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
         confirmed: true,
         userTurns: diag.userTurns,
         matched: diag.matched,
+        // R37/item 5: per-file match source ("text" | "download" |
+        // "href" | "alt" | null) and link-candidate count pass through
+        // into the engine's attachmentPostSubmit evidence, so a later
+        // verification round can audit HOW each file was confirmed.
+        matchedVia: diag.matchedVia ?? null,
+        linkCount: diag.linkCount ?? null,
         fileNames: diag.fileNames ?? [],
         // R20 item 1: the latest user turn's text preview (adapter
         // supplied, ChatGPT) passes through into the engine's
@@ -1379,6 +1385,11 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
     userTurns: diag?.userTurns ?? 0,
     baselineUserTurns,
     matched: diag?.matched ?? null,
+    // R37/item 5: same pass-through on the failure path — this is the
+    // case that needs it (which files matched via which source, and how
+    // many link candidates the turn carried at all).
+    matchedVia: diag?.matchedVia ?? null,
+    linkCount: diag?.linkCount ?? null,
     fileNames: diag?.fileNames ?? [],
     // R20 item 1: same preview on the failure path — this is the case
     // that needs it ("truncated" vs "never rendered" vs "really lost").

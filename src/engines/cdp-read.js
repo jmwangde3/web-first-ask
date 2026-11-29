@@ -345,6 +345,65 @@ export async function readConversation({
       return directResult(resultRecord);
     }
 
+    // R37/item 3 (N1): the broker-mediated read must not report
+    // BROKER_UNREACHABLE when the real fact is that the bound tab is
+    // gone. The direct-CDP fail-closed check below (requireLiveTarget)
+    // only runs after the broker lookup, and a throwing getTurn — or a
+    // broker that is not running at all — pre-empts it (R36 live: a
+    // no-wait turn's tab was closed, read --task-id came back
+    // BROKER_UNREACHABLE with submissionState=committed). When local
+    // records already bind this task to a tab, probe that tab's liveness
+    // first (best-effort): a provably-gone tab returns tab_missing here;
+    // anything unprovable (no bound tab, browser unreachable, probe
+    // error) returns null and the caller keeps the existing
+    // BROKER_UNREACHABLE behavior. The probe never opens a new tab.
+    // (startTime is declared below this block, so the probe keeps its
+    // own start timestamp for elapsedMs.)
+    const probeStartMs = nowFn();
+    const probeBoundTabMissing = async () => {
+      const bound = turn?.targetId || persistedTurnRecord?.targetId || resultRecord?.targetId || null;
+      if (!hasTaskId || !bound) return null;
+      let probeCdp = null;
+      try {
+        const recovery = await recoverFn({
+          home: effectiveHome,
+          mode,
+          ...(deps.chromePath ? { chromePath: deps.chromePath } : {}),
+          probes: deps.probes,
+        });
+        if (!recovery?.chrome?.port) return null;
+        probeCdp = await connectFn(recovery.chrome.port);
+        const targets = await listTargetsFn(probeCdp);
+        try {
+          requireLiveTarget(targets, bound);
+        } catch (error) {
+          if (error?.code === "SESSION_TAB_MISSING") {
+            return {
+              status: "tab_missing",
+              state: "tab_missing",
+              taskId,
+              provider: turn?.provider || persistedTurnRecord?.provider || resultRecord?.provider || journalRecord?.provider || resolvedProvider,
+              conversationUrl: turn?.conversationUrl || persistedTurnRecord?.conversationUrl || resultRecord?.conversationUrl || conversationUrl,
+              targetId: bound,
+              text: "",
+              reason: "SESSION_TAB_MISSING",
+              evidence: null,
+              elapsedMs: nowFn() - probeStartMs,
+              partial: false,
+            };
+          }
+          return null;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        if (probeCdp) {
+          try { probeCdp.close(); } catch {}
+        }
+      }
+    };
+
     try {
       brokerRecord = await discoverBrokerFn(effectiveHome);
       if (brokerRecord) {
@@ -370,6 +429,12 @@ export async function readConversation({
     } catch (error) {
       brokerRecord = null;
       if (persistedTurnRecord || journalRecord) {
+        // R37/item 3 (N1): before reporting the broker unreachable,
+        // check whether the bound tab is simply gone — that is the
+        // more specific fact, and the direct-CDP check below never
+        // runs once this throw fires.
+        const missing = await probeBoundTabMissing();
+        if (missing) return missing;
         // R35/W6: the first getTurn above already attaches a diagnosis
         // to a BROKER_TIMEOUT it throws; reuse it instead of diagnosing
         // a second time on the same error path.
@@ -399,6 +464,10 @@ export async function readConversation({
     }
 
     if (!brokerRecord && (persistedTurnRecord || journalRecord)) {
+      // R37/item 3 (N1): same bound-tab probe as in the getTurn catch
+      // above — a broker that is not running must not mask a gone tab.
+      const missing = await probeBoundTabMissing();
+      if (missing) return missing;
       const diag = await diagnoseBrokerUnreachable({
         home: effectiveHome,
         turnId: taskId,

@@ -86,6 +86,10 @@ export async function recordTurn(home, turn) {
     cooldownWaitAt: turn.cooldownWaitAt ?? null,
     promptPreview: buildPromptPreview(turn),
     downloads: turn.downloads ?? null,
+    // R37/item 4 (N2): persisted so a broker restart — and `wfa read
+    // --task-id`, which reads this record — still reports the effective
+    // mode + downgrade reason instead of only the requested mode.
+    browser: turn.browser ?? null,
     updatedAt: new Date().toISOString(),
   };
 

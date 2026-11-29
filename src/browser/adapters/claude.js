@@ -7,24 +7,30 @@
 // buildDeleteConversationJs. The engine, driver and `wfa cdp login` path
 // consume the adapter only through those exports.
 //
-// !!! ALL Claude DOM selectors below are BEST-EFFORT and UNVERIFIED !!!
+// !!! Claude DOM selectors below are BEST-EFFORT and UNVERIFIED —
+// !!! except sendSelector, verified live 2026-11-29 (see below) !!!
 //
 // No live Claude web DOM was available when this file was written, so every
 // selector is a placeholder derived from the conventions of the other two
 // adapters (role attributes, aria-labels, generic hooks) and from the
 // publicly known claude.ai URL shapes (app at claude.ai, conversations at
-// /chat/<id>, new chat at /new). Nothing here has been checked against the
-// real page. Before trusting a Claude turn, run the F5 live checks in the
-// report (login probe, composer, send, stop, message extraction, delete)
-// and replace each placeholder with the observed selector. Do not present
-// any selector in this file as verified.
+// /chat/<id>, new chat at /new). R37 item 6 changed that for ONE selector:
+// a live DOM capture (claude.ai/new, Chinese UI, 2026-11-29, empty + typed
+// `wfa-dom-probe-1129`, no message sent) verified sendSelector's Chinese
+// arm (button[aria-label="发送消息"]). Everything else is still unchecked
+// against the real page. Before trusting a Claude turn, run the F5 live
+// checks (login probe, composer, send, stop, message extraction, delete)
+// and replace each remaining placeholder with the observed selector. Do
+// not present any other selector in this file as verified.
 
 export const id = "claude";
 // New-chat landing page. Conversations live at https://claude.ai/chat/<id>.
 export const url = "https://claude.ai/new";
-// UNVERIFIED: Claude's composer is a contenteditable div; no observed
-// selector exists yet. Keep this to the generic hook until the live DOM
-// is inspected — do not add a guessed data-testid.
+// Observed live 2026-11-29 (claude.ai/new, Chinese UI): the composer is
+// a DIV with class "tiptap ProseMirror ProseMirror-focused", role=textbox,
+// aria-label="输入您发送给 Claude 的提示词". The selector below is
+// language-neutral (not English-only), so it needs no bilingual arm;
+// it is kept as the generic hook. Do not add a guessed data-testid.
 export const editorSelector = 'div[contenteditable="true"]';
 // UNVERIFIED: aria-label convention copied from the Gemini/ChatGPT
 // adapters; the real stop control's label is unconfirmed.
@@ -34,8 +40,16 @@ export const stopSelector = [
   'button[aria-label="Stop"]',
   'button[aria-label*="Stop"]',
 ].join(", ");
-// UNVERIFIED: aria-label convention copied from the Gemini adapter.
-export const sendSelector = 'button[aria-label="Send message"], button[aria-label="Send"], button[type="submit"]';
+// R37 item 6 — sendSelector VERIFIED LIVE 2026-11-29 (claude.ai/new,
+// Chinese UI, logged in, empty + typed `wfa-dom-probe-1129`): the send
+// button is BUTTON aria-label="发送消息", type=button, disabled=true
+// when the composer is empty, disabled=false after typing, rect
+// (1156,541,28,28), icon content (no "Send" text). There is NO
+// type=submit button on the page at all — that arm (kept for other UIs)
+// matched nothing live, which is why R36 reported send_button_missing.
+// English arms are kept for EN UI (F12 bilingual pattern); they are
+// still UNVERIFIED — no EN-UI DOM was captured.
+export const sendSelector = 'button[aria-label="发送消息"], button[aria-label="Send message"], button[aria-label="Send"], button[type="submit"]';
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证|sign in|log in|登录/i;
 export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
 
@@ -46,9 +60,12 @@ export const turnChallengeTitlePattern = /please wait|just a moment|checking you
 export const assistantMessageSelector = '[data-message-author-role="assistant"], [data-testid*="assistant-message"]';
 export const userMessageSelector = '[data-message-author-role="user"], [data-testid*="user-message"]';
 
-// F5: upload contract. No Claude file input was observed; the generic
-// input hook is a placeholder and buildUploadJs needs no menu prep
-// (same shape as ChatGPT, whose input is directly usable).
+// F5: upload contract. Observed live 2026-11-29: exactly one
+// input[type=file], id="chat-input-file-upload-onpage", aria-label="上传文件",
+// hidden (0x0 rect), disabled=false. The generic hook below matches it;
+// the id is recorded here, not pinned, in case it is session-scoped.
+// buildUploadJs needs no menu prep (same shape as ChatGPT, whose input
+// is directly usable).
 export const fileInputSelector = 'input[type="file"]';
 export function buildUploadJs() {
   return null;

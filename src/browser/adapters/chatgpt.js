@@ -333,9 +333,41 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R37/item 5: a multi-file turn does not list every filename in its
+  // visible text — ChatGPT renders attachments as file chips / download
+  // links whose names live in download/href/alt attributes, not in
+  // innerText, so text-only matching reported all-false for 6 files in
+  // R36 live. Collect those attribute values as separate evidence
+  // sources and report, per file, WHICH source matched (matchedVia:
+  // "text" | "download" | "href" | "alt" | null) plus how many link
+  // candidates the turn carried (linkCount). A count is never
+  // confirmation: a file counts only when its own name (or its
+  // ellipsis-tolerant stem+ext) appears in one of the sources.
+  const linkSources = { download: [], href: [], alt: [] };
+  if (latest && latest.querySelectorAll) {
+    for (const d of latest.querySelectorAll("[download], [href], [alt]")) {
+      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+      const download = get("download");
+      if (download) linkSources.download.push(download);
+      const href = get("href");
+      if (href) linkSources.href.push(href);
+      const alt = get("alt");
+      if (alt) linkSources.alt.push(alt);
+    }
+  }
+  const linkText = (parts) => parts.filter(Boolean).join(" ");
 ${attachmentNameMatchJs}
-  const matched = bases.map((b) => nameMatches(text, b));
-  return { userTurns: turns.length, matched, fileNames: bases, turnTextPreview: text.slice(0, 300) };
+  const matchSource = (b) => {
+    if (nameMatches(text, b)) return "text";
+    if (nameMatches(linkText(linkSources.download), b)) return "download";
+    if (nameMatches(linkText(linkSources.href), b)) return "href";
+    if (nameMatches(linkText(linkSources.alt), b)) return "alt";
+    return null;
+  };
+  const matchedVia = bases.map(matchSource);
+  const matched = matchedVia.map((v) => v !== null);
+  const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
+  return { userTurns: turns.length, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: text.slice(0, 300) };
 })()`;
 }
 

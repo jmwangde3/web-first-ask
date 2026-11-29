@@ -849,11 +849,34 @@ export async function runCdpTurn({
       const ensureAnchor = typeof driver.ensureAnchorTab === "function"
         ? driver.ensureAnchorTab
         : (deps.driver ? null : defaultDriver.ensureAnchorTab);
+      let anchorTargetId = null;
       if (typeof ensureAnchor === "function") {
         // R36/item 6 (N2): the anchor is still ensured (browser
         // keepalive); its id was only used by the removed work-tab
         // close, so it is no longer recorded.
-        await ensureAnchor(cdp);
+        const anchor = await ensureAnchor(cdp);
+        anchorTargetId = anchor?.targetId ?? null;
+      }
+      // R37/item 4 (N2): a freshly launched background-mode Chrome is
+      // a real headful window (off-screen at -2000,-2000; windowsHide
+      // only applies to headless launches) and Windows may give it the
+      // foreground when it is created — R36 live saw the foreground pid
+      // change 35316 -> 29316. Minimize it as soon as the anchor tab
+      // exists, before any navigation: a minimized window cannot hold
+      // the foreground. Only when THIS turn launched the browser
+      // (SAFE_START) and the effective mode is background; ADOPT is
+      // untouched (that window is already running). Best-effort: a
+      // failed minimize must never fail the turn.
+      if (recovery.action === "SAFE_START" && effectiveMode === "background" && anchorTargetId) {
+        try {
+          const info = await cdp.send("Browser.getWindowForTarget", { targetId: anchorTargetId }).catch(() => null);
+          if (info && typeof info.windowId !== "undefined") {
+            await cdp.send("Browser.setWindowBounds", {
+              windowId: info.windowId,
+              bounds: { windowState: "minimized" },
+            }).catch(() => {});
+          }
+        } catch {}
       }
       if (signal?.aborted) {
         const err = new Error("Operation cancelled");

@@ -77,6 +77,9 @@ function restoreTurnFromResult(record, fallbackCreatedAt) {
     evidence: record.evidence ?? null,
     promptPreview: record.promptPreview ?? "",
     downloads: record.downloads ?? null,
+    // R37/item 4 (N2): the effective mode + downgrade reason survive a
+    // broker restart instead of falling back to the requested mode.
+    browser: record.browser ?? null,
   };
 }
 
@@ -109,6 +112,9 @@ function restoreTurnFromStore(record, fallbackCreatedAt) {
     reason: record.reason ?? null,
     evidence: record.evidence ?? null,
     downloads: record.downloads ?? null,
+    // R37/item 4 (N2): the effective mode + downgrade reason survive a
+    // broker restart instead of falling back to the requested mode.
+    browser: record.browser ?? null,
   };
 }
 
@@ -284,6 +290,13 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
           // even when the engine captured them.
           ...(result?.downloads != null ? { downloads: result.downloads } : {}),
           ...(result?.geminiMode != null ? { geminiMode: result.geminiMode } : {}),
+          // R37/item 4 (N2): the engine result's browser block carries
+          // the effective mode + downgrade reason; dropping it here is
+          // why `wfa cdp ask --mode headless` still reported
+          // mode=headless with no modeRequested/modeDowngradeReason.
+          // The broker ask --wait --json path prints the turn record
+          // itself, so it picks this up with no further change.
+          ...(result?.browser != null ? { browser: result.browser } : {}),
         });
         const current = turns.get(turn.id);
         if (current && current.state === "failed" && current.sendCommittedAt == null &&

@@ -74,6 +74,10 @@ export async function recordResult(home, turn) {
     finishedAt: turn.finishedAt ?? null,
     promptPreview: buildPromptPreview(turn),
     downloads: turn.downloads ?? null,
+    // R37/item 4 (N2): same round-trip as the turn record — a completed
+    // turn restored after a broker restart still reports the effective
+    // mode + downgrade reason.
+    browser: turn.browser ?? null,
   };
 
   await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
