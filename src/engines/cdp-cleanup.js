@@ -885,6 +885,12 @@ export async function deleteOneOffConversation({
   connect,
   driver,
   adapters,
+  // R47 — opt-in plumbing for the --url path only: when set, a
+  // browser-confirmed gone return also carries the browser-flow
+  // evidence (the "/" landing and the tabs opened). Off by default,
+  // so the ask / fan-out / broker auto-cleanup callers keep the exact
+  // bare gone shape.
+  includeGoneEvidence = false,
 } = {}) {
   const effectiveHome = home || getHomeDir();
   if (provider === undefined || !CLEANUP_PROVIDERS.includes(provider)) {
@@ -958,7 +964,26 @@ export async function deleteOneOffConversation({
     // auto-cleanup callers agree with the bulk path. Only an exact "/"
     // counts; any other mismatch stays a real failure below.
     if (outcome?.reason === "target_url_mismatch" && outcome?.actual === "/") {
-      return { status: "gone", provider, conversationUrl, reason: "conversation_gone" };
+      // R47 — the --url path asked for gone evidence (includeGoneEvidence):
+      // the tab that was opened and the "/" landing that IS the gone
+      // signal ride along so the caller can record the browser flow.
+      // Only when present, so a caller without the flag — and any
+      // outcome without the evidence — keeps the exact bare shape.
+      // Never menuOpenMs: no delete menu opens for a gone session, so
+      // it would be null and meaningless here. `deletes` is likewise
+      // not surfaced: it counts a delete attempt, not a deletion.
+      return {
+        status: "gone",
+        provider,
+        conversationUrl,
+        reason: "conversation_gone",
+        ...(includeGoneEvidence && typeof deleteConversation?.stats?.tabsOpened === "number"
+          ? { tabsOpened: deleteConversation.stats.tabsOpened }
+          : {}),
+        ...(includeGoneEvidence && typeof outcome?.actual === "string"
+          ? { actual: outcome.actual }
+          : {}),
+      };
     }
     // Round 18, item 1: pass the adapter's delete diagnostics through so
     // result.cleanup carries them (menu-not-opened vs item-not-found).
@@ -1126,6 +1151,10 @@ export async function runCdpCleanup({
       ...(connect !== undefined ? { connect } : {}),
       ...(driver !== undefined ? { driver } : {}),
       ...(adapters !== undefined ? { adapters } : {}),
+      // R47 — a --force run re-checks the browser even for a tombstoned
+      // URL, so ask for the gone evidence it may need below; a non-force
+      // run never passes the flag.
+      ...(force ? { includeGoneEvidence: true } : {}),
     });
     urlSession.wouldDelete = [];
     if (outcome?.status === "deleted") {
@@ -1144,6 +1173,16 @@ export async function runCdpCleanup({
       // shape as the bulk path's gone entries; the run stays "done"
       // so the CLI exit code is 0.
       const goneEntry = { conversationUrl: targetUrl, reason: "conversation_gone" };
+      // R47 — a --force run that finds the session gone in the browser
+      // records the browser flow that proved it: the tab opened and
+      // the "/" landing. Gated strictly on force, so a first-time
+      // (non-force) browser-gone keeps the exact bare shape above, and
+      // the store-skip entry is untouched. Never menuOpenMs: no delete
+      // menu opens for a gone session.
+      if (force) {
+        if (typeof outcome?.tabsOpened === "number") goneEntry.tabsOpened = outcome.tabsOpened;
+        if (typeof outcome?.actual === "string") goneEntry.actual = outcome.actual;
+      }
       urlSession.gone = [goneEntry];
       urlAggregate.gone = [goneEntry];
       urlAggregate.wouldDelete = [];
