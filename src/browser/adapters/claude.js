@@ -516,6 +516,15 @@ export function buildReadStateJs() {
 // apart again.
 const claudeDeleteMenuContainersSelector = '[role="menu"], [data-state="open"], [class*="menu-popup"]';
 
+// R42/item 1 — the live confirm dialog (2026-11-29
+// claude-delete-dom-probe) is a DIV class cds-dialog-regions; its role
+// was never captured in the probe, so a role-only query can miss a
+// dialog that did open (the R40/R41 live shape: menu closes, no dialog
+// found, session still there). The class is an additional selector —
+// findConfirmDialog still gates on the confirm text, so a wrong match
+// needs the live dialog wording too.
+const claudeDeleteDialogSelector = 'div[role="dialog"][aria-modal="true"], [role="dialog"], div[class*="cds-dialog-regions"]';
+
 const claudeDeleteHelpersJs = `
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -583,7 +592,7 @@ const claudeDeleteStateJs = `
         if (isVisible(it)) items.push(firstLine(it));
       }
     }
-    const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [role="dialog"]')].filter(isVisible);
+    const dialogs = [...document.querySelectorAll('${claudeDeleteDialogSelector}')].filter(isVisible);
     const dialogButtons = [];
     for (const d of dialogs) {
       for (const b of d.querySelectorAll("button")) {
@@ -604,7 +613,7 @@ const claudeDeleteStateJs = `
 
 const claudeDeleteConfirmDialogJs = `
   const findConfirmDialog = () => {
-    const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [role="dialog"]')].filter(isVisible);
+    const dialogs = [...document.querySelectorAll('${claudeDeleteDialogSelector}')].filter(isVisible);
     // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
     // confirm dialog says "删除 1 个会话？这 1 个会话将被永久删除。
     // 此操作无法撤销。" with "取消" / "删除" buttons (no aria-labels).
@@ -803,10 +812,24 @@ ${claudeDeleteStateJs}
     if (!preClickMenuToken) {
       return { success: false, reason: "delete_token_missing", menuSeenAt: null, diagnostics: { deleteState: deleteState() } };
     }
+    const isDeleteText = (el) => {
+      const t = firstLine(el);
+      return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+    };
+    const itemRect = (el) => {
+      const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      return { x: r ? (r.x != null ? r.x : r.left || 0) : 0, y: r ? (r.y != null ? r.y : r.top || 0) : 0, width: r ? r.width || 0 : 0, height: r ? r.height || 0 : 0 };
+    };
+    const describeItem = (el) => ({ text: firstLine(el), rect: itemRect(el) });
     let menuSeen = false;
     let menuSeenAt = null;
     let seenMenuItems = [];
-    const deleteItem = await waitFor(() => {
+    // R42/item 1 — collect Delete hits across ALL unstamped visible
+    // menus (dedupe by element: one item can sit under two matching
+    // containers, e.g. an outer [data-state="open"] wrapper around the
+    // menu-popup). Exactly one hit is the item; more than one distinct
+    // hit is ambiguous — fail closed instead of taking the first/last.
+    const found = await waitFor(() => {
       const menus = [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible)
         .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
       if (menus.length > 0) {
@@ -816,23 +839,27 @@ ${claudeDeleteStateJs}
           [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible).map((it) => firstLine(it))
         );
       }
-      for (let i = menus.length - 1; i >= 0; i -= 1) {
-        const items = [...menus[i].querySelectorAll('[role="menuitem"]')].filter(isVisible);
-        const hit = items.find((el) => {
-          const t = firstLine(el);
-          return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
-        });
-        if (hit) return hit;
+      const seen = new Set();
+      const hits = [];
+      for (const m of menus) {
+        for (const it of [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible)) {
+          if (isDeleteText(it) && !seen.has(it)) { seen.add(it); hits.push(it); }
+        }
       }
-      return null;
+      if (hits.length === 0) return null;
+      return { hits };
     }, 5000, 250);
-    if (!deleteItem) {
+    if (!found) {
       if (!menuSeen) {
         return { success: false, reason: "delete_menu_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, waitedMs: 5000 } };
       }
       return { success: false, reason: "delete_menu_item_not_found", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, seenMenuItems } };
     }
-    const rect = typeof deleteItem.getBoundingClientRect === "function" ? deleteItem.getBoundingClientRect() : null;
+    if (found.hits.length > 1) {
+      return { success: false, reason: "delete_item_ambiguous", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, seenMenuItems, matchedItems: found.hits.map(describeItem) } };
+    }
+    const deleteItem = found.hits[0];
+    const rect = itemRect(deleteItem);
     let itemHovered = null;
     try {
       itemHovered = (typeof deleteItem.matches === "function") ? deleteItem.matches(":hover") : null;
@@ -841,13 +868,163 @@ ${claudeDeleteStateJs}
     }
     return {
       success: true,
-      rect: { x: rect ? (rect.x != null ? rect.x : rect.left || 0) : 0, y: rect ? (rect.y != null ? rect.y : rect.top || 0) : 0, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+      rect,
       menuItem: describeBtn(deleteItem),
       menuSeenAt,
       hovered: itemHovered,
+      matchedItems: [describeItem(deleteItem)],
     };
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+// R42/item 1 — pre-click re-location + click-point verification for
+// the Delete item (same contract as ChatGPT's buildDeleteClickPointJs,
+// but for the menu item instead of the menu button): the phase-2a rect
+// is hundreds of ms old by the time the del clicks (hover move + 500 ms
+// dwell + hover-check evaluate), and R41 live proved a click can land
+// without opening the dialog — so right before the click, re-find the
+// item, and check with elementFromPoint that the topmost element at the
+// click point is the item or one of its descendants. A definite "not
+// the item" fails closed with delete_item_click_point_blocked instead
+// of clicking blindly; more than one distinct Delete item fails closed
+// with delete_item_ambiguous (same rule as phase 2a). When the page has
+// no elementFromPoint (older mocks), the check is unverifiable, not a
+// failure — the del proceeds on the hover evidence (isItem null).
+export function buildDeleteMenuItemClickPointJs(targetUrl, preClickMenuToken, point) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteStateJs}
+  const preClickMenuToken = ${JSON.stringify(preClickMenuToken || null)};
+  const clickedPoint = ${JSON.stringify(point && typeof point.x === "number" && typeof point.y === "number" ? { x: point.x, y: point.y } : null)};
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname, menuSeenAt: null };
+    }
+    if (!preClickMenuToken) {
+      return { success: false, reason: "delete_token_missing", menuSeenAt: null, diagnostics: { deleteState: deleteState() } };
+    }
+    if (!clickedPoint) {
+      return { success: false, reason: "delete_item_click_point_blocked", menuSeenAt: null, diagnostics: { deleteState: deleteState(), clickedPoint: null } };
+    }
+    const isDeleteText = (el) => {
+      const t = firstLine(el);
+      return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+    };
+    const itemRect = (el) => {
+      const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      return { x: r ? (r.x != null ? r.x : r.left || 0) : 0, y: r ? (r.y != null ? r.y : r.top || 0) : 0, width: r ? r.width || 0 : 0, height: r ? r.height || 0 : 0 };
+    };
+    const describeItem = (el) => ({ text: firstLine(el), rect: itemRect(el) });
+    const describeEl = (el) => (!el ? null : {
+      tag: el.tagName || null,
+      class: (typeof el.getAttribute === "function" ? el.getAttribute("class") : null),
+      ariaLabel: (typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null),
+      text: String(el.innerText || el.textContent || "").trim().slice(0, 80),
+    });
+    let menuSeen = false;
+    let menuSeenAt = null;
+    let seenMenuItems = [];
+    const found = await waitFor(() => {
+      const menus = [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible)
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+      if (menus.length > 0) {
+        menuSeen = true;
+        if (menuSeenAt === null) menuSeenAt = Date.now();
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible).map((it) => firstLine(it))
+        );
+      }
+      const seen = new Set();
+      const hits = [];
+      for (const m of menus) {
+        for (const it of [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible)) {
+          if (isDeleteText(it) && !seen.has(it)) { seen.add(it); hits.push(it); }
+        }
+      }
+      if (hits.length === 0) return null;
+      return { hits };
+    }, 2000, 100);
+    if (!found) {
+      if (!menuSeen) {
+        return { success: false, reason: "delete_menu_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState(), clickedPoint } };
+      }
+      return { success: false, reason: "delete_menu_item_not_found", menuSeenAt, diagnostics: { deleteState: deleteState(), seenMenuItems, clickedPoint } };
+    }
+    if (found.hits.length > 1) {
+      return { success: false, reason: "delete_item_ambiguous", menuSeenAt, diagnostics: { deleteState: deleteState(), seenMenuItems, matchedItems: found.hits.map(describeItem), clickedPoint } };
+    }
+    const item = found.hits[0];
+    const rect = itemRect(item);
+    const hasElementFromPoint = typeof document.elementFromPoint === "function";
+    const top = hasElementFromPoint ? document.elementFromPoint(clickedPoint.x, clickedPoint.y) : null;
+    if (!hasElementFromPoint) {
+      return { success: true, rect, topmost: null, isItem: null, elementFromPointUnavailable: true, menuSeenAt, matchedItemCount: 1 };
+    }
+    let isItem = false;
+    let n = top;
+    while (n) {
+      if (n === item) { isItem = true; break; }
+      n = n.parentElement;
+    }
+    if (!isItem) {
+      return { success: false, reason: "delete_item_click_point_blocked", menuSeenAt, diagnostics: { deleteState: deleteState(), topmost: describeEl(top), itemRect: rect, clickedPoint, matchedItems: [describeItem(item)] } };
+    }
+    return { success: true, rect, topmost: describeEl(top), isItem: true, menuSeenAt, matchedItemCount: 1 };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+// R42/item 1 — immediate post-click snapshot, run by the del right
+// after the trusted item click (before the 5 s dialog wait in phase
+// 2b): the wait only reports the state at the END of the wait, so a
+// dialog that flashes, or a menu that closes instantly, is invisible
+// to the next round. The snapshot is menu/dialog state at click time,
+// a broader dialog scan (role=dialog OR the live cds-dialog-regions
+// class, so a dialog the finder misses still shows up), and the
+// topmost element at the click point. Best-effort: the del ignores a
+// throwing snapshot and continues to phase 2b.
+export function buildDeletePostClickSnapshotJs(targetUrl, point) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteStateJs}
+${claudeDeleteConfirmDialogJs}
+  try {
+    const clickedPoint = ${JSON.stringify(point && typeof point.x === "number" && typeof point.y === "number" ? { x: point.x, y: point.y } : null)};
+    const top = (typeof document.elementFromPoint === "function" && clickedPoint)
+      ? document.elementFromPoint(clickedPoint.x, clickedPoint.y) : null;
+    const describeEl = (el) => (!el ? null : {
+      tag: el.tagName || null,
+      class: (typeof el.getAttribute === "function" ? el.getAttribute("class") : null),
+      ariaLabel: (typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null),
+      text: String(el.innerText || el.textContent || "").trim().slice(0, 80),
+    });
+    const dialogCandidates = [...document.querySelectorAll('${claudeDeleteDialogSelector}')].filter(isVisible).map((d) => {
+      const text = String(d.innerText || "");
+      return {
+        text: text.slice(0, 120),
+        matchesConfirmText: text.indexOf("删除 1 个会话") !== -1 || text.indexOf("永久删除") !== -1 || text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("Delete conversation") !== -1,
+      };
+    });
+    const state = deleteState();
+    return {
+      success: true,
+      snapshot: {
+        ...state,
+        dialogCandidates,
+        topmostAtClickPoint: describeEl(top),
+        clickedPoint,
+        confirmDialogFound: findConfirmDialog() !== null,
+        atMs: Date.now(),
+      },
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
   }
 })()`;
 }

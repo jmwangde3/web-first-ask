@@ -208,6 +208,12 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
       // carries no signal, so it never mints a key — same only-when-real
       // rule as phase1TabState / settle / hydration.
       let clickPoint = null;
+      // R42 item 1 — menu/dialog snapshot taken IMMEDIATELY after the
+      // trusted Delete-item click (set below). The 5 s dialog wait in
+      // phase 2b only reports the state at the END of the wait, so a
+      // dialog that flashes (or a menu that closes instantly) is
+      // invisible without it. Only a real snapshot mints the key.
+      let postClickState = null;
       // R35 item 5 — scroll story captured from the settle probe and
       // phase 1 (both run the same lookup): the scroll snapshot, and
       // whether the button had to be scrolled into view. Merged into
@@ -691,6 +697,31 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                       ? () => adapter.buildDeleteMenuItemHoverCheckJs(conversationUrl, phase1.preClickMenuToken)
                       : null);
                   itemHoverCheck = itemHover.check;
+                  // R42/item 1 — re-locate the item right before the
+                  // click and verify the click point: the phase-2a rect
+                  // is hundreds of ms old by now (hover move + 500 ms
+                  // dwell + hover-check evaluate), and R41 live proved
+                  // a click can land without opening the dialog. A
+                  // re-located item whose topmost element at the click
+                  // point is not the item (or its descendant) fails
+                  // closed with a new reason instead of clicking
+                  // blindly. Adapter-gated: an adapter without the
+                  // builder keeps the old behaviour (the hover already
+                  // proved the point is on the item). A throwing check
+                  // never blocks the click — only a definite "not the
+                  // item" verdict does.
+                  if (typeof adapter?.buildDeleteMenuItemClickPointJs === "function") {
+                    let clickCheck = null;
+                    try {
+                      clickCheck = await evalJs(adapter.buildDeleteMenuItemClickPointJs(conversationUrl, phase1.preClickMenuToken, itemPoint));
+                    } catch {
+                      clickCheck = null;
+                    }
+                    if (clickCheck && clickCheck.success === false) {
+                      stats.deletes += 1;
+                      return failResult(clickCheck);
+                    }
+                  }
                   try {
                     await driver.dispatchTrustedClick(cdp, tab.sessionId, itemPoint, {
                       from: itemHover.done ? itemPoint : itemApproachFrom,
@@ -707,6 +738,18 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                       ...(item.menuItem && typeof item.menuItem === "object" ? { menuItem: item.menuItem } : {}),
                     });
                   }
+                  // R42/item 1 — immediate post-click snapshot (see
+                  // above): the dialog wait below only reports the
+                  // state at the END of the wait. Best-effort: a
+                  // throwing snapshot never fails the delete.
+                  if (typeof adapter?.buildDeletePostClickSnapshotJs === "function") {
+                    try {
+                      const snap = await evalJs(adapter.buildDeletePostClickSnapshotJs(conversationUrl, itemPoint));
+                      if (snap?.success && snap.snapshot && typeof snap.snapshot === "object") postClickState = snap.snapshot;
+                    } catch {
+                      postClickState = null;
+                    }
+                  }
                   let confirm;
                   try {
                     confirm = await evalJs(adapter.buildDeleteConfirmJs(conversationUrl, phase1.menuButton));
@@ -714,7 +757,7 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                     stats.deletes += 1;
                     const settle = settleDiagnostics();
                     const hydration = hydrationDiagnostics();
-                    const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics() };
+                    const extra = { ...(phase1TabState || {}), ...(settle ? { settle } : {}), ...(hydration ? { hydration } : {}), ...(clickPoint ? { clickPoint } : {}), ...scrollDiagnostics(), ...(postClickState ? { postClickState } : {}) };
                     return {
                       success: false,
                       reason: error?.message || String(error),
@@ -727,7 +770,13 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
                     const scroll = scrollDiagnostics();
                     return { success: true, menuOpenMs: menuOpenMs(item), ...(Object.keys(scroll).length ? { diagnostics: scroll } : {}) };
                   }
-                  return failResult(confirm);
+                  // R42/item 1 — the confirm object carries no
+                  // menuSeenAt, so the menu-open latency was null for
+                  // the whole new flow (the R41 live menuOpenMs=null
+                  // artifact): reuse phase 2a's sighting instead. The
+                  // immediate post-click snapshot rides along when one
+                  // was captured.
+                  return failResult({ ...confirm, menuSeenAt: item.menuSeenAt ?? null }, { ...(postClickState ? { postClickState } : {}) });
                 }
                 // Degenerate item rect: no trusted-click target — fall
                 // through to the old phase-2 evaluate below (synthetic
