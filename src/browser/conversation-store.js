@@ -58,6 +58,33 @@ export function isValidConversationUrl(provider, value) {
   return false;
 }
 
+// R46/item 12 — derive the conversation id from a validated conversation
+// URL: the last path segment of /c/<id> (ChatGPT), /app/<id> (Gemini) or
+// /chat/<id> (Claude). Reliable for every URL isValidConversationUrl
+// accepts, because the path regexes pin exactly that shape. It is NOT
+// reliable for Gemini's /u/<n>/app/<id> form: that form fails
+// isValidConversationUrl, so --url already rejects it before this runs —
+// no URL-keyed fallback is kept for it, the rejection is the limit.
+export function getConversationIdFromUrl(provider, value) {
+  if (!isValidConversationUrl(provider, value)) return null;
+  const pathname = new URL(value).pathname.replace(/\/+$/, "");
+  const id = pathname.split("/").pop();
+  return id || null;
+}
+
+// R46/item 12 — canonical form for store comparisons: the validated URL
+// with search/hash dropped and a trailing slash stripped, so
+// `https://chatgpt.com/c/<id>`, `.../<id>/` and `.../<id>?x=1` all match
+// the same record. isValidConversationUrl already ignores search/hash
+// when validating (it only tests pathname), so without this a second
+// --url run in a different normal form would miss the stamp.
+export function normalizeConversationUrl(provider, value) {
+  if (!isValidConversationUrl(provider, value)) return null;
+  const parsed = new URL(value);
+  const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+  return `https://${parsed.hostname}${pathname}`;
+}
+
 export function getConversationSessionPath(home, provider, conversationId) {
   assertIdentity(provider, conversationId);
   const root = home || getHomeDir();
@@ -305,6 +332,10 @@ export async function markDeleted(home, provider, conversationId, targetUrl, sta
   if (!isValidConversationUrl(provider, targetUrl)) {
     throw new Error("INVALID_CONVERSATION_URL");
   }
+  // R46/item 12 — compare canonical forms: a record stored as
+  // /c/<id> must match a --url run passed as /c/<id>/ (or with a query),
+  // and a new retired entry stores the canonical form.
+  const normalizedTarget = normalizeConversationUrl(provider, targetUrl);
 
   const existing = await loadSession(home, provider, conversationId);
   if (!existing) return null;
@@ -314,7 +345,7 @@ export async function markDeleted(home, provider, conversationId, targetUrl, sta
   const retired = Array.isArray(existing.retired) ? [...existing.retired] : [];
 
   for (let i = 0; i < retired.length; i++) {
-    if (retired[i].conversationUrl === targetUrl) {
+    if (normalizeConversationUrl(provider, retired[i].conversationUrl) === normalizedTarget) {
       retired[i] = {
         ...retired[i],
         // R31 defect B — "gone" (positively confirmed absent) leaves the
@@ -328,9 +359,9 @@ export async function markDeleted(home, provider, conversationId, targetUrl, sta
     }
   }
 
-  if (!updated && existing.conversationUrl === targetUrl) {
+  if (!updated && normalizeConversationUrl(provider, existing.conversationUrl) === normalizedTarget) {
     retired.push({
-      conversationUrl: targetUrl,
+      conversationUrl: normalizedTarget,
       invalidatedReason: existing.invalidatedReason || "invalidated",
       deletedAt: status === "deleted" || status === "gone" ? now : null,
       cleanupStatus: status,
@@ -351,6 +382,66 @@ export async function markDeleted(home, provider, conversationId, targetUrl, sta
     createdAt: existing.createdAt,
     retired,
   });
+}
+
+// R46/item 12 — stamp a deleted/gone record for one URL, creating the
+// session record when none exists (one-off sessions never wrote one).
+// The id is derived from the URL (getConversationIdFromUrl) and the
+// record is minted with saveSession's defaults — turnCount 0 and,
+// critically, createdByRun false with no createdRunId — so it is a
+// tombstone only: listCreatedConversations never picks it (or its
+// retired entries) up, bulk --all behaviour is unchanged, and a deleted
+// session can never be resurrected into the delete set. When a record
+// already exists it is left otherwise untouched: markDeleted stamps the
+// retired[] entry, preserving whatever createdByRun the session had (a
+// named session deleted via --url keeps its true flag, but the entry's
+// deletedAt still excludes it from the bulk set). Only "deleted"/"gone"
+// stamp deletedAt; "failed" keeps it null so the URL stays retryable.
+// Returns the saved record, or null when the URL cannot be derived.
+export async function recordDeletedConversationUrl(home, provider, targetUrl, status = "deleted") {
+  if (!isValidConversationUrl(provider, targetUrl)) return null;
+  const conversationId = getConversationIdFromUrl(provider, targetUrl);
+  if (!conversationId) return null;
+  const normalized = normalizeConversationUrl(provider, targetUrl);
+  const existing = await loadSession(home, provider, conversationId);
+  if (!existing) {
+    await saveSession(home, provider, conversationId, {
+      conversationUrl: normalized,
+      turnCount: 0,
+    });
+  }
+  const stamped = await markDeleted(home, provider, conversationId, normalized, status);
+  // markDeleted only stamps when the record's current URL (or a retired
+  // entry) matches the target. A record whose current URL is null
+  // (invalidated) or a different URL for the same id would leave no
+  // stamp, so the next --url run would miss it: verify, and append the
+  // tombstone entry directly when the stamp did not land. "failed" never
+  // stamps by design (deletedAt stays null), so it skips this fallback.
+  if ((status === "deleted" || status === "gone")
+    && !(await findDeletedConversationUrl(home, provider, normalized))) {
+    const session = await loadSession(home, provider, conversationId);
+    if (!session) return stamped;
+    const now = new Date().toISOString();
+    const retired = [...(Array.isArray(session.retired) ? session.retired : [])];
+    retired.push({
+      conversationUrl: normalized,
+      invalidatedReason: session.invalidatedReason || "invalidated",
+      deletedAt: now,
+      cleanupStatus: status,
+      cleanupAttemptedAt: now,
+      createdByRun: session.createdByRun ?? false,
+      createdRunId: session.createdRunId ?? null,
+    });
+    return saveSession(home, provider, conversationId, {
+      conversationUrl: session.conversationUrl,
+      turnCount: session.turnCount,
+      invalidated: session.invalidated,
+      invalidatedReason: session.invalidatedReason,
+      createdAt: session.createdAt,
+      retired,
+    });
+  }
+  return stamped;
 }
 
 export async function markInvalid(home, provider, conversationId, reason) {
@@ -424,22 +515,25 @@ export async function listCreatedConversations(home, provider, conversationId, {
 // (stored) session deleted through the bulk path is stamped into its
 // record's `retired[]` by markDeleted (`deletedAt` set, `cleanupStatus`
 // "deleted" or "gone"), so a later `cleanup --url` for the same URL can
-// be answered from the record without opening a browser. Only a
+// be answered from the record without opening a browser. R46/item 12 —
+// a one-off session deleted through `cleanup --url` (or the auto-cleanup
+// in deleteOneOffConversation) now also leaves a tombstone record via
+// recordDeletedConversationUrl, so the same lookup covers it. Only a
 // `deletedAt` stamp counts: a "failed" entry keeps `deletedAt` null, so a
-// real failure stays retryable. URL-only / one-off sessions never write a
-// store record (runCdpTurn saves a session only when a conversationId
-// exists), so for them there is no record that could be consulted —
-// callers must fall through to the browser path for those. Returns
+// real failure stays retryable. Comparisons use the canonical URL form
+// (normalizeConversationUrl), so a trailing slash or query on either side
+// cannot miss the stamp. Returns
 // { conversationId, deletedAt, cleanupStatus } or null.
 export async function findDeletedConversationUrl(home, provider, targetUrl) {
   if (!PROVIDERS.has(provider) || !isValidConversationUrl(provider, targetUrl)) return null;
+  const normalizedTarget = normalizeConversationUrl(provider, targetUrl);
   const root = home || getHomeDir();
   const identities = await listSessionIdentities(root, { providers: [provider] });
   for (const identity of identities) {
     const session = await loadSession(root, identity.provider, identity.conversationId);
     if (!session) continue;
     for (const entry of Array.isArray(session.retired) ? session.retired : []) {
-      if (entry?.conversationUrl === targetUrl && entry?.deletedAt != null) {
+      if (normalizeConversationUrl(provider, entry?.conversationUrl) === normalizedTarget && entry?.deletedAt != null) {
         return {
           conversationId: identity.conversationId,
           deletedAt: entry.deletedAt,

@@ -859,8 +859,12 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
 // normalizedConversationId) — so the store-based cleanup cannot see them.
 // The only handle on a one-off conversation is the turn's own
 // conversationUrl, which is exactly what this deletes: the URL this run
-// just completed. It never deletes anything else (no store lookup, no
-// list), and the tab the delete runs in is closed afterwards. The turn's
+// just completed. R46/item 12 — a successful delete (or a
+// browser-confirmed gone) does now write one record: a tombstone via
+// recordDeletedConversationUrl (createdByRun false), so a later
+// `cleanup --url` for the same URL skips without browser contact; the
+// bulk set never sees it. It never deletes anything else (no store
+// lookup, no list), and the tab the delete runs in is closed afterwards. The turn's
 // own tab is NOT closed here or by the engine: completed turns keep their
 // work tab (R36 N2 — runCdpTurn's finally only closes the CDP connection,
 // it never closes the tab), so even a completed one-off turn whose session
@@ -920,6 +924,24 @@ export async function deleteOneOffConversation({
     cdp = await connectFn(recovery.chrome.port);
     deleteConversation = makeDeleteConversation({ cdp, driver: driverImpl, adapters: adaptersImpl });
     const outcome = await deleteConversation({ provider, conversationUrl });
+    // R46/item 12 — a --url delete that succeeds, or a browser-confirmed
+    // gone, leaves a tombstone the next --url run can consult: the R45
+    // skip could only fire for bulk-deleted named sessions because this
+    // path never called markDeleted and one-off sessions never had a
+    // store record at all. recordDeletedConversationUrl derives the id
+    // from the URL and mints a createdByRun:false record when needed, so
+    // the bulk set never sees it. Best-effort and silent: a store
+    // failure must never turn a successful delete into a failure, and a
+    // "failed" outcome stamps nothing (deletedAt stays null, retryable).
+    if (outcome?.success
+      || (outcome?.reason === "target_url_mismatch" && outcome?.actual === "/")) {
+      try {
+        await defaultConversationStore.recordDeletedConversationUrl(
+          effectiveHome, provider, conversationUrl,
+          outcome?.success ? "deleted" : "gone",
+        );
+      } catch {}
+    }
     if (outcome?.success) {
       // R28 item 2 — the cleanup record carries the menu-open latency:
       // a number from the two-phase delete, null when the menu never
@@ -1061,13 +1083,15 @@ export async function runCdpCleanup({
     // browser contact (and before the dry-run answer, so a dry run never
     // lists an already-deleted URL as would-be-deleted): a named session
     // already stamped deleted/gone in its store record needs no second
-    // delete. The lookup only covers named (stored) sessions — URL-only /
-    // one-off sessions never write a store record, so there is nothing to
-    // consult for them and they always go to the browser below. The check
-    // is read-only and best-effort: an unreadable store, or an injected
-    // store without findDeletedConversationUrl (older mocks), falls through
-    // to the browser instead of blocking the delete. --force skips the
-    // check and deletes again unconditionally.
+    // delete. R46/item 12 — the lookup now also covers one-off sessions:
+    // deleteOneOffConversation stamps a tombstone record after a
+    // successful delete or a browser-confirmed gone, so a URL with no
+    // tombstone still goes to the browser below, but a previously
+    // deleted one skips it. The check is read-only and best-effort: an
+    // unreadable store, or an injected store without
+    // findDeletedConversationUrl (older mocks), falls through to the
+    // browser instead of blocking the delete. --force skips the check
+    // and deletes again unconditionally.
     if (!force && typeof store.findDeletedConversationUrl === "function") {
       let knownDeleted = null;
       try {

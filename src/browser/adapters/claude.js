@@ -365,17 +365,29 @@ export function buildLoginProbeJs() {
 })()`;
 }
 
-// R45/item 2 — exclude invisible H3.sr-only prefixes and
-// message-actions <time> elements from the answer text (verification
-// report item 2, code half): buildReadStateJs / buildAnswerTextJs read
-// the whole last assistant container's innerText with no exclusion, so
-// a screen-reader-only heading or the actions row's timestamp would
-// land inside answerText. The exclusion runs on a clone — the live DOM
-// is never mutated — and falls back to the uncleaned root when
-// cloneNode is unavailable, so the read never fails because of the
-// cleaning. Live symptom UNCONFIRMED (round-41 re-reads returned exact
-// marker bodies), so this is the exclusion + tests, not a claimed live
-// fix.
+// R46 Fail 1 — exclude ALL non-text UI chrome from the answer text
+// (round-45 live verification of `ee1759e`: `cdp read --url` returned
+// `R45_CLAUDE` + PUA icon glyphs + `现在`). The R45 selector
+// "h3.sr-only, message-actions time" never matched live:
+// `message-actions time` selects a <time> inside a <message-actions>
+// ELEMENT, but the live DOM carries [data-testid="message-actions"],
+// an attribute, not an element name — so the <time> removal matched
+// nothing, and the whole actions container (glyph buttons + time)
+// stayed in the answer container's innerText. The R45 fixture made
+// the same mistake (a <MESSAGE-ACTIONS> element), which is why its
+// tests passed while the live read was contaminated.
+//
+// The exclusion now removes, from a clone — the live DOM is never
+// mutated — the whole [data-testid*="message-actions"] container,
+// h3.sr-only, and any remaining time / button elements (stray
+// timestamps and action buttons outside the actions container).
+// Buttons/time inside an assistant turn are UI chrome, not message
+// content; code fences are unaffected (pre/code hold text, not
+// buttons), and withCodeFences still rebuilds fences from the cleaned
+// clone. Falls back to the uncleaned root when cloneNode is
+// unavailable, so the read never fails because of the cleaning.
+// Container selectors (assistantMessageSelector etc.) are still
+// UNVERIFIED guesses — out of scope for this round.
 const claudeAnswerCleanJs = `
   const cleanAnswerRoot = (root) => {
     if (!root) return root;
@@ -383,7 +395,7 @@ const claudeAnswerCleanJs = `
       if (typeof root.cloneNode !== "function") return root;
       const copy = root.cloneNode(true);
       if (copy && typeof copy.querySelectorAll === "function") {
-        for (const el of [...copy.querySelectorAll("h3.sr-only, message-actions time")]) {
+        for (const el of [...copy.querySelectorAll('h3.sr-only, [data-testid*="message-actions"], time, button')]) {
           try { if (typeof el.remove === "function") el.remove(); } catch (e) {}
         }
       }
@@ -418,8 +430,9 @@ export function buildReadStateJs() {
   const LABEL_RE = /^(代码|CODE|Code|code|[A-Za-z0-9+#._-]{1,20})$/;
 ${claudeAnswerCleanJs}
   const withCodeFences = (root) => {
-    // R45/item 2 — strip H3.sr-only / message-actions <time> from a
-    // clone before reading (see claudeAnswerCleanJs above).
+    // R46 Fail 1 — strip all UI chrome (actions container, h3.sr-only,
+    // time, button) from a clone before reading (see
+    // claudeAnswerCleanJs above).
     root = cleanAnswerRoot(root);
     let text = String((root && (root.innerText || root.textContent)) || "").trim();
     const blocks = root && typeof root.querySelectorAll === "function"
