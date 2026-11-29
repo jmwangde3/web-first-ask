@@ -7,32 +7,9 @@
 This is the **wfa-side** list: defects in the native CDP engine (`wfa cdp`), the broker (`wfa broker`) and the
 provider adapters. Upstream ask-bridge defects (U1–U19) live in [`known-issues.md`](known-issues.md).
 
-State of `main` when this list was updated: `3e12485` (implementation & verification tracked on branch `neon`,
-538+ tests on Node.js >= 22.15, zero runtime dependencies).
-
-## Status summary (2026-11-26, branch `neon`)
-
-| ID | Summary | Status on `neon` | Notes |
-|---|---|---|---|
-| **D1** | `--no-wait` broker idle exit | **Live pass** | Broker stays alive past idle window; `read --task-id` returns `completed` |
-| **D2** | First read after reopen returns `unconfirmed` | **Live pass** | Bounded hydration poll; first read returns `completed` in ~3.1 s |
-| **D3** | Attachment upload false positive | **Live pass (CDP) / fixed (broker)** | Fixed 0-height wrapper false positive, broker `POST /turns` `files` drop, `broker ask --file`, and full upload diagnostics |
-| **D4** | Long answer truncated to first line | **Live pass** | Gemini `div.collapsible-content-wrapper` `textContent` fallback; 15,866 / 15,866 exact readback |
-| **D5** | Gemini background multi-minute pause | **Root cause merged into D4; needs >=5 runs** | Previous 420 s stalls were D4 collapsed `innerText` misreads; added stale-pending fallback; single run 35.4 s with 0 pauses |
-| **D6** | Continuation `composer_stop_state` | **Not reproduced; diagnostics added** | Preserves G1 R2 gate and captures `stopDiagnostics` if it recurs |
-| **D7** | Cloudflare / Google `/sorry` interstitial | **Unit pass + `/sorry` fast-fail live** | Parks tab to `about:blank`; `/sorry` fast-failed at 3.6 s |
-| **D8** | Background tab hang / focus steal | **Live pass** | `Emulation.setFocusEmulationEnabled` + activate fallback; 1.9 s read, foreground unchanged |
-| **D9** | Gemini ignores reused `--conversation-id` | **Closed (not reproduced)** | Verified twice (`live-d9-test-1`, `d9-neon-2601`): `userTurns` 1→2 on same URL |
-| **D10** | `--restore-last-session` triggers `/sorry` | **Live pass (resolved)** | Flag removed; ChatGPT & Google persistent cookies survive normal close and `taskkill /F /T` with 0 restored tabs |
-| **F1** | Gemini Task mode over CDP | **Live pass** | Segmented button toggle + Task ACK confirmation; new Gemini sessions default to `task` |
-| **F2** | Concurrent multi-provider runs | **Live pass** | `--providers chatgpt,gemini` (and default when `--provider` omitted) writes separate artifacts |
-| **F3** | Extract `FILE:` blocks with integrity check | **Live pass** | `wfa cdp extract` writes verified files and rejects unclosed fences / bad diff hunks |
-| **F4** | Download provider-produced attachments | **Unit pass; live pending** | `--download-dir` + download link trigger + CDP capture & SHA-256 |
-| **F5** | Claude web adapter | **Unit pass; live pending** | `src/browser/adapters/claude.js` wired; profile currently has 0 `claude.ai` cookies |
-| **F6** | Configurable human-like pacing | **Unit pass; live pending** | `pacer.js` configurable 1–2 s casual / 4–6 s batch jitter |
-| **F7** | Clean up `wfa`-created conversations | **Live pass** | `wfa cdp cleanup` (`--task-id` / `--all` / `--keep-unfinished` / `--keep-named`); one-shot asks auto-clean on `completed` |
-| **F8** | `REPO_UNREADABLE` auto-fallback | **Unit pass; live pending** | `--fallback-bundle` wired in `cdp-cli.js` (terminal `completed` only); `--code-task` attaches repo bundle upfront |
-| **F9** | Skill slimming | **Static pass** | `skills/web-first/SKILL.md` slimmed; includes #10 Q&A rule and mandatory code-bundle contract |
+State of `main` when this list was updated: `b633e0c` (2026-11-30; Node.js >= 22.15, zero runtime dependencies).
+This branch holds the shared defect catalogue and planned work only; per-branch implementation status and live
+verification results live in each branch's own `docs/backlog.md` (`neon`, `muse`).
 
 ## Verified provider sandbox capabilities (2026-11-26)
 
@@ -344,6 +321,41 @@ retries, and without global serialization.
 it via `fs.rename(readyPath, lockPath)` while competing contenders poll `fs.readFile(lockPath)`. On Windows
 NTFS, overwriting an existing file that another handle or scanner has open returns `EPERM`. `src/broker/lifecycle.js`
 similarly overwrites `broker.lock` via `fs.rename(temp, lockPath)` while unguarded optimistic reads occur.
+
+---
+
+### D14 — Multi-line prompts fail `PROMPT_NOT_TYPED` on editor whitespace / URL linkification (P1)
+
+**Symptom.** Direct `--prompt-file` submission of multi-line prompts fails read-back verification with
+`PROMPT_NOT_TYPED` even though the full text is present in the editor, leaving leftover text behind.
+
+**Observed causes.** Rich-text editors (e.g. ChatGPT ProseMirror) expand newlines into paragraphs, strip
+trailing line spaces or whitespace-only blank lines, and insert a line break immediately before auto-linkified
+`http(s)://` URLs.
+
+**Expected.** Read-back verification tolerates editor whitespace and URL-linkification line breaks while still
+catching genuine truncation or content loss, and clears leftover editor text on a real mismatch.
+
+---
+
+### D15 — `wfa doctor` fails when legacy `ask-bridge` binary is absent (P2)
+
+**Symptom.** `wfa doctor` exits non-zero with `ASK_BRIDGE_NOT_FOUND` on installations without `ask-bridge`,
+even though `wfa cdp` and `wfa broker` do not depend on `ask-bridge`.
+
+**Expected.** `wfa doctor` validates Node.js, Chrome/CDP availability, and local store health without failing on
+a missing or outdated legacy `ask-bridge` binary.
+
+---
+
+### D16 — Cleanup fails to find older conversations outside the initial sidebar page (P2)
+
+**Symptom.** Deleting older conversations returns `current_session_link_not_found` because provider sidebars
+lazy-load only the most recent ~20 sessions on initial render; multi-account URL prefixes (e.g. Gemini
+`/u/0/app/<id>` vs `/app/<id>`) can also trigger false `target_url_mismatch`.
+
+**Expected.** Cleanup scrolls the sidebar boundedly to locate older target conversations (never deleting a
+different session and never waiting unboundedly) and normalizes equivalent account-prefixed conversation paths.
 
 ---
 
