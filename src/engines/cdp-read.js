@@ -15,6 +15,8 @@ import {
   getTurn as defaultGetTurn,
 } from "../broker/client.js";
 import { sleep as defaultSleep } from "../util.js";
+import { isValidConversationUrl } from "../browser/conversation-store.js";
+import { normalizeCleanupUrlKey, readDeletedLedger as defaultReadDeletedLedger } from "../browser/cleanup-ledger.js";
 
 const ADAPTERS = Object.freeze({ chatgpt: chatgptAdapter, gemini: geminiAdapter, claude: claudeAdapter });
 const POLL_INTERVAL_MS = 500;
@@ -201,13 +203,16 @@ function mapPageState(page, turn, taskId, metadata) {
   return { ...base, status: "unconfirmed", state: "unconfirmed", reason: "no_positive_completion_signal" };
 }
 
-function findMatchingTarget(targets, targetId, conversationUrl, provider) {
+export function findMatchingTarget(targets, targetId, conversationUrl, provider, { allowLandingUrlFallback = true } = {}) {
   if (targetId) {
     const exact = targets.find((target) => target.targetId === targetId);
     if (exact) return exact;
   }
   const expected = normalizeConversationUrl(conversationUrl, provider);
   if (!expected) return null;
+  if (!allowLandingUrlFallback && !isValidConversationUrl(provider, conversationUrl)) {
+    return null;
+  }
   return targets.find((target) =>
     normalizeConversationUrl(target.url, provider) === expected
   ) || null;
@@ -223,6 +228,7 @@ export async function readConversation({
   wait = 0,
   reopenHydrateTimeoutMs = 10000,
   noReopen = false,
+  fresh = false,
   signal,
   deps = {},
 } = {}) {
@@ -486,13 +492,31 @@ export async function readConversation({
 
       if (cdp && !sessionId) {
         const targets = await listTargetsFn(cdp);
-        const target = findMatchingTarget(targets, selectedTargetId, conversationUrl, resolvedProvider);
+        const target = findMatchingTarget(targets, selectedTargetId, conversationUrl, resolvedProvider, {
+          allowLandingUrlFallback: !hasTaskId,
+        });
         const effectiveNoReopen = noReopen || terminalTurnResult?.status === "stalled";
         if (target) {
           selectedTargetId = target.targetId;
           conversationUrl = conversationUrl || (normalizeConversationUrl(target.url, resolvedProvider) ? target.url : null);
           const attached = await attachTabFn(cdp, target.targetId, { timeoutMs });
           sessionId = attached.sessionId;
+          let shouldReload = Boolean(fresh);
+          if (!shouldReload && conversationUrl) {
+            const canCheckLedger = Boolean(deps.cleanupLedger?.readDeletedLedger || home || !deps.resultStore);
+            if (canCheckLedger) {
+              const readLedgerFn = deps.cleanupLedger?.readDeletedLedger || defaultReadDeletedLedger;
+              const ledger = await readLedgerFn(effectiveHome).catch(() => ({}));
+              const key = normalizeCleanupUrlKey(conversationUrl);
+              if (key && ledger && ledger[key]) shouldReload = true;
+            }
+          }
+          if (shouldReload && typeof cdp.send === "function") {
+            try {
+              await cdp.send("Page.reload", { ignoreCache: true }, sessionId);
+              await sleepFn(Math.min(500, timeoutMs));
+            } catch {}
+          }
         } else if (!openedOnce && conversationUrl && !effectiveNoReopen) {
           openedOnce = true;
           const opened = await openTabFn(cdp, conversationUrl, { timeoutMs });

@@ -521,6 +521,7 @@ async function handleRead(argv, deps) {
     timeoutMs: timeoutSeconds * 1000,
     wait: waitSeconds * 1000,
     noReopen: Boolean(options["no-reopen"]),
+    fresh: Boolean(options.fresh),
     signal: deps.signal,
     deps: deps.readDeps || deps,
   });
@@ -1124,6 +1125,27 @@ function normalizeUrlKey(rawUrl) {
   return normalizeCleanupUrlKey(rawUrl);
 }
 
+async function closeLeftoverTabsForUrl(cdp, targetUrl, { excludeTargetId = null, driver = defaultDriver } = {}) {
+  const key = normalizeCleanupUrlKey(targetUrl);
+  if (!key || !cdp || typeof cdp.send !== "function") return 0;
+  let closed = 0;
+  try {
+    const res = await cdp.send("Target.getTargets", {});
+    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+    for (const info of infos) {
+      if (info?.type !== "page" || !info.targetId || info.targetId === excludeTargetId) continue;
+      if (normalizeCleanupUrlKey(info.url) === key) {
+        try {
+          if (typeof driver.closeTab === "function") await driver.closeTab(cdp, info.targetId);
+          else await cdp.send("Target.closeTarget", { targetId: info.targetId });
+          closed += 1;
+        } catch {}
+      }
+    }
+  } catch {}
+  return closed;
+}
+
 function isUnfinishedRecordState(record) {
   const state = String(record?.state || record?.status || "").toLowerCase();
   if (["queued", "running", "stalled", "needs_human", "takeover", "needs_user"].includes(state)) return true;
@@ -1547,6 +1569,7 @@ async function handleCleanup(argv, deps = {}) {
                 const recordDeletedFn = deps.cleanupLedger?.recordDeletedUrl || recordDeletedUrl;
                 await recordDeletedFn(home, rec.conversationUrl, { provider: prov, verified: parsed.verified ?? true });
               }
+              await closeLeftoverTabsForUrl(cdp, rec.conversationUrl, { excludeTargetId: tab?.targetId, driver });
             }
             cleaned.push({
               turnId: rec.turnId || rec.id || null,
@@ -1676,6 +1699,7 @@ async function handleCleanup(argv, deps = {}) {
         const recordDeletedFn = deps.cleanupLedger?.recordDeletedUrl || recordDeletedUrl;
         await recordDeletedFn(home, targetUrl, { provider, verified: parsed.verified ?? true });
       }
+      await closeLeftoverTabsForUrl(cdp, targetUrl, { excludeTargetId: tab?.targetId, driver });
     }
     const out = { ...parsed, provider, url: targetUrl };
     if (options.json) stdout.write(`${JSON.stringify(out, null, 2)}\n`);
