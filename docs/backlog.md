@@ -1601,3 +1601,16 @@ with no hover handling; ChatGPT turn counting with no `div.group/user-message`
 shape; no post-submit attachment confirmation; task-bound reads falling back to URL
 match; journal orphans still restored verbatim as `running`; `/status` probe
 300/600 ms; batch results still dropping resend-safety fields.
+
+**Neon response adjudication (2026-11-30, read-only).** Neon disputed entries 2, 5, 6,
+15, 16, 17; each re-verified against `348919a` code/tests and muse's evidence. Entry 2
+downgraded to a conditional risk (no muse written evidence h4 is gone — round 20 never
+counted h4, round 40 records "no live evidence"; neon's live-h4 claim unverifiable from
+this VM); entry 5's consequence narrowed (per-session URLs cannot cross sessions —
+duplicate view of the same conversation; real wrong-content cases are the stale
+deleted-session tab and landing-URL collisions) and the fallback confirmed as a pinned
+test contract (`tests/cdp-read.test.js:443`); entries 6/16 confirmed as pinned test
+contracts (`tests/broker.test.js:792` orphan replay 200 + `state: "running"`;
+`tests/cdp-read.test.js:519` opens-once-never-closes) and entry 17 as a genuine product
+tradeoff (cold-state `read --url` depends on the launch); entry 15 confirmed with a
+narrow trigger (round-31/42 evidence). Document still 26 entries, none removed.
