@@ -13,10 +13,22 @@ const tempHome = () => mkdtemp(path.join(os.tmpdir(), "wfa-broker-f1-f4-"));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function eventually(fn, limitMs = 5000) {
+  // R44/item 3: a transient fetch failure inside the poll (e.g. the 5 s
+  // AbortSignal.timeout in broker/client.js request() surfacing as
+  // BROKER_TIMEOUT/BROKER_UNREACHABLE) is "not yet", not a verdict — the
+  // old code let it throw out of the poll immediately, so a slow loaded
+  // machine could fail a polling test that would have passed a moment
+  // later (r43 live: this file failed once in the Windows serial full
+  // run, passes standalone). Real failures still fail: after the limit
+  // the helper throws assert.fail("Condition was not met").
   const until = Date.now() + limitMs;
   while (Date.now() < until) {
-    const value = await fn();
-    if (value) return value;
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch {
+      // Transient poll failure: keep waiting until the limit.
+    }
     await delay(10);
   }
   assert.fail("Condition was not met");
@@ -331,4 +343,22 @@ test("broker close waits for in-flight result persistence (slow store)", async t
   assert.equal(restored.status, 200);
   assert.equal(restored.json.state, "completed");
   assert.equal(secondRuns, 0);
+});
+
+test("R44/item 3 eventually: transient poll failures are retried until the condition holds", async () => {
+  let calls = 0;
+  const value = await eventually(async () => {
+    calls++;
+    if (calls < 3) throw new Error("transient fetch failure");
+    return "ready";
+  }, 5000);
+  assert.equal(value, "ready");
+  assert.equal(calls, 3);
+});
+
+test("R44/item 3 eventually: a poll that always fails still fails at the limit, not with the poll error", async () => {
+  await assert.rejects(
+    eventually(async () => { throw new Error("persistent fetch failure"); }, 100),
+    (error) => error instanceof assert.AssertionError && /Condition was not met/.test(error.message),
+  );
 });

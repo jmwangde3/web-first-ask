@@ -113,7 +113,13 @@ test("R43/item 1 trio: comparison notes a failed side instead of diff points", (
   assert.doesNotMatch(markdown, /Lines only in/);
 });
 
-test("R43/item 1 trio: writeTrioComparison writes comparison.md, mode 0600", async () => {
+// R44/item 1: the comparison.md file is written 0600 — POSIX only.
+// Windows ignores chmod 0600 and the file comes back 0666 (438), so
+// R43 live failed this assertion as 438 !== 384. Same treatment as
+// R37/item 1 (tests/r36-task-protocol.test.js:143): the assertion is
+// skipped on win32; product code is unchanged (writeTrioComparison
+// still passes mode: 0o600, a best-effort on Windows).
+test("R44/item 1 trio: writeTrioComparison writes comparison.md, mode 0600 (POSIX only)", { skip: process.platform === "win32" }, async () => {
   await withHome(async (home) => {
     const runDir = path.join(home, "run");
     const { comparisonPath } = await writeTrioComparison({ runDir, markdown: "# Trio\n" });

@@ -577,6 +577,22 @@ export async function readConversation({
         const latestRecord = await readResultFn(effectiveHome, taskId);
         if (latestRecord?.state === "completed" &&
             typeof latestRecord.text === "string" && latestRecord.text.trim()) {
+          // R44/item 2 (N3, contract A — N1 idempotent replay wins over
+          // fail-closed for a COMPLETED task: the store check at the top
+          // of readConversation returns before any browser logic, and
+          // every fail-closed pin uses a non-completed task): a
+          // store-served read leaves no new tab behind. If this read
+          // opened a tab to observe the conversation before the result
+          // landed, close that tab now — the store is authoritative and
+          // the tab was this read's own observation vehicle, not a tab
+          // to retain (contrast R36 N2, which retains work tabs a turn
+          // created for the user). Best-effort: a failing close never
+          // fails the read. Tabs this read attached to are never closed.
+          if (openedOnce && cdp) {
+            try {
+              await cdp.send("Target.closeTarget", { targetId: selectedTargetId });
+            } catch {}
+          }
           return directResult(latestRecord);
         }
         if (latestRecord) {
