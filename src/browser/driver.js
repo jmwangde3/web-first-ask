@@ -956,6 +956,13 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // is already satisfied (see verifyAttachments). Total attach wait is
   // at most attachmentVerifyTimeoutMs + attachmentSendReadyGraceMs.
   attachmentSendReadyGraceMs = 8000,
+  // R40/item 1a — bounded wait for a matching file input to appear
+  // before the setter runs (R39 live: the probe saw 0 inputs at attach
+  // time and 4 seconds later on an ADOPT-reused tab, so the attach
+  // failed before the page had registered its inputs). Polls the
+  // describe census; a probe that fails outright does not spin.
+  attachmentInputWaitMs = 10000,
+  attachmentInputPollIntervalMs = 500,
 } = {}) {
   if (signal?.aborted) {
     const err = new Error("Operation cancelled");
@@ -1002,6 +1009,47 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
 
   const selector = adapter.fileInputSelector || 'input[type="file"]';
 
+  // R40/item 1a — wait for the input to exist before resolving the
+  // node: on an ADOPT-reused tab the composer may not have registered
+  // its file inputs yet when the attach runs (R39 live:
+  // inputDesc.matchedCount=0 at probe, 4 inputs seconds later). Poll
+  // the describe census (bounded, default 10 s); only an explicit
+  // matchedCount of 0 keeps waiting — an unrecognizable census or a
+  // failed probe proceeds to the old path immediately. The loop is
+  // bounded by time AND by poll count, so a frozen clock (a mock whose
+  // now() never advances) cannot spin forever: at most
+  // ceil(attachmentInputWaitMs / attachmentInputPollIntervalMs) polls.
+  // inputWaitMs is carried into the failure diagnostics and the
+  // success return, so the next round can see whether the wait was
+  // needed.
+  let inputDesc = null;
+  let inputWaitMs = 0;
+  const inputWaitStart = now();
+  const maxInputPolls = Math.max(1, Math.ceil(attachmentInputWaitMs / attachmentInputPollIntervalMs));
+  let inputPolls = 0;
+  try {
+    inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+  } catch {
+    inputDesc = null;
+  }
+  while (inputDesc && inputDesc.matchedCount === 0
+    && now() - inputWaitStart < attachmentInputWaitMs
+    && inputPolls < maxInputPolls) {
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+    await sleep(attachmentInputPollIntervalMs);
+    inputPolls += 1;
+    try {
+      inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+    } catch {
+      inputDesc = null;
+    }
+  }
+  inputWaitMs = now() - inputWaitStart;
+
   // 3. 核心机制：CDP DOM 查找与 DOM.setFileInputFiles
   // 先通过 DOM.getDocument 拿 root nodeId，再用 DOM.querySelector 查询 input 元素
   let fileNodeId = null;
@@ -1037,18 +1085,21 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // R18: describe the input(s) before the setter runs, so a failure can
   // say which node the setter targeted (tag/type/accept/visibility,
   // shadow-DOM/iframe, files already held). Best-effort only.
-  let inputDesc = null;
-  try {
-    inputDesc = await describeFileInputs(cdp, sessionId, adapter);
-  } catch {
-    inputDesc = null;
+  // R40/item 1a — the input-wait above already censused the inputs;
+  // reuse it and only re-describe when the probe failed outright.
+  if (!inputDesc) {
+    try {
+      inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+    } catch {
+      inputDesc = null;
+    }
   }
 
   if (!fileNodeId && !backendNodeId) {
     throw new WfaError(
       "ATTACH_UPLOAD_FAILED",
       `File input element not found for selector: ${selector}` +
-        (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc })}` : "")
+        ` diagnostics=${JSON.stringify({ inputDesc, inputWaitMs })}`
     );
   }
 
@@ -1076,7 +1127,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     throw new WfaError(
       "ATTACH_UPLOAD_FAILED",
       `CDP DOM.setFileInputFiles failed: ${err.message || String(err)}` +
-        (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc })}` : "")
+        (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc, inputWaitMs })}` : "")
     );
   }
 
@@ -1272,6 +1323,9 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     attached: absolutePaths,
     provider: adapter?.id || "unknown",
     skipped: [],
+    // R40/item 1a — how long the attach waited for a matching file
+    // input (0 when one was already present).
+    inputWaitMs,
   };
 }
 
@@ -1396,13 +1450,24 @@ export async function removeLeftoverAttachmentChips(cdp, sessionId, adapter, fil
 // 沉稳但无文件名”（attachment_not_in_user_turn）与“预算内 turn 还在
 // 变”（user_turn_still_rendering），不烧满预算也不错怪匹配器），确认
 // 失败不进入 completion 轮询——CLI 绝不能在已提交的无附件 prompt 上
-// 静默等满超时。
+// 静默等满超时。R40/item 1b：卡片本身可能晚于 30s 出现（R39 真机：30s
+// 末 resourceCards=[]、turnTextLength=112，数分钟后 6 张卡片都在 DOM
+// 里），所以基准预算之后、turn 已渲染且卡片仍缺失时，进入卡片等待
+// （cardWaitTimeoutMs，自轮询起），等的是卡片本身而不是 turn 文本稳
+// 定；卡片齐全但不匹配仍在 30s 失败（匹配器结论，等再久也不变）。
+// 默认不延长（cardWaitTimeoutMs 缺省等于 timeoutMs），延长是调用方
+// 的策略：生产调用（cdp-engine）传 120000。卡片出现时间线
+// （cardsFirstSeenAtMs / cardsTimeline）随成功与失败一并返回，供下一
+// 轮用数据定预算；进入卡片等待后卡片仍从未出现时，原因改为
+// resource_cards_not_rendered，优先于 user_turn_still_rendering——
+// “等了卡片也没来”比“turn 还在变”更精确。
 export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, filePaths = [], {
   signal,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => Date.now(),
   baselineUserTurns = 0,
   timeoutMs = 30000,
+  cardWaitTimeoutMs = timeoutMs,
   intervalMs = 500,
 } = {}) {
   if (!filePaths || !filePaths.length) {
@@ -1430,16 +1495,31 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
   // reports attachment_not_in_user_turn, a turn that was still changing
   // reports user_turn_still_rendering — a distinct reason, instead of
   // blaming the matcher.
+  // R40/item 1b — the R39 live failure proved the cards themselves can
+  // arrive after the 30 s budget (resourceCards=[] at 30 s, all 6 in
+  // the DOM minutes later), so the poll waits for the cards: past the
+  // base deadline it continues while the turn is rendered and cards
+  // are still missing, up to cardWaitTimeoutMs from poll start, and
+  // returns the moment all files match. The card-appearance timeline
+  // is recorded so the next round can set the budget from data.
   let lastSnapshot = null;
   let changedDuringPoll = false;
+  let lastChangeAtMs = null;
+  let cardsFirstSeenAtMs = null;
+  let cardsTimeline = [];
+  let lastCardsCount = null;
+  let cardsReported = false;
+  let enteredCardWait = false;
   const snapshotOf = (d) => [
     d?.userTurns ?? 0,
     d?.turnTextLength ?? "",
     Array.isArray(d?.resourceCards) ? d.resourceCards.join(",") : "",
     Array.isArray(d?.matched) ? d.matched.join(",") : "",
   ].join("|");
-  const deadline = now() + timeoutMs;
-  while (now() < deadline) {
+  const pollStart = now();
+  const deadline = pollStart + timeoutMs;
+  const cardDeadline = pollStart + cardWaitTimeoutMs;
+  while (now() < cardDeadline) {
     if (signal?.aborted) {
       const err = new Error("Operation cancelled");
       err.code = "CANCELLED";
@@ -1453,8 +1533,18 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
     const snapshot = snapshotOf(diag);
     if (lastSnapshot !== null && snapshot !== lastSnapshot) {
       changedDuringPoll = true;
+      lastChangeAtMs = now() - pollStart;
     }
     lastSnapshot = snapshot;
+    const cardCount = Array.isArray(diag?.resourceCards) ? diag.resourceCards.length : 0;
+    if (Array.isArray(diag?.resourceCards)) cardsReported = true;
+    if (lastCardsCount !== cardCount) {
+      if (cardCount > 0 && cardsFirstSeenAtMs === null) {
+        cardsFirstSeenAtMs = now() - pollStart;
+      }
+      cardsTimeline.push({ atMs: now() - pollStart, count: cardCount });
+      lastCardsCount = cardCount;
+    }
     const rendered = (diag?.userTurns ?? 0) > baselineUserTurns;
     if (
       diag &&
@@ -1485,13 +1575,49 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
         // chars and cannot show a late-rendering card.
         turnTextLength: diag.turnTextLength ?? null,
         resourceCards: diag.resourceCards ?? null,
+        // R40/item 1b: card-appearance timeline + poll duration, so the
+        // next round can set the card budget from data instead of
+        // guessing; candidateTurnTexts shows every candidate turn's
+        // opening text (the R39 live userTurns=2 case: whether the two
+        // turns are identical or different).
+        cardsFirstSeenAtMs,
+        cardsTimeline,
+        lastChangeAtMs,
+        pollMs: now() - pollStart,
+        candidateTurnTexts: diag.candidateTurnTexts ?? null,
       };
+    }
+    // Past the base budget, stop unless the turn is rendered AND its
+    // cards are still missing — that is the only case where waiting
+    // longer can change the outcome. A missing turn, or a full card
+    // set that does not match, is a verdict at the base budget.
+    if (now() >= deadline) {
+      const cardsMissing = cardCount < filePaths.length;
+      if (!rendered || !cardsMissing) break;
+      enteredCardWait = true;
     }
     await sleep(intervalMs);
   }
   const rendered = (diag?.userTurns ?? 0) > baselineUserTurns;
+  const cardEvidence = {
+    cardsFirstSeenAtMs,
+    cardsTimeline,
+    lastChangeAtMs,
+    pollMs: now() - pollStart,
+    candidateTurnTexts: diag?.candidateTurnTexts ?? null,
+  };
   if (!rendered) {
-    return failureResult(diag, baselineUserTurns, "user_turn_not_rendered");
+    return failureResult(diag, baselineUserTurns, "user_turn_not_rendered", cardEvidence);
+  }
+  // Budget spent with the turn present, the poll having entered the
+  // card-wait phase (a larger cardWaitTimeoutMs than the base budget)
+  // and the adapter reporting cards that never appeared at all: the
+  // precise diagnosis is that the cards never rendered, which takes
+  // precedence over "still rendering" (the R39 live case had both).
+  // When the poll never entered the card-wait, or the adapter does not
+  // report cards at all, fall through to the old mapping.
+  if (enteredCardWait && cardsReported && cardsFirstSeenAtMs === null) {
+    return failureResult(diag, baselineUserTurns, "resource_cards_not_rendered", cardEvidence);
   }
   // Budget spent with the turn present: if its content changed at any
   // point during the poll it was still rendering, and the names may
@@ -1502,10 +1628,11 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
     diag,
     baselineUserTurns,
     changedDuringPoll ? "user_turn_still_rendering" : "attachment_not_in_user_turn",
+    cardEvidence,
   );
 }
 
-function failureResult(diag, baselineUserTurns, reason) {
+function failureResult(diag, baselineUserTurns, reason, extras = {}) {
   return {
     confirmed: false,
     reason,
@@ -1529,6 +1656,9 @@ function failureResult(diag, baselineUserTurns, reason) {
     // cards absent means rendering).
     turnTextLength: diag?.turnTextLength ?? null,
     resourceCards: diag?.resourceCards ?? null,
+    // R40/item 1b: card-appearance timeline + poll duration + candidate
+    // turn texts (same fields as the success path).
+    ...extras,
   };
 }
 

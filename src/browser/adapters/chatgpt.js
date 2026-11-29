@@ -369,6 +369,17 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R40/item 1b — the preview/length must show the turn as the user
+  // sees it, not the matcher text: textOf joins innerText +
+  // textContent (both carry the same text, so the R39 live preview
+  // showed the prompt twice and turnTextLength was doubled). Preview
+  // and length now come from innerText only (falling back to
+  // textContent); matching still uses the joined text. candidateTurnTexts
+  // lists every candidate turn's opening text (max 5, 120 chars each)
+  // so a later round can tell identical duplicate turns from different
+  // ones (R39 live: userTurns=2 after one retry submit).
+  const previewText = latest ? String(latest.innerText || latest.textContent || "") : "";
+  const candidateTurnTexts = candidates.slice(0, 5).map((el) => String(el.innerText || el.textContent || "").slice(0, 120));
   // R39/item 1 — failure evidence: the resource cards that carry the
   // filenames (BUTTON aria-label + SPAN title, live 6b0bd8f5 shape) and
   // the full turn text length. turnTextPreview is truncated to 300
@@ -386,7 +397,7 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
       if (resourceCards.length >= 20) break;
     }
   }
-  const turnTextLength = text.length;
+  const turnTextLength = previewText.length;
   // R37/item 5: a multi-file turn does not list every filename in its
   // visible text — ChatGPT renders attachments as file chips / download
   // links whose names live in download/href/alt attributes, not in
@@ -421,7 +432,7 @@ ${attachmentNameMatchJs}
   const matchedVia = bases.map(matchSource);
   const matched = matchedVia.map((v) => v !== null);
   const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
-  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: text.slice(0, 300), turnTextLength, resourceCards };
+  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts };
 })()`;
 }
 

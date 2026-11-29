@@ -212,6 +212,13 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R40/item 1b — preview/length from innerText only (same rule as
+  // ChatGPT/Gemini): textOf joins innerText + textContent, so the R39
+  // live preview showed the prompt twice and turnTextLength was
+  // doubled. Matching still uses the joined text; candidateTurnTexts
+  // lists every candidate turn's opening text (max 5, 120 chars each).
+  const previewText = latest ? String(latest.innerText || latest.textContent || "") : "";
+  const candidateTurnTexts = candidates.slice(0, 5).map((el) => String(el.innerText || el.textContent || "").slice(0, 120));
   // R39/item 1 — failure evidence (same rule as ChatGPT/Gemini):
   // resource-card names + full turn text length + preview, so the
   // driver can tell "still rendering" from "settled without the names".
@@ -224,9 +231,9 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
       if (resourceCards.length >= 20) break;
     }
   }
-  const turnTextLength = text.length;
+  const turnTextLength = previewText.length;
   const matched = bases.map((b) => text.includes(b));
-  return { userTurns: turns.length, newTurns, turnIndex, matched, fileNames: bases, turnTextPreview: text.slice(0, 300), turnTextLength, resourceCards };
+  return { userTurns: turns.length, newTurns, turnIndex, matched, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts };
 })()`;
 }
 
@@ -437,16 +444,40 @@ export function buildReadStateJs() {
 // reason and deletes nothing. R38/item 4 — verified live 2026-11-29
 // (claude-delete-dom-probe, session 16d42aeb, sidebar title "Reply with
 // exact text"): menu button aria-label "<title> 的更多选项" (1st
-// ancestor of the link, visible before hover); delete item DIV
-// role=menuitem, text "删除\nD"; confirm dialog class cds-dialog-regions,
-// text "删除 1 个会话？这 1 个会话将被永久删除。此操作无法撤销。",
-// buttons "取消" / "删除" (no aria-labels). The sidebar href prefix
-// /chat/ and the menu container shape ([role="menu"] fallback to
-// document-wide [role="menuitem"]) are still UNVERIFIED — the capture
-// states the menu DIV class (group/menu-popup) but not its role, and the
-// delete item is found via the fallback in the mock.
-export function buildDeleteConversationJs(targetUrl) {
-  return `(async () => {
+// ancestor of the link, visible before hover); menu container DIV class
+// group/menu-popup; delete item DIV role=menuitem, text "删除\nD";
+// confirm dialog class cds-dialog-regions, text "删除 1 个会话？这 1 个
+// 会话将被永久删除。此操作无法撤销。", buttons "取消" / "删除" (no
+// aria-labels). The menu's role is still UNVERIFIED (the capture states
+// the class, not the role) — the container selector therefore matches
+// the live class as well as [role="menu"] / [data-state="open"].
+// R40/item 2 — the delete is now two-phase, the same proven pattern as
+// ChatGPT (r20): phase 1 (buildDeleteMenuButtonJs) only locates the
+// menu button, reports its rect and stamps menus visible before the
+// click; the del dispatches a trusted CDP click at the rect centre;
+// phase 2 (buildDeleteMenuPollJs) polls for the just-opened menu (the
+// pre-click-stamped menus are excluded), clicks the Delete item,
+// confirms and verifies. R39 live proved the synthetic menuBtn.click()
+// cannot open the Radix menu (the delete item was reached, but the
+// confirm dialog never appeared within 5 s —
+// confirm_button_not_found with menuOpenMs=null); the trusted click is
+// the only interaction R19 verified against a Radix menu. The legacy
+// single-evaluate (buildDeleteConversationJs) is kept as the del's
+// fallback and is built from the same fragments: it now verifies the
+// menu actually opened (delete_menu_not_opened) instead of falling
+// through to a document-wide [role="menuitem"] search that could click
+// another session's Delete item, and it distinguishes
+// confirm_dialog_not_opened (no dialog appeared) from
+// confirm_button_not_found (a dialog appeared but no button matched),
+// with deleteState diagnostics (menu/dialog/button snapshot) carried
+// on every failure.
+
+// R40/item 2 — shared delete fragments. Phase 1, phase 2 and the legacy
+// single-evaluate build from these, so the three paths cannot drift
+// apart again.
+const claudeDeleteMenuContainersSelector = '[role="menu"], [data-state="open"], [class*="menu-popup"]';
+
+const claudeDeleteHelpersJs = `
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
@@ -465,71 +496,149 @@ export function buildDeleteConversationJs(targetUrl) {
   };
   const label = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
   const firstLine = (el) => label(el).split(String.fromCharCode(10))[0].trim();
-  try {
-    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
-    if (location.pathname.indexOf(expectedPath) !== 0) {
-      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
+  const describeBtn = (btn) => ({
+    tag: btn ? btn.tagName : null,
+    ariaLabel: btn && typeof btn.getAttribute === "function" ? btn.getAttribute("aria-label") : null,
+    text: firstLine(btn),
+  });
+`;
+
+const claudeDeleteLinkAndButtonJs = `
+  const findSidebarLink = () => {
+    const links = [...document.querySelectorAll('a[href^="/chat/"]')];
+    return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
+  };
+  const findLink = () => {
+    const active = [...document.querySelectorAll('a[aria-current="page"][href^="/chat/"]')].filter(isVisible);
+    if (active.length === 1) return active[0];
+    return findSidebarLink();
+  };
+  const findMenuButton = (link) => {
+    let node = link.parentElement;
+    for (let depth = 0; depth < 6 && node; depth += 1) {
+      if (node.tagName === "NAV" || node.tagName === "BODY") break;
+      // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
+      // menu button's aria-label is "<session title> 的更多选项"
+      // (three-dot icon, 1st ancestor of the link, visible before
+      // hover). "更多选项" contains none of "actions" / "操作" /
+      // "More", so the old selector matched nothing live. The EN
+      // variants are kept for an English UI.
+      const btns = [...node.querySelectorAll('button[aria-label*="actions"], button[aria-label*="操作"], button[aria-label*="More"], button[aria-label*="更多选项"]')].filter(isVisible);
+      if (btns.length === 1) return btns[0];
+      if (btns.length > 1) return null;
+      node = node.parentElement;
     }
-    const beforePath = location.pathname;
-    const beforeTitle = document.title;
-    const findSidebarLink = () => {
-      const links = [...document.querySelectorAll('a[href^="/chat/"]')];
-      return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
+    return null;
+  };
+`;
+
+// R40/item 2 — menu/dialog/button snapshot for failure evidence: what
+// was open, what it held, what the dialog said. Only real values are
+// reported (a missing menu is menuOpen:false, not a fabricated state).
+const claudeDeleteStateJs = `
+  const deleteState = () => {
+    const menus = [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible);
+    const items = [];
+    for (const m of menus) {
+      for (const it of m.querySelectorAll('[role="menuitem"]')) {
+        if (isVisible(it)) items.push(firstLine(it));
+      }
+    }
+    const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [role="dialog"]')].filter(isVisible);
+    const dialogButtons = [];
+    for (const d of dialogs) {
+      for (const b of d.querySelectorAll("button")) {
+        if (isVisible(b)) dialogButtons.push(label(b));
+      }
+    }
+    return {
+      menuOpen: menus.length > 0,
+      menuCount: menus.length,
+      menuItemCount: items.length,
+      menuItemTexts: items.slice(0, 8),
+      dialogCount: dialogs.length,
+      dialogTexts: dialogs.map((d) => String(d.innerText || "").slice(0, 120)),
+      dialogButtonLabels: dialogButtons.slice(0, 8),
     };
-    const link = await waitFor(() => {
-      const active = [...document.querySelectorAll('a[aria-current="page"][href^="/chat/"]')].filter(isVisible);
-      if (active.length === 1) return active[0];
-      return findSidebarLink();
-    }, 10000);
-    if (!link) return { success: false, reason: "current_session_link_not_found" };
-    const menuBtn = await waitFor(() => {
-      let node = link.parentElement;
-      for (let depth = 0; depth < 6 && node; depth += 1) {
-        if (node.tagName === "NAV" || node.tagName === "BODY") break;
-        // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
-        // menu button's aria-label is "<session title> 的更多选项"
-        // (three-dot icon, 1st ancestor of the link, visible before
-        // hover). "更多选项" contains none of "actions" / "操作" /
-        // "More", so the old selector matched nothing live. The EN
-        // variants are kept for an English UI.
-        const btns = [...node.querySelectorAll('button[aria-label*="actions"], button[aria-label*="操作"], button[aria-label*="More"], button[aria-label*="更多选项"]')].filter(isVisible);
-        if (btns.length === 1) return btns[0];
-        if (btns.length > 1) return null;
-        node = node.parentElement;
+  };
+`;
+
+const claudeDeleteConfirmDialogJs = `
+  const findConfirmDialog = () => {
+    const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [role="dialog"]')].filter(isVisible);
+    // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
+    // confirm dialog says "删除 1 个会话？这 1 个会话将被永久删除。
+    // 此操作无法撤销。" with "取消" / "删除" buttons (no aria-labels).
+    // None of "Delete chat" / "删除聊天" / "Delete conversation"
+    // appears, so the old finder failed with
+    // confirm_button_not_found. Accept the live wording too; the
+    // confirm-button text "删除" already matches the button list.
+    return dialogs.find((d) => {
+      const text = String(d.innerText || "");
+      return text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("Delete conversation") !== -1 || text.indexOf("删除 1 个会话") !== -1 || text.indexOf("永久删除") !== -1;
+    }) || null;
+  };
+`;
+
+// R40/item 2 — stamp menus visible BEFORE the click, so the menu poll
+// can tell a stale (pre-click) menu from the one the click opens. Used
+// by phase 1 and by the legacy single-evaluate (whose synthetic click
+// gets the same protection: a foreign menu left open from another
+// session is stamped and never picked up).
+const claudeDeleteStampJs = `
+  for (const m of [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible)) {
+    m.__wfaPreClickMenuToken = preClickMenuToken;
+  }
+`;
+
+// R40/item 2 — menu poll + confirm + verify, shared by phase 2 and the
+// legacy single-evaluate. Needs in scope: preClickMenuToken (a run
+// token in both paths now — the legacy path stamps before its synthetic
+// click too), beforePath, beforeTitle, deleteState, findConfirmDialog,
+// findSidebarLink. menuButtonExpr is the JS expression for the
+// menu-button description in the menu-open diagnostics
+// (describeBtn(menuBtn) in legacy, the phase-1 JSON in phase 2). Items
+// are searched ONLY inside a visible menu container that is not stamped
+// with the run token — never document-wide, so a Delete item from
+// another session's menu can never be picked up.
+function claudeDeleteMenuPollAndConfirmJs(menuButtonExpr) {
+  return `
+    let menuSeen = false;
+    let menuSeenAt = null;
+    let seenMenuItems = [];
+    const deleteItem = await waitFor(() => {
+      const menus = [...document.querySelectorAll('${claudeDeleteMenuContainersSelector}')].filter(isVisible)
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+      if (menus.length > 0) {
+        menuSeen = true;
+        if (menuSeenAt === null) menuSeenAt = Date.now();
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible).map((it) => firstLine(it))
+        );
+      }
+      for (let i = menus.length - 1; i >= 0; i -= 1) {
+        const items = [...menus[i].querySelectorAll('[role="menuitem"]')].filter(isVisible);
+        const hit = items.find((el) => {
+          const t = firstLine(el);
+          return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+        });
+        if (hit) return hit;
       }
       return null;
-    }, 4000);
-    if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
-    menuBtn.click();
-    const deleteItem = await waitFor(() => {
-      const menus = [...document.querySelectorAll('[role="menu"], [data-state="open"]')].filter(isVisible);
-      const pool = [];
-      for (const m of menus) {
-        for (const it of m.querySelectorAll('[role="menuitem"]')) {
-          if (isVisible(it)) pool.push(it);
-        }
+    }, 5000, 250);
+    if (!deleteItem) {
+      if (!menuSeen) {
+        return { success: false, reason: "delete_menu_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${menuButtonExpr}, waitedMs: 5000 } };
       }
-      const all = pool.length ? pool : [...document.querySelectorAll('[role="menuitem"]')].filter(isVisible);
-      return all.find((el) => {
-        const t = firstLine(el);
-        return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
-      }) || null;
-    }, 4000);
-    if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found" };
+      return { success: false, reason: "delete_menu_item_not_found", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${menuButtonExpr}, seenMenuItems } };
+    }
     deleteItem.click();
+    const dialog = await waitFor(findConfirmDialog, 5000);
+    if (!dialog) {
+      return { success: false, reason: "confirm_dialog_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState() } };
+    }
     const confirmBtn = await waitFor(() => {
-      const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [role="dialog"]')].filter(isVisible);
-      // R38/item 4 — live 2026-11-29 (claude-delete-dom-probe): the
-      // confirm dialog says "删除 1 个会话？这 1 个会话将被永久删除。
-      // 此操作无法撤销。" with "取消" / "删除" buttons (no aria-labels).
-      // None of "Delete chat" / "删除聊天" / "Delete conversation"
-      // appears, so the old finder failed with
-      // confirm_button_not_found. Accept the live wording too; the
-      // confirm-button text "删除" already matches the button list.
-      const dlg = dialogs.find((d) => {
-        const text = String(d.innerText || "");
-        return text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("Delete conversation") !== -1 || text.indexOf("删除 1 个会话") !== -1 || text.indexOf("永久删除") !== -1;
-      });
+      const dlg = findConfirmDialog();
       if (!dlg) return null;
       const btns = [...dlg.querySelectorAll("button")].filter(isVisible);
       return btns.find((b) => {
@@ -537,7 +646,9 @@ export function buildDeleteConversationJs(targetUrl) {
         return t === "删除聊天" || t === "Delete chat" || t === "删除" || t === "Delete";
       }) || null;
     }, 5000);
-    if (!confirmBtn) return { success: false, reason: "confirm_button_not_found" };
+    if (!confirmBtn) {
+      return { success: false, reason: "confirm_button_not_found", menuSeenAt, diagnostics: { deleteState: deleteState() } };
+    }
     confirmBtn.click();
     const verified = await waitFor(() => {
       if (location.pathname !== beforePath) return "route_changed";
@@ -547,8 +658,115 @@ export function buildDeleteConversationJs(targetUrl) {
       if (body.indexOf("not found") !== -1 || body.indexOf("找不到") !== -1 || body.indexOf("不存在") !== -1) return "state_changed";
       return null;
     }, 8000);
-    if (!verified) return { success: false, reason: "delete_unverified" };
-    return { success: true, verified };
+    if (!verified) {
+      return { success: false, reason: "delete_unverified", menuSeenAt, diagnostics: { deleteState: deleteState() } };
+    }
+    return { success: true, verified, menuSeenAt };
+  `;
+}
+
+// R40/item 2 — phase 1 of the two-phase delete (same contract as the
+// ChatGPT adapter, r20): locate the menu button, report its rect and
+// info, stamp menus visible before the click, and NEVER click. The del
+// dispatches the trusted CDP click at the rect centre between the two
+// phases; phase 2 then polls for the just-opened menu.
+export function buildDeleteMenuButtonJs(targetUrl) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteLinkAndButtonJs}
+  const preClickMenuToken = String(Date.now()) + "-" + Math.floor(Math.random() * 1000000);
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
+    }
+    const beforePath = location.pathname;
+    const link = await waitFor(findLink, 10000);
+    if (!link) return { success: false, reason: "current_session_link_not_found" };
+    const menuBtn = await waitFor(() => findMenuButton(link), 4000);
+    if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
+    const rect = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
+    const x = rect ? (rect.x != null ? rect.x : rect.left || 0) : 0;
+    const y = rect ? (rect.y != null ? rect.y : rect.top || 0) : 0;
+    // Stamp menus visible BEFORE the click, so phase 2 can tell a
+    // stale (pre-click) menu from the one the trusted click opens.
+${claudeDeleteStampJs}
+    let buttonHovered = null;
+    try {
+      buttonHovered = (typeof menuBtn.matches === "function") ? menuBtn.matches(":hover") : null;
+    } catch (e) {
+      buttonHovered = null;
+    }
+    return {
+      success: true,
+      rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+      menuButton: describeBtn(menuBtn),
+      preClickMenuToken,
+      visibilityState: document.visibilityState,
+      hasFocus: typeof document.hasFocus === "function" ? document.hasFocus() : null,
+      readyState: document.readyState,
+      hovered: buttonHovered,
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
+
+// R40/item 2 — phase 2 of the two-phase delete (same contract as the
+// ChatGPT adapter, r20): poll for the menu the trusted click opened
+// (excluding pre-click-stamped menus), click the Delete item, confirm
+// and verify. The del passes phase 1's preClickMenuToken and menuButton.
+export function buildDeleteMenuPollJs(targetUrl, preClickMenuToken, menuButton = null) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteLinkAndButtonJs}
+${claudeDeleteStateJs}
+${claudeDeleteConfirmDialogJs}
+  const preClickMenuToken = ${JSON.stringify(preClickMenuToken || null)};
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname, menuSeenAt: null };
+    }
+    const beforePath = location.pathname;
+    const beforeTitle = document.title;
+    if (!preClickMenuToken) {
+      return { success: false, reason: "delete_token_missing", menuSeenAt: null, diagnostics: { deleteState: deleteState() } };
+    }
+${claudeDeleteMenuPollAndConfirmJs(JSON.stringify(menuButton ?? null))}
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+export function buildDeleteConversationJs(targetUrl) {
+  return `(async () => {
+${claudeDeleteHelpersJs}
+${claudeDeleteLinkAndButtonJs}
+${claudeDeleteStateJs}
+${claudeDeleteConfirmDialogJs}
+  const preClickMenuToken = String(Date.now()) + "-" + Math.floor(Math.random() * 1000000);
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (location.pathname.indexOf(expectedPath) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
+    }
+    const beforePath = location.pathname;
+    const beforeTitle = document.title;
+    const link = await waitFor(findLink, 10000);
+    if (!link) return { success: false, reason: "current_session_link_not_found" };
+    const menuBtn = await waitFor(() => findMenuButton(link), 4000);
+    if (!menuBtn) return { success: false, reason: "session_menu_button_not_found" };
+    // R40/item 2 — stamp first (same protection as phase 1), then the
+    // synthetic click: the shared menu poll fails closed with
+    // delete_menu_not_opened instead of falling through to a
+    // document-wide item search that could click another session's
+    // Delete item.
+${claudeDeleteStampJs}
+    menuBtn.click();
+${claudeDeleteMenuPollAndConfirmJs("describeBtn(menuBtn)")}
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
   }

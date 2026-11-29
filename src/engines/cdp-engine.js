@@ -1366,6 +1366,14 @@ export async function runCdpTurn({
               signal,
               sleep: sleepFn,
               baselineUserTurns,
+              // R40/item 1b — the resource cards themselves can arrive
+              // after the 30 s base budget (R39 live: resourceCards=[]
+              // at 30 s, all 6 in the DOM minutes later), so the
+              // confirm waits for the cards themselves up to 120 s
+              // from poll start when the turn is rendered but its
+              // cards are still missing. A full card set that does not
+              // match still fails at 30 s (a matcher verdict).
+              cardWaitTimeoutMs: 120000,
             });
           } catch (confirmErr) {
             if (signal?.aborted || confirmErr?.code === "CANCELLED") throw confirmErr;

@@ -591,6 +591,13 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R40/item 1b — preview/length from innerText only (same rule as
+  // ChatGPT): textOf joins innerText + textContent, so the R39 live
+  // preview showed the prompt twice and turnTextLength was doubled.
+  // Matching still uses the joined text; candidateTurnTexts lists
+  // every candidate turn's opening text (max 5, 120 chars each).
+  const previewText = latest ? String(latest.innerText || latest.textContent || "") : "";
+  const candidateTurnTexts = candidates.slice(0, 5).map((el) => String(el.innerText || el.textContent || "").slice(0, 120));
   // R39/item 1 — failure evidence (same rule as ChatGPT): resource-card
   // names + full turn text length, so the driver can tell "still
   // rendering" from "settled without the names". Names deduped, capped.
@@ -603,7 +610,7 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
       if (resourceCards.length >= 20) break;
     }
   }
-  const turnTextLength = text.length;
+  const turnTextLength = previewText.length;
   // R37/item 5: same widening as ChatGPT (same rule: the two stay in
   // sync) — a multi-file turn may render filenames only in
   // download/href/alt attributes, not in the turn's visible text.
@@ -634,7 +641,7 @@ ${attachmentNameMatchJs}
   const matchedVia = bases.map(matchSource);
   const matched = matchedVia.map((v) => v !== null);
   const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
-  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: text.slice(0, 300), turnTextLength, resourceCards };
+  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts };
 })()`;
 }
 

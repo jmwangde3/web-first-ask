@@ -247,10 +247,13 @@ test("R39/item 1: a settled turn without the names reports attachment_not_in_use
   assert.equal(res.confirmed, false);
   assert.equal(res.reason, "attachment_not_in_user_turn");
   assert.deepEqual(res.resourceCards, []);
+  // R40/item 1b — preview/length come from innerText only now:
   // textOf joins innerText + textContent (both carry the same text in
-  // the mock, as in the live DOM), so the length/preview are doubled.
-  assert.equal(res.turnTextLength, "Please review these files. Please review these files.".length);
-  assert.equal(res.turnTextPreview, "Please review these files. Please review these files.");
+  // the mock, as in the live DOM), so the R39 values were doubled and
+  // the R39 live preview showed the prompt twice. Matching still uses
+  // the joined text.
+  assert.equal(res.turnTextLength, "Please review these files.".length);
+  assert.equal(res.turnTextPreview, "Please review these files.");
   assert.equal(res.turnIndex, 0);
   assert.equal(res.newTurns, 1);
   // No early failure on a merely unchanged turn: a quiet turn can
@@ -293,7 +296,8 @@ test("R39/item 1: Gemini gets the same baseline-aware selection + enriched evide
   );
   assert.equal(res.confirmed, true);
   assert.equal(res.turnIndex, 1);
-  // textOf joins innerText + textContent (same text twice, as live).
-  assert.equal(res.turnTextPreview, "Files: a.txt b.md Files: a.txt b.md");
+  // R40/item 1b — preview from innerText only (was doubled: textOf
+  // joins innerText + textContent).
+  assert.equal(res.turnTextPreview, "Files: a.txt b.md");
   assert.deepEqual(res.resourceCards, []);
 });
