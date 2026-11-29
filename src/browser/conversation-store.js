@@ -420,6 +420,37 @@ export async function listCreatedConversations(home, provider, conversationId, {
   return targets;
 }
 
+// R45/item 12 — find a local deleted/gone record for one URL. A named
+// (stored) session deleted through the bulk path is stamped into its
+// record's `retired[]` by markDeleted (`deletedAt` set, `cleanupStatus`
+// "deleted" or "gone"), so a later `cleanup --url` for the same URL can
+// be answered from the record without opening a browser. Only a
+// `deletedAt` stamp counts: a "failed" entry keeps `deletedAt` null, so a
+// real failure stays retryable. URL-only / one-off sessions never write a
+// store record (runCdpTurn saves a session only when a conversationId
+// exists), so for them there is no record that could be consulted —
+// callers must fall through to the browser path for those. Returns
+// { conversationId, deletedAt, cleanupStatus } or null.
+export async function findDeletedConversationUrl(home, provider, targetUrl) {
+  if (!PROVIDERS.has(provider) || !isValidConversationUrl(provider, targetUrl)) return null;
+  const root = home || getHomeDir();
+  const identities = await listSessionIdentities(root, { providers: [provider] });
+  for (const identity of identities) {
+    const session = await loadSession(root, identity.provider, identity.conversationId);
+    if (!session) continue;
+    for (const entry of Array.isArray(session.retired) ? session.retired : []) {
+      if (entry?.conversationUrl === targetUrl && entry?.deletedAt != null) {
+        return {
+          conversationId: identity.conversationId,
+          deletedAt: entry.deletedAt,
+          cleanupStatus: entry.cleanupStatus ?? null,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 // 删除 listCreatedConversations 返回的集合，且仅此集合。
 // deleteConversation 由调用方注入，签名 ({ provider, conversationUrl }) =>
 // { success: true } | { success: false, reason }，引擎侧用适配器的

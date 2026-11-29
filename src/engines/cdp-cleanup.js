@@ -101,14 +101,13 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
 
   const del = async ({ provider, conversationUrl }) => {
     const adapter = adapters?.[provider];
-    // R20 item 2 — two-phase delete (ChatGPT first, Claude since R40):
-    // the adapter exposes the two-phase functions ONLY when it
-    // implements both; Gemini keeps only buildDeleteConversationJs and
-    // always takes the legacy path below. The legacy single evaluate is
-    // also the fallback when the trusted click itself throws (or the
-    // phase-1 evaluate fails before any click), so one failed click
-    // never makes the whole delete unusable — and the fallback is
-    // exactly the pre-R20 behaviour.
+    // R20 item 2 — two-phase delete (ChatGPT first, Claude since R40,
+    // Gemini since R45 wave 1): the adapter exposes the two-phase
+    // functions ONLY when it implements both, and Gemini now does. The
+    // legacy single evaluate is also the fallback when the trusted
+    // click itself throws (or the phase-1 evaluate fails before any
+    // click), so one failed click never makes the whole delete
+    // unusable — and the fallback is exactly the pre-R20 behaviour.
     const hasTwoPhase = typeof adapter?.buildDeleteMenuButtonJs === "function"
       && typeof adapter?.buildDeleteMenuPollJs === "function";
     const legacyScript = typeof adapter?.buildDeleteConversationJs === "function"
@@ -861,9 +860,14 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
 // The only handle on a one-off conversation is the turn's own
 // conversationUrl, which is exactly what this deletes: the URL this run
 // just completed. It never deletes anything else (no store lookup, no
-// list), and the tab the delete runs in is closed afterwards; the turn's
-// own tab is already closed by the engine for completed one-off turns
-// (runCdpTurn finally: mayCloseWorkTab). Callers must invoke this only
+// list), and the tab the delete runs in is closed afterwards. The turn's
+// own tab is NOT closed here or by the engine: completed turns keep their
+// work tab (R36 N2 — runCdpTurn's finally only closes the CDP connection,
+// it never closes the tab), so even a completed one-off turn whose session
+// was just deleted leaves its work tab behind. The only tab-close sites
+// are this cleanup's own tab (del.close, above) and the R44 read-side
+// orphan close (cdp-read.js), which closes only a tab the read itself
+// opened. Callers must invoke this only
 // after the turn completed AND the result is in hand (persisted turn +
 // staged output), never for named (--conversation-id) sessions, and never
 // for a non-completed turn. A failure here is reported, never thrown past
@@ -975,6 +979,7 @@ export async function runCdpCleanup({
   dryRun = false,
   keepUnfinished = false,
   keepNamed = false,
+  force = false,
   chromePath,
   adapters,
   recover,
@@ -1012,8 +1017,10 @@ export async function runCdpCleanup({
   // INVALID_ARGUMENT before any browser opens (fail-closed: nothing but
   // the named conversation can be deleted). --keep-unfinished /
   // --keep-named do not apply here: they filter store-derived bulk sets,
-  // and --url names one conversation explicitly. The store is never read
-  // on this path, so a named (stored) session is untouched.
+  // and --url names one conversation explicitly. The store is read on
+  // this path only for the R45/item 12 known-deleted check below (a named
+  // session's retired[] deletedAt stamp); the delete itself never consults
+  // the store, so a named (stored) session is untouched by the delete.
   if (url !== undefined) {
     const targetUrl = String(url).trim();
     if (!targetUrl) {
@@ -1050,6 +1057,37 @@ export async function runCdpCleanup({
       wouldDelete: [targetUrl],
       bulk: { tabsOpened: 0, navigations: 0, deletes: 0 },
     };
+    // R45/item 12 — consult the local deleted/gone records before any
+    // browser contact (and before the dry-run answer, so a dry run never
+    // lists an already-deleted URL as would-be-deleted): a named session
+    // already stamped deleted/gone in its store record needs no second
+    // delete. The lookup only covers named (stored) sessions — URL-only /
+    // one-off sessions never write a store record, so there is nothing to
+    // consult for them and they always go to the browser below. The check
+    // is read-only and best-effort: an unreadable store, or an injected
+    // store without findDeletedConversationUrl (older mocks), falls through
+    // to the browser instead of blocking the delete. --force skips the
+    // check and deletes again unconditionally.
+    if (!force && typeof store.findDeletedConversationUrl === "function") {
+      let knownDeleted = null;
+      try {
+        knownDeleted = await store.findDeletedConversationUrl(effectiveHome, effectiveProvider, targetUrl);
+      } catch {
+        knownDeleted = null;
+      }
+      if (knownDeleted) {
+        const goneEntry = {
+          conversationUrl: targetUrl,
+          reason: "conversation_gone",
+          source: "conversation_store",
+        };
+        urlSession.gone = [goneEntry];
+        urlSession.wouldDelete = [];
+        urlAggregate.gone = [goneEntry];
+        urlAggregate.wouldDelete = [];
+        return urlAggregate;
+      }
+    }
     if (dryRun) return urlAggregate;
     // Same chromePath parity as the bulk path: the bulk recover call
     // carries it, so the one-off delete recover call carries it too.

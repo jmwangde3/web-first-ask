@@ -725,12 +725,16 @@ export function buildDownloadClickJs(fileName) {
   };
   const controls = [...document.querySelectorAll(${JSON.stringify(downloadTriggerSelector)})].filter(isVisible);
   const named = wanted ? controls.filter((el) => labelOf(el).includes(wanted)) : [];
-  const target = named[0] || (wanted ? null : controls[0]) || null;
-  if (!target) {
+  // R45/item 3 (F4): click EVERY match, not only the first — one
+  // answer can produce several files, and the caller waits for one
+  // landed file per clicked control. Named: every control whose label
+  // matches the wanted name; unnamed: every visible control.
+  const targets = wanted ? named : controls;
+  if (!targets.length) {
     return { clicked: false, reason: "download_control_not_found", matchedCount: controls.length, fileName: wanted || null };
   }
-  target.click();
-  return { clicked: true, matchedCount: controls.length, fileName: wanted || null, label: labelOf(target).slice(0, 120) };
+  targets.forEach((el) => el.click());
+  return { clicked: true, clickedCount: targets.length, matchedCount: controls.length, fileName: wanted || null, label: labelOf(targets[0]).slice(0, 120), labels: targets.map((el) => labelOf(el).slice(0, 120)) };
 })()`;
 }
 
@@ -937,14 +941,259 @@ export function buildReadStateJs() {
 })()`;
 }
 
-export function buildDeleteConversationJs(targetUrl) {
-  // 三方审核加固（2026-11-24）：
-  // 1) 目标绑定：脚本入参 targetUrl，location.pathname 不匹配则拒绝执行。
-  // 2) 入口唯一性：精确 aria 且必须恰好一个可见；模糊回退排除导航容器且必须唯一。
-  // 3) 菜单项限定在打开的菜单容器内并过滤可见性。
-  // 4) 确认框必须归属 Delete chat（aria-label 或标题文案），按钮在框内精确匹配。
-  // 5) 验证组合：路由变化 / 标题变化 / 侧边栏条目消失 / 不存在提示。
-  return `(async () => {
+// R45/items 4+5 — Gemini delete, two-phase + hardened legacy.
+//
+// The sidebar-scroll fragment below is a port of chatgpt.js
+// deleteSidebarScrollJs (R30/R32/R33/R34/R36, kept in sync in shape):
+// settle-aware sequential scrolling of the sidebar container until the
+// target link loads or the list is exhausted, then restore-to-top, with
+// the same diagnostics keys (scrolledSteps / scrollerFound / linksSeen /
+// noGrowthAfterSettle / scrollTopStuck / targetSeenDuringScroll /
+// restoredToTop). Two adaptations only: the link selector is
+// a[href*="/app/"] (Gemini conversations live under /app/<id>, not
+// /c/<id>), and the target-in-DOM check compares /u/<n>-normalized
+// paths (see normalizeGeminiPath). Do not invent a second scrolling
+// mechanism here — a change to the scroll behaviour belongs in both
+// adapters. The fragment assumes the caller defined findSidebarLink /
+// beforePath (see geminiDeleteLookupHeadJs) and normalizeGeminiPath
+// (see geminiDeleteHelpersJs).
+function geminiDeleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300, restoreSettleMs = 2000 } = {}) {
+  return `    // R30 sidebar scroll — begin
+    const sidebarScroll = { start: Date.now(), lastScroll: 0, scrolls: 0, maxScrolls: ${maxScrolls}, throttleMs: ${throttleMs}, graceMs: ${graceMs}, restoreSettleMs: ${restoreSettleMs}, restored: false, containerFound: null, targetSeen: false, linksAtLastScroll: null, heightAtLastScroll: 0, exhausted: false, maxLinks: 0, scrollTopStuck: false, stuckContainers: [], exhaustedContainers: [] };
+    const countSidebarLinks = () => {
+      try { return [...document.querySelectorAll('a[href*="/app/"]')].length; } catch (e) { return 0; }
+    };
+    // R33: did the last effective scroll's batch render yet — more /app/
+    // links, or a taller scroll container? Either growth means there is
+    // a new bottom worth scrolling to; neither means the loader has
+    // (for now) stopped responding.
+    const grewSinceLastScroll = (container) => {
+      if (sidebarScroll.linksAtLastScroll === null) return true;
+      try { if (countSidebarLinks() > sidebarScroll.linksAtLastScroll) return true; } catch (e) {}
+      try { if (container.scrollHeight > sidebarScroll.heightAtLastScroll) return true; } catch (e) {}
+      return false;
+    };
+    // R34: sh > ch alone does not mean scrollable — an overflow:visible
+    // element overflows the same way but setting scrollTop on it does
+    // nothing (read back stays 0), which is exactly the R33 live
+    // symptom. Only accept a container whose computed overflow-y can
+    // actually scroll. When the computed style says nothing about
+    // overflow-y (mock DOMs), treat it as unknown and keep the old
+    // sh > ch acceptance.
+    const isScrollableContainer = (node) => {
+      try {
+        const sh = node.scrollHeight;
+        const ch = node.clientHeight;
+        if (typeof sh !== "number" || typeof ch !== "number" || !(sh > ch)) return false;
+        try {
+          const style = window.getComputedStyle(node);
+          const oy = style && style.overflowY;
+          if (typeof oy === "string" && oy !== "") {
+            if (oy === "visible" || oy === "clip") return false;
+          }
+        } catch (e) {}
+        return true;
+      } catch (e) { return false; }
+    };
+    const findSidebarScrollContainer = () => {
+      try {
+        const links = [...document.querySelectorAll('a[href*="/app/"]')];
+        // R34: do not anchor on the first link only — its ancestors may
+        // be a stuck wrapper or the main-content scroller. Try the
+        // first three links' ancestors in turn, skipping any container
+        // a previous scroll attempt proved stuck.
+        const anchors = links.length > 0 ? links.slice(0, 3) : [];
+        if (anchors.length === 0 && typeof document.querySelector === "function") {
+          const nav = document.querySelector("nav");
+          if (nav) anchors.push(nav);
+        }
+        for (const anchor of anchors) {
+          let node = anchor;
+          while (node) {
+            // R36/item 2 (shape C): skip stuck containers (R34) and
+            // containers a previous scroll attempt proved exhausted
+            // (bottomed out without loading the target) — the next
+            // anchor's container gets its turn instead of failing the
+            // whole wait on the first exhausted one.
+            if (isScrollableContainer(node) && sidebarScroll.stuckContainers.indexOf(node) === -1 && sidebarScroll.exhaustedContainers.indexOf(node) === -1) return node;
+            node = node.parentElement;
+          }
+        }
+        // R34: last resort — a fixed sidebar whose list is driven by
+        // the window scroll. Guarded: mock DOMs have no
+        // scrollingElement, and it must never throw.
+        try {
+          const se = document.scrollingElement;
+          if (se && isScrollableContainer(se) && sidebarScroll.stuckContainers.indexOf(se) === -1 && sidebarScroll.exhaustedContainers.indexOf(se) === -1) return se;
+        } catch (e) {}
+      } catch (e) {}
+      return null;
+    };
+    const scrollSidebarForLink = () => {
+      try {
+        if (sidebarScroll.restored) return;
+        if (Date.now() - sidebarScroll.start < sidebarScroll.graceMs) return;
+        if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.throttleMs) return;
+        const container = findSidebarScrollContainer();
+        // R34: sticky-true once any container was found during this
+        // wait — a later lookup finding nothing (e.g. every candidate
+        // proved stuck) must not rewrite that history to false; but a
+        // wait that never found any container still reports false
+        // (the old R32 signal), not silence.
+        if (container) sidebarScroll.containerFound = true;
+        else if (sidebarScroll.containerFound === null) sidebarScroll.containerFound = false;
+        if (!container) {
+          // R36/item 2 (shape C): no container left to try — but only
+          // treat it as all-exhausted when at least one container was
+          // exhausted first. With an empty exhausted list this is the
+          // old "no scrollable container at all" shape: return and let
+          // the wait keep polling (a late-rendered list may still
+          // appear), exactly as before.
+          if (sidebarScroll.exhaustedContainers.length > 0) {
+            sidebarScroll.exhausted = true;
+            // Restore via the last exhausted container — the only
+            // scroll position this wait ever moved (or tried to move).
+            const restoreTarget = sidebarScroll.exhaustedContainers[sidebarScroll.exhaustedContainers.length - 1];
+            if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.restoreSettleMs) return;
+            try { restoreTarget.scrollTop = 0; } catch (e) {}
+            sidebarScroll.restored = true;
+          }
+          return;
+        }
+        // R33: high-water mark of loaded links (diagnostics only).
+        try {
+          const seen = countSidebarLinks();
+          if (seen > sidebarScroll.maxLinks) sidebarScroll.maxLinks = seen;
+        } catch (e) {}
+        // R33: a full render window (restoreSettleMs) with no growth
+        // since the last effective scroll means the loader has stopped
+        // responding — mark it exhausted and fall through to the
+        // restore below (the settle has already elapsed, so the restore
+        // fires on this same call). Growth, when it comes, re-arms the
+        // next scroll instead.
+        if (sidebarScroll.scrolls > 0 && !grewSinceLastScroll(container)) {
+          if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.restoreSettleMs) return;
+          sidebarScroll.exhausted = true;
+        }
+        if (sidebarScroll.scrolls >= sidebarScroll.maxScrolls || sidebarScroll.exhausted) {
+          // R32: restore only after the last scroll's render window has
+          // passed — restoring one throttle interval after the last
+          // scroll yanks the viewport away before the lazy loader
+          // renders (R31: 1.2 s to appear, once >1.6 s), and a
+          // virtualised list then unmounts the just-loaded rows.
+          if (Date.now() - sidebarScroll.lastScroll < sidebarScroll.restoreSettleMs) return;
+          try { container.scrollTop = 0; } catch (e) {}
+          sidebarScroll.restored = true;
+          return;
+        }
+        // R33: settle-aware sequential scrolling. The baselines are
+        // read BEFORE the scroll: a synchronous loader appends its
+        // batch inside the setter, so a post-scroll count would already
+        // include the new batch and the next poll would wrongly read
+        // "no growth". Only an actual move of scrollTop consumes
+        // budget — re-assigning the same scrollTop fires no scroll
+        // event in a real browser, and spending the cap on such no-ops
+        // is exactly what stranded batch 2 in R32 (E6/E7).
+        const linksBefore = countSidebarLinks();
+        let heightBefore = 0;
+        try { heightBefore = container.scrollHeight; } catch (e) {}
+        const topBefore = container.scrollTop;
+        try { container.scrollTop = container.scrollHeight; } catch (e) {}
+        let topAfter = topBefore;
+        try { topAfter = container.scrollTop; } catch (e) {}
+        if (topAfter > topBefore) {
+          sidebarScroll.scrolls += 1;
+          sidebarScroll.lastScroll = Date.now();
+          sidebarScroll.linksAtLastScroll = linksBefore;
+          sidebarScroll.heightAtLastScroll = heightBefore;
+        } else {
+          // R34: the setter did not move scrollTop. Two shapes, two
+          // very different meanings — do not conflate them. Already at
+          // the bottom: the container is right, the list is just
+          // exhausted under it — R36/shape C records it as exhausted
+          // and tries the next anchor's container instead of failing
+          // the whole wait (only when no container is left does the
+          // wait end exhausted, with noGrowthAfterSettle). Anywhere
+          // else: the container cannot
+          // scroll at all (it passed the overflow check but the page
+          // resets scrollTop, or it is a stuck wrapper) — record it as
+          // stuck so the next lookup skips it and tries the next
+          // candidate, and raise scrollTopStuck for the diagnostics.
+          let atBottom = false;
+          try { atBottom = topBefore >= container.scrollHeight - container.clientHeight; } catch (e) {}
+          if (atBottom) {
+            // R36/item 2 (shape C): the container is right but the
+            // list is exhausted under it — do NOT fail the whole wait
+            // here. Record this container as exhausted so the next
+            // lookup skips it and tries the next anchor's container;
+            // only when no container is left does the wait end
+            // exhausted (see the null-container branch above).
+            if (sidebarScroll.exhaustedContainers.indexOf(container) === -1) sidebarScroll.exhaustedContainers.push(container);
+          } else {
+            if (sidebarScroll.stuckContainers.indexOf(container) === -1) sidebarScroll.stuckContainers.push(container);
+            sidebarScroll.scrollTopStuck = true;
+          }
+        }
+      } catch (e) {}
+    };
+    // R32: snapshot of the scroll state, for the link wait's
+    // current_session_link_not_found return and for the phase-1 /
+    // probe success returns (see the callers). R38: also attached to
+    // session_menu_button_not_found and to the legacy success return,
+    // so a lookup that scrolled to find the link is visible on every
+    // outcome, not only on a link-wait failure. Only real values mint
+    // keys (r18/r21 rule); null means "no scroll signal at all" and
+    // the caller omits diagnostics entirely.
+    // findSidebarLink / beforePath are the caller's own bindings in the
+    // same evaluate scope (head fragment / legacy inline head).
+    const describeSidebarScrollFailure = () => {
+      const scroll = {};
+      if (sidebarScroll.scrolls > 0) scroll.scrolledSteps = sidebarScroll.scrolls;
+      if (sidebarScroll.containerFound !== null) scroll.scrollerFound = sidebarScroll.containerFound;
+      // R33: only when scrolling actually happened — a no-scroll failure
+      // keeps its previous shape.
+      if (sidebarScroll.scrolls > 0 && sidebarScroll.maxLinks > 0) scroll.linksSeen = sidebarScroll.maxLinks;
+      // R38: how many links were loaded at the last effective scroll —
+      // the loading position, as opposed to linksSeen (the high-water
+      // mark). Only when a scroll actually moved scrollTop.
+      if (sidebarScroll.linksAtLastScroll !== null) scroll.linksAtLastScroll = sidebarScroll.linksAtLastScroll;
+      if (sidebarScroll.exhausted) scroll.noGrowthAfterSettle = true;
+      // R34: a container was found and the setter was tried, but
+      // scrollTop never moved (and it was not the at-bottom shape) —
+      // distinct from "scrolled but the target never loaded"
+      // (linksSeen / noGrowthAfterSettle) and from "no scrollable
+      // container at all" (scrollerFound: false).
+      if (sidebarScroll.scrollTopStuck) scroll.scrollTopStuck = true;
+      // R36/item 2 (shape C): how many containers bottomed out before
+      // the wait ended — only when at least one did (no key otherwise).
+      if (sidebarScroll.exhaustedContainers.length > 0) scroll.containersExhausted = sidebarScroll.exhaustedContainers.length;
+      if (sidebarScroll.targetSeen) scroll.targetSeenDuringScroll = true;
+      if (sidebarScroll.restored) {
+        scroll.restoredToTop = true;
+        try { scroll.targetVisibleAfterRestore = Boolean(findSidebarLink()); } catch (e) {}
+        try { scroll.targetInDomAfterRestore = [...document.querySelectorAll('a[href*="/app/"]')].some((a) => normalizeGeminiPath(a.getAttribute("href")) === normalizeGeminiPath(beforePath)); } catch (e) {}
+      }
+      return Object.keys(scroll).length ? { scroll } : null;
+    };
+    // R30 sidebar scroll — end
+`;
+}
+
+// R45/items 4+5 — shared delete fragments. Phase 1, phase 2a/2b and
+// the legacy single-evaluate build from these, so the three paths
+// cannot drift apart again (same shape as Claude's R40/R41 split, and
+// the ChatGPT adapter's delete fragments).
+const geminiDeleteMenuContainersSelector = 'gem-menu, [role="menu"], .mat-mdc-menu-panel';
+
+// R45/item 5 — the confirm-dialog finder must also match class-only /
+// aria-modal="true" dialogs, not only role="dialog": the old selector
+// (mat-dialog-container[role="dialog"], [role="dialog"]) missed a
+// dialog that did open when it carried no role. The text gate in
+// findConfirmDialog still applies, so a wrong match needs the live
+// dialog wording too.
+const geminiDeleteDialogSelector = 'mat-dialog-container[role="dialog"], [role="dialog"], [aria-modal="true"], [class*="mat-dialog-container"], [class*="dialog-container"]';
+
+const geminiDeleteHelpersJs = `
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
@@ -962,64 +1211,551 @@ export function buildDeleteConversationJs(targetUrl) {
     return null;
   };
   const label = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
-  try {
-    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
-    if (location.pathname.indexOf(expectedPath) !== 0) {
+  const firstLine = (el) => label(el).split(String.fromCharCode(10))[0].trim();
+  const describeBtn = (btn) => ({
+    tag: btn ? btn.tagName : null,
+    ariaLabel: btn && typeof btn.getAttribute === "function" ? btn.getAttribute("aria-label") : null,
+    text: firstLine(btn),
+  });
+  // R45/item 4 — /u/<n> prefix normalization: Gemini serves the same
+  // conversation at /app/<id> and /u/<n>/app/<id>; the delete binding
+  // compared raw pathnames, so either direction failed closed with
+  // target_url_mismatch. Strip one leading /u/<digits> segment from
+  // both sides before comparing (and before matching sidebar hrefs).
+  // Written without a regex so the fragment needs no backslash
+  // escaping inside its template literal.
+  const normalizeGeminiPath = (p) => {
+    let s = String(p || "");
+    if (s.startsWith("/u/")) {
+      const rest = s.slice(3);
+      const slash = rest.indexOf("/");
+      const head = slash === -1 ? rest : rest.slice(0, slash);
+      let digits = head.length > 0;
+      for (let i = 0; i < head.length; i += 1) {
+        if (head[i] < "0" || head[i] > "9") { digits = false; break; }
+      }
+      if (digits && slash !== -1) s = rest.slice(slash);
+    }
+    return s || "/";
+  };
+`;
+
+// R45/item 5 — menu/dialog/button snapshot for failure evidence (same
+// shape as Claude's deleteState): what was open, what it held, what
+// the dialog said. Only real values are reported.
+const geminiDeleteStateJs = `
+  const deleteState = () => {
+    const menus = [...document.querySelectorAll('${geminiDeleteMenuContainersSelector}')].filter(isVisible);
+    const items = [];
+    for (const m of menus) {
+      for (const it of m.querySelectorAll('[role="menuitem"]')) {
+        if (isVisible(it)) items.push(firstLine(it));
+      }
+    }
+    const dialogs = [...document.querySelectorAll('${geminiDeleteDialogSelector}')].filter(isVisible);
+    const dialogButtons = [];
+    for (const d of dialogs) {
+      for (const b of d.querySelectorAll("button")) {
+        if (isVisible(b)) dialogButtons.push(label(b));
+      }
+    }
+    return {
+      menuOpen: menus.length > 0,
+      menuCount: menus.length,
+      menuItemCount: items.length,
+      menuItemTexts: items.slice(0, 8),
+      dialogCount: dialogs.length,
+      dialogTexts: dialogs.map((d) => String(d.innerText || "").slice(0, 120)),
+      dialogButtonLabels: dialogButtons.slice(0, 8),
+    };
+  };
+`;
+
+const geminiDeleteConfirmDialogJs = `
+  const findConfirmDialog = () => {
+    const dialogs = [...document.querySelectorAll('${geminiDeleteDialogSelector}')].filter(isVisible);
+    return dialogs.find((d) => {
+      const aria = String(d.getAttribute("aria-label") || "").trim().toLowerCase();
+      const text = String(d.innerText || "");
+      return aria === "delete chat" || text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("删除对话") !== -1;
+    }) || null;
+  };
+`;
+
+// R45/item 5 — stamp menus visible BEFORE the click, so the menu poll
+// can tell a stale (pre-click) menu from the one the click opens.
+// Same shape as Claude's claudeDeleteStampJs.
+const geminiDeleteStampJs = `
+  for (const m of [...document.querySelectorAll('${geminiDeleteMenuContainersSelector}')].filter(isVisible)) {
+    m.__wfaPreClickMenuToken = preClickMenuToken;
+  }
+`;
+
+// R45/item 4 — target binding + beforePath/beforeTitle + sidebar
+// link lookup. The binding compares /u/<n>-normalized paths (see
+// normalizeGeminiPath), and the sidebar href match is normalized the
+// same way: a sidebar link at /app/<id> is the same session as a page
+// at /u/0/app/<id>. findEntry (convId substring) is kept for callers
+// that used it; the lookup itself uses the normalized href equality.
+function geminiDeleteLookupHeadJs(targetUrl, scrollOpts) {
+  return `    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    const normalizedExpected = normalizeGeminiPath(expectedPath);
+    if (normalizeGeminiPath(location.pathname).indexOf(normalizedExpected) !== 0) {
       return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
     }
     const beforePath = location.pathname;
     const beforeTitle = document.title;
-    const convId = expectedPath.split("/").pop();
+    const convId = normalizedExpected.split("/").pop();
+    const findSidebarLink = () => {
+      const links = [...document.querySelectorAll('a[href*="/app/"]')];
+      return links.find((a) => normalizeGeminiPath(a.getAttribute("href")) === normalizeGeminiPath(beforePath) && isVisible(a)) || null;
+    };
     const findEntry = () => {
       const links = [...document.querySelectorAll('a[href*="/app/"]')];
       return links.find((a) => (a.getAttribute("href") || "").indexOf(convId) !== -1 && isVisible(a)) || null;
     };
-    const hadEntry = Boolean(findEntry());
+${geminiDeleteSidebarScrollJs(scrollOpts)}
+`;
+}
+
+// R45/item 4 — sidebar link wait (with the R30 scroll: the sidebar
+// lazy-loads, so a deep session is not in the DOM until scrolled) +
+// menu-button lookup (exact aria-label, loose bilingual labels, then
+// the row-menu fallback for the target session) + scrollIntoView.
+// The loose document-wide match still excludes the nav (as before);
+// the row fallback is what reaches a button inside the sidebar row.
+// The two waits' timeouts can be narrowed by the caller (tests); the
+// del never passes them.
+function geminiDeleteLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs = 4000 } = {}) {
+  return `    const link = await waitFor(() => {
+      const active = [...document.querySelectorAll('a[aria-current="page"][href*="/app/"]')].filter(isVisible);
+      if (active.length === 1) return active[0];
+      const found = findSidebarLink();
+      if (found) return found;
+      if (!sidebarScroll.targetSeen) {
+        try {
+          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href*="/app/"]')].some((a) => normalizeGeminiPath(a.getAttribute("href")) === normalizeGeminiPath(beforePath));
+        } catch (e) {}
+      }
+      // R45/item 4 — the sidebar lazy-loads: a session below the first
+      // screen is not in the DOM yet, so scroll the sidebar to load
+      // more entries and let the next poll re-check. Scrolling never
+      // picks a link: the href + visibility check above still decides.
+      scrollSidebarForLink();
+      return null;
+    }, ${linkTimeoutMs});
+    if (!link) {
+      const scrollDiagnostics = describeSidebarScrollFailure();
+      return { success: false, reason: "current_session_link_not_found", ...(scrollDiagnostics ? { diagnostics: scrollDiagnostics } : {}) };
+    }
     const menuBtn = await waitFor(() => {
       const exact = [...document.querySelectorAll('button[aria-label="Open menu for conversation actions."]')].filter(isVisible);
       if (exact.length === 1) return exact[0];
       if (exact.length > 1) return null;
-      const loose = [...document.querySelectorAll('button[aria-label*="conversation actions"], button[aria-label*="会话操作"], button[aria-label*="对话操作"]')]
+      // R45/item 4 — the loose set gains the uncovered Chinese label
+      // "对话选项". "打开对话操作菜单" is NOT added: it already matches
+      // via the existing "对话操作" substring.
+      const loose = [...document.querySelectorAll('button[aria-label*="conversation actions"], button[aria-label*="会话操作"], button[aria-label*="对话操作"], button[aria-label*="对话选项"]')]
         .filter((el) => isVisible(el) && !el.closest("nav, aside, [role=navigation]"));
-      return loose.length === 1 ? loose[0] : null;
-    }, 10000);
-    if (!menuBtn) return { success: false, reason: "menu_button_not_found" };
-    menuBtn.click();
-    const deleteItem = await waitFor(() => {
-      const menus = [...document.querySelectorAll('gem-menu, [role="menu"], .mat-mdc-menu-panel')].filter(isVisible);
-      const pool = [];
-      for (const m of menus) {
-        for (const it of m.querySelectorAll('[role="menuitem"]')) {
-          if (isVisible(it)) pool.push(it);
-        }
+      if (loose.length === 1) return loose[0];
+      if (loose.length > 1) return null;
+      // R45/item 4 — row-menu fallback: the loose match above excludes
+      // the sidebar nav, so a row button inside it is invisible to
+      // the document-wide search. Walk the target link's ancestors
+      // (same shape as Claude's findMenuButton) and take a lone
+      // visible menu button inside the row; more than one fails
+      // closed instead of risking another session's menu.
+      const rowLabels = 'button[aria-label="Open menu for conversation actions."], button[aria-label*="conversation actions"], button[aria-label*="会话操作"], button[aria-label*="对话操作"], button[aria-label*="对话选项"]';
+      let node = link.parentElement;
+      for (let depth = 0; depth < 6 && node; depth += 1) {
+        if (node.tagName === "NAV" || node.tagName === "BODY") break;
+        const btns = [...node.querySelectorAll(rowLabels)].filter(isVisible);
+        if (btns.length === 1) return btns[0];
+        if (btns.length > 1) return null;
+        node = node.parentElement;
       }
-      const all = pool.length ? pool : [...document.querySelectorAll('[role="menuitem"]')].filter(isVisible);
-      return all.find((el) => { const t = label(el); return t === "Delete" || t === "删除"; }) || null;
-    }, 4000);
-    if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found" };
+      return null;
+    }, ${buttonTimeoutMs});
+    // R45/item 4 — scroll the button itself into view once (same
+    // shape as ChatGPT's R35): the lookup may have scrolled the
+    // sidebar to the bottom, so a deep session's button can sit
+    // outside the viewport, where a CDP mouse event never lands.
+    // Only when out of view; a mock DOM without innerHeight or
+    // scrollIntoView keeps the old behaviour.
+    let buttonScrolledIntoView = false;
+    if (menuBtn) {
+      try {
+        const vh = (typeof window !== "undefined" && typeof window.innerHeight === "number")
+          ? window.innerHeight : null;
+        if (vh !== null && typeof menuBtn.getBoundingClientRect === "function" &&
+            typeof menuBtn.scrollIntoView === "function") {
+          const r = menuBtn.getBoundingClientRect();
+          const bottom = (r && typeof r.bottom === "number") ? r.bottom
+            : (r ? r.top + (typeof r.height === "number" ? r.height : 0) : null);
+          if (r && bottom !== null && (r.top < 0 || bottom > vh)) {
+            menuBtn.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+            buttonScrolledIntoView = true;
+          }
+        }
+      } catch (e) {}
+    }
+    if (!menuBtn) {
+      const scrollDiagnostics = describeSidebarScrollFailure();
+      return { success: false, reason: "session_menu_button_not_found", ...(scrollDiagnostics ? { diagnostics: scrollDiagnostics } : {}) };
+    }
+`;
+}
+
+// R45/items 4+5 — menu poll + confirm + verify, shared by phase 2
+// and the legacy single-evaluate. Needs in scope: preClickMenuToken,
+// beforePath, beforeTitle, deleteState, findConfirmDialog,
+// findSidebarLink. menuButtonExpr is the JS expression for the
+// menu-button description in the menu-open diagnostics. Items are
+// searched ONLY inside a visible menu container that is not stamped
+// with the run token — never document-wide, so a Delete item from
+// another session's menu can never be picked up. Unlike the old code,
+// a menu that never opens is delete_menu_not_opened (not
+// delete_menu_item_not_found), and a dialog that never opens is
+// confirm_dialog_not_opened (not confirm_button_not_found).
+function geminiDeleteMenuPollAndConfirmJs(menuButtonExpr) {
+  return `
+    // R45/item 4 — the scroll snapshot rides on every outcome of
+    // this fragment as top-level scroll (the del's runLegacy captures
+    // it; phase 2 has no scroll fragment in scope, so the snapshot is
+    // null there and no key is minted).
+    const scrollSnapshot = (() => {
+      try {
+        return (typeof describeSidebarScrollFailure === "function") ? describeSidebarScrollFailure() : null;
+      } catch (e) { return null; }
+    })();
+    const withScroll = (result) => (scrollSnapshot ? { ...result, scroll: scrollSnapshot.scroll } : result);
+    let menuSeen = false;
+    let menuSeenAt = null;
+    let seenMenuItems = [];
+    const deleteItem = await waitFor(() => {
+      const menus = [...document.querySelectorAll('${geminiDeleteMenuContainersSelector}')].filter(isVisible)
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+      if (menus.length > 0) {
+        menuSeen = true;
+        if (menuSeenAt === null) menuSeenAt = Date.now();
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible).map((it) => firstLine(it))
+        );
+      }
+      for (let i = menus.length - 1; i >= 0; i -= 1) {
+        const items = [...menus[i].querySelectorAll('[role="menuitem"]')].filter(isVisible);
+        const hit = items.find((el) => {
+          const t = firstLine(el);
+          return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+        });
+        if (hit) return hit;
+      }
+      return null;
+    }, 5000, 250);
+    if (!deleteItem) {
+      if (!menuSeen) {
+        return withScroll({ success: false, reason: "delete_menu_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${menuButtonExpr}, waitedMs: 5000 } });
+      }
+      return withScroll({ success: false, reason: "delete_menu_item_not_found", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${menuButtonExpr}, seenMenuItems } });
+    }
     deleteItem.click();
+    const dialog = await waitFor(findConfirmDialog, 5000);
+    if (!dialog) {
+      return withScroll({ success: false, reason: "confirm_dialog_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState() } });
+    }
     const confirmBtn = await waitFor(() => {
-      const dialogs = [...document.querySelectorAll('mat-dialog-container[role="dialog"], [role="dialog"]')].filter(isVisible);
-      const dlg = dialogs.find((d) => {
-        const aria = String(d.getAttribute("aria-label") || "").trim().toLowerCase();
-        const text = String(d.innerText || "");
-        return aria === "delete chat" || text.indexOf("Delete chat") !== -1 || text.indexOf("删除聊天") !== -1 || text.indexOf("删除对话") !== -1;
-      });
+      const dlg = findConfirmDialog();
       if (!dlg) return null;
-      return [...dlg.querySelectorAll("button")].find((b) => { const t = label(b); return isVisible(b) && (t === "Delete" || t === "删除"); }) || null;
-    }, 4000);
-    if (!confirmBtn) return { success: false, reason: "confirm_button_not_found" };
+      const btns = [...dlg.querySelectorAll("button")].filter(isVisible);
+      return btns.find((b) => {
+        const t = label(b);
+        return t === "删除聊天" || t === "Delete chat" || t === "删除" || t === "Delete";
+      }) || null;
+    }, 5000);
+    if (!confirmBtn) {
+      return withScroll({ success: false, reason: "confirm_button_not_found", menuSeenAt, diagnostics: { deleteState: deleteState() } });
+    }
     confirmBtn.click();
     const verified = await waitFor(() => {
       if (location.pathname !== beforePath) return "route_changed";
+      if (!findSidebarLink()) return "sidebar_entry_removed";
       if (document.title !== beforeTitle) return "title_changed";
-      if (hadEntry && !findEntry()) return "sidebar_entry_removed";
       const body = String(document.body.innerText || "");
       if (body.indexOf("not found") !== -1 || body.indexOf("找不到") !== -1 || body.indexOf("不存在") !== -1) return "state_changed";
       return null;
     }, 8000);
-    if (!verified) return { success: false, reason: "delete_unverified" };
+    if (!verified) {
+      return withScroll({ success: false, reason: "delete_unverified", menuSeenAt, diagnostics: { deleteState: deleteState() } });
+    }
+    return withScroll({ success: true, verified, menuSeenAt });
+  `;
+}
+
+// R45/item 5 — phase 1 of the two-phase delete (same contract as the
+// ChatGPT adapter, r20, and Claude, R40): locate the menu button,
+// report its rect and info, stamp menus visible before the click, and
+// NEVER click. The del dispatches the trusted CDP click at the rect
+// centre between the two phases; phase 2a then polls for the
+// just-opened menu. The optional second parameter only tunes the R30
+// scroll bounds / lookup waits (tests); the del never passes it.
+export function buildDeleteMenuButtonJs(targetUrl, { scroll, linkTimeoutMs, buttonTimeoutMs } = {}) {
+  return `(async () => {
+${geminiDeleteHelpersJs}
+  const tabVisibilityState = (typeof document !== "undefined" && typeof document.visibilityState === "string")
+    ? document.visibilityState
+    : null;
+  let tabHasFocus = null;
+  try {
+    tabHasFocus = (typeof document !== "undefined" && typeof document.hasFocus === "function")
+      ? document.hasFocus()
+      : null;
+  } catch (e) {
+    tabHasFocus = null;
+  }
+  const docReadyState = (typeof document !== "undefined" && typeof document.readyState === "string")
+    ? document.readyState
+    : null;
+  const preClickMenuToken = String(Date.now()) + "-" + Math.floor(Math.random() * 1000000);
+  try {
+${geminiDeleteLookupHeadJs(targetUrl, scroll)}
+${geminiDeleteLookupBodyJs({ linkTimeoutMs, buttonTimeoutMs })}
+${geminiDeleteStampJs}
+    const rect = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
+    const x = rect ? (rect.x != null ? rect.x : rect.left || 0) : 0;
+    const y = rect ? (rect.y != null ? rect.y : rect.top || 0) : 0;
+    let buttonHovered = null;
+    try {
+      buttonHovered = (typeof menuBtn.matches === "function") ? menuBtn.matches(":hover") : null;
+    } catch (e) {
+      buttonHovered = null;
+    }
+    const scrollSnapshot = describeSidebarScrollFailure();
+    return {
+      success: true,
+      rect: { x, y, width: rect ? rect.width || 0 : 0, height: rect ? rect.height || 0 : 0 },
+      menuButton: describeBtn(menuBtn),
+      ...(scrollSnapshot ? { scroll: scrollSnapshot.scroll } : {}),
+      ...(buttonScrolledIntoView ? { scrolledIntoView: true } : {}),
+      preClickMenuToken,
+      visibilityState: tabVisibilityState,
+      hasFocus: tabHasFocus,
+      readyState: docReadyState,
+      hovered: buttonHovered,
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), visibilityState: tabVisibilityState, hasFocus: tabHasFocus, readyState: docReadyState, hovered: null };
+  }
+})()`;
+}
+
+// R45/item 5 — phase 2 of the two-phase delete (same contract as
+// Claude's buildDeleteMenuPollJs): poll for the menu the trusted click
+// opened (excluding pre-click-stamped menus), click the Delete item,
+// confirm and verify. Only used when the adapter does NOT offer the
+// item-click pair (buildDeleteMenuItemJs + buildDeleteConfirmJs) or
+// when the item rect is degenerate — Gemini offers the pair, so the
+// del normally takes that path and this stays the fallback.
+export function buildDeleteMenuPollJs(targetUrl, preClickMenuToken, menuButton = null) {
+  return `(async () => {
+${geminiDeleteHelpersJs}
+${geminiDeleteStateJs}
+${geminiDeleteConfirmDialogJs}
+  const preClickMenuToken = ${JSON.stringify(preClickMenuToken || null)};
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (normalizeGeminiPath(location.pathname).indexOf(normalizeGeminiPath(expectedPath)) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname, menuSeenAt: null };
+    }
+    const beforePath = location.pathname;
+    const beforeTitle = document.title;
+    const findSidebarLink = () => {
+      const links = [...document.querySelectorAll('a[href*="/app/"]')];
+      return links.find((a) => normalizeGeminiPath(a.getAttribute("href")) === normalizeGeminiPath(beforePath) && isVisible(a)) || null;
+    };
+    if (!preClickMenuToken) {
+      return { success: false, reason: "delete_token_missing", menuSeenAt: null, diagnostics: { deleteState: deleteState() } };
+    }
+${geminiDeleteMenuPollAndConfirmJs(JSON.stringify(menuButton ?? null))}
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+// R45/item 5 — phase 2a: locate the Delete item in the just-opened
+// menu and report its rect — and NEVER click. The del dispatches a
+// trusted CDP click at the rect centre between this and phase 2b
+// (same contract as Claude's buildDeleteMenuItemJs, R41): a synthetic
+// deleteItem.click() closes the menu without opening the dialog on
+// Claude live, and Gemini's menu is the same Material-menu shape —
+// the trusted click is the only interaction the ChatGPT/Claude delete
+// paths verify against such menus.
+export function buildDeleteMenuItemJs(targetUrl, preClickMenuToken, menuButton = null) {
+  return `(async () => {
+${geminiDeleteHelpersJs}
+${geminiDeleteStateJs}
+  const preClickMenuToken = ${JSON.stringify(preClickMenuToken || null)};
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (normalizeGeminiPath(location.pathname).indexOf(normalizeGeminiPath(expectedPath)) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname, menuSeenAt: null };
+    }
+    if (!preClickMenuToken) {
+      return { success: false, reason: "delete_token_missing", menuSeenAt: null, diagnostics: { deleteState: deleteState() } };
+    }
+    const isDeleteText = (el) => {
+      const t = firstLine(el);
+      return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
+    };
+    const itemRect = (el) => {
+      const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      return { x: r ? (r.x != null ? r.x : r.left || 0) : 0, y: r ? (r.y != null ? r.y : r.top || 0) : 0, width: r ? r.width || 0 : 0, height: r ? r.height || 0 : 0 };
+    };
+    const describeItem = (el) => ({ text: firstLine(el), rect: itemRect(el) });
+    let menuSeen = false;
+    let menuSeenAt = null;
+    let seenMenuItems = [];
+    const found = await waitFor(() => {
+      const menus = [...document.querySelectorAll('${geminiDeleteMenuContainersSelector}')].filter(isVisible)
+        .filter((m) => m.__wfaPreClickMenuToken !== preClickMenuToken);
+      if (menus.length > 0) {
+        menuSeen = true;
+        if (menuSeenAt === null) menuSeenAt = Date.now();
+        seenMenuItems = menus.map((m) =>
+          [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible).map((it) => firstLine(it))
+        );
+      }
+      const seen = new Set();
+      const hits = [];
+      for (const m of menus) {
+        for (const it of [...m.querySelectorAll('[role="menuitem"]')].filter(isVisible)) {
+          if (isDeleteText(it) && !seen.has(it)) { seen.add(it); hits.push(it); }
+        }
+      }
+      if (hits.length === 0) return null;
+      return { hits };
+    }, 5000, 250);
+    if (!found) {
+      if (!menuSeen) {
+        return { success: false, reason: "delete_menu_not_opened", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, waitedMs: 5000 } };
+      }
+      return { success: false, reason: "delete_menu_item_not_found", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, seenMenuItems } };
+    }
+    if (found.hits.length > 1) {
+      return { success: false, reason: "delete_item_ambiguous", menuSeenAt, diagnostics: { deleteState: deleteState(), menuButton: ${JSON.stringify(menuButton ?? null)}, seenMenuItems, matchedItems: found.hits.map(describeItem) } };
+    }
+    const deleteItem = found.hits[0];
+    const rect = itemRect(deleteItem);
+    let itemHovered = null;
+    try {
+      itemHovered = (typeof deleteItem.matches === "function") ? deleteItem.matches(":hover") : null;
+    } catch (e) {
+      itemHovered = null;
+    }
+    return {
+      success: true,
+      rect,
+      menuItem: describeBtn(deleteItem),
+      menuSeenAt,
+      hovered: itemHovered,
+      matchedItems: [describeItem(deleteItem)],
+    };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)), menuSeenAt: null };
+  }
+})()`;
+}
+
+// R45/item 5 — phase 2b: after the del's trusted click on the Delete
+// item, wait for the confirm dialog, confirm and verify. The confirm
+// button keeps its synthetic click: the dialog's buttons respond to it
+// on both adapters live (ChatGPT delete passes that way), and the
+// failure mode was the dialog never appearing, not the button —
+// there is no del-side trusted-click phase for the confirm (the del
+// has no confirm-rect step), so a third trusted click would need a
+// del change outside this adapter.
+export function buildDeleteConfirmJs(targetUrl, menuButton = null) {
+  return `(async () => {
+${geminiDeleteHelpersJs}
+${geminiDeleteStateJs}
+${geminiDeleteConfirmDialogJs}
+  try {
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (normalizeGeminiPath(location.pathname).indexOf(normalizeGeminiPath(expectedPath)) !== 0) {
+      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
+    }
+    const beforePath = location.pathname;
+    const beforeTitle = document.title;
+    const findSidebarLink = () => {
+      const links = [...document.querySelectorAll('a[href*="/app/"]')];
+      return links.find((a) => normalizeGeminiPath(a.getAttribute("href")) === normalizeGeminiPath(beforePath) && isVisible(a)) || null;
+    };
+    const dialog = await waitFor(findConfirmDialog, 5000);
+    if (!dialog) {
+      return { success: false, reason: "confirm_dialog_not_opened", diagnostics: { deleteState: deleteState() } };
+    }
+    const confirmBtn = await waitFor(() => {
+      const dlg = findConfirmDialog();
+      if (!dlg) return null;
+      const btns = [...dlg.querySelectorAll("button")].filter(isVisible);
+      return btns.find((b) => {
+        const t = label(b);
+        return t === "删除聊天" || t === "Delete chat" || t === "删除" || t === "Delete";
+      }) || null;
+    }, 5000);
+    if (!confirmBtn) {
+      return { success: false, reason: "confirm_button_not_found", diagnostics: { deleteState: deleteState() } };
+    }
+    confirmBtn.click();
+    const verified = await waitFor(() => {
+      if (location.pathname !== beforePath) return "route_changed";
+      if (!findSidebarLink()) return "sidebar_entry_removed";
+      if (document.title !== beforeTitle) return "title_changed";
+      const body = String(document.body.innerText || "");
+      if (body.indexOf("not found") !== -1 || body.indexOf("找不到") !== -1 || body.indexOf("不存在") !== -1) return "state_changed";
+      return null;
+    }, 8000);
+    if (!verified) {
+      return { success: false, reason: "delete_unverified", diagnostics: { deleteState: deleteState() } };
+    }
     return { success: true, verified };
+  } catch (err) {
+    return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
+  }
+})()`;
+}
+
+// R45/items 4+5 — legacy single-evaluate delete (the del's fallback
+// when the trusted click throws, and the path for callers without the
+// two-phase functions). Built from the same fragments as phase 1/2, so
+// it inherits the /u/<n> normalization, the sidebar scroll, the
+// row-menu fallback, scrollIntoView, the menu-open verification and
+// the class/aria-modal dialog finder. Its own clicks stay synthetic:
+// a single evaluate cannot receive a trusted CDP click from the del —
+// that is what the two-phase path is for. Hardening kept from the
+// 2026-11-24 review: (1) target binding (now /u/<n>-normalized);
+// (2) entry uniqueness: exact aria-label, exactly one visible;
+// loose fallback excludes nav containers and must be unique, plus the
+// row-menu fallback for the target session; (3) menu items only inside
+// the just-opened menu container, and a menu that never opens fails
+// as delete_menu_not_opened; (4) the confirm dialog must carry the
+// Delete-chat wording (aria-label or text, role- / class- /
+// aria-modal-matched) and the button must sit inside it; (5)
+// verification: route / title / sidebar-entry / not-found state. The
+// optional second parameter only tunes the R30 scroll bounds / lookup
+// waits (tests); the del never passes it.
+export function buildDeleteConversationJs(targetUrl, { scroll, linkTimeoutMs, buttonTimeoutMs } = {}) {
+  return `(async () => {
+${geminiDeleteHelpersJs}
+${geminiDeleteStateJs}
+${geminiDeleteConfirmDialogJs}
+  const preClickMenuToken = String(Date.now()) + "-" + Math.floor(Math.random() * 1000000);
+  try {
+${geminiDeleteLookupHeadJs(targetUrl, scroll)}
+${geminiDeleteLookupBodyJs({ linkTimeoutMs, buttonTimeoutMs })}
+${geminiDeleteStampJs}
+    menuBtn.click();
+${geminiDeleteMenuPollAndConfirmJs("describeBtn(menuBtn)")}
   } catch (err) {
     return { success: false, reason: "eval_error:" + (err && err.message ? err.message : String(err)) };
   }

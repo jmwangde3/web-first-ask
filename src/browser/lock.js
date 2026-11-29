@@ -1,6 +1,8 @@
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+// fs is imported as a namespace (same as src/broker/turn-lock.js) so the
+// rename can be mocked at the fs.promises layer in tests.
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -25,7 +27,7 @@ function validLock(value) {
 export async function readLock(lockPath) {
   let body;
   try {
-    body = await readFile(lockPath, "utf8");
+    body = await fs.readFile(lockPath, "utf8");
   } catch (error) {
     return error?.code === "ENOENT"
       ? { status: "missing", lock: null }
@@ -42,31 +44,58 @@ export async function readLock(lockPath) {
 
 export async function writeLockAtomic(lockPath, lock) {
   if (!validLock(lock)) throw new Error("INVALID_LOCK_SCHEMA");
-  await mkdir(path.dirname(lockPath), { recursive: true });
+  await fs.mkdir(path.dirname(lockPath), { recursive: true });
   const temporary = `${lockPath}.tmp-${process.pid}-${randomUUID()}`;
-  await writeFile(temporary, `${JSON.stringify(lock, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await fs.writeFile(temporary, `${JSON.stringify(lock, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        await rename(temporary, lockPath);
-        return;
-      } catch (error) {
-        if (attempt || !["EPERM", "EBUSY"].includes(error?.code)) throw error;
-        await sleep(50);
-      }
-    }
+    await renameWithLockRetry(temporary, lockPath);
   } finally {
-    await rm(temporary, { force: true }).catch(() => {});
+    await fs.rm(temporary, { force: true }).catch(() => {});
   }
 }
 
 export async function archiveLock(lockPath) {
   const archived = `${lockPath}.archive-${Date.now()}-${randomUUID()}`;
   try {
-    await rename(lockPath, archived);
+    await renameWithLockRetry(lockPath, archived);
     return archived;
   } catch (error) {
     if (error?.code === "ENOENT") return null;
     throw error;
+  }
+}
+
+// R45/item 10 — bounded retry for transient Windows holds on the browser
+// lock. On Windows a rename onto a lock file that another process (an
+// antivirus scan, a just-exited Chrome still releasing its handle) holds
+// open fails with EPERM/EBUSY/EACCES, and the hold clears within a few
+// hundred ms. Both lock renames go through this helper: the old code
+// retried the write rename once after a flat 50 ms (EPERM/EBUSY only)
+// and archiveLock not at all, so a transient hold failed recovery via
+// the outer catch in recoverBrowser. The retry is bounded (at most
+// LOCK_RETRY_ATTEMPTS renames, backoff 50 ms doubling to a 400 ms cap,
+// ~750 ms worst case) and only for the transient codes: ENOENT and any
+// other error still throw on the first attempt. This is the browser
+// lock only — the broker turn-lock (turn-lock.js) is a different lock
+// with its own retry and is untouched.
+const LOCK_RETRYABLE_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const LOCK_RETRY_ATTEMPTS = 5;
+const LOCK_RETRY_BASE_DELAY_MS = 50;
+const LOCK_RETRY_MAX_DELAY_MS = 400;
+
+function lockRetryDelayMs(retryIndex) {
+  return Math.min(LOCK_RETRY_BASE_DELAY_MS * 2 ** retryIndex, LOCK_RETRY_MAX_DELAY_MS);
+}
+
+async function renameWithLockRetry(source, destination) {
+  for (let attempt = 0; attempt < LOCK_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      await fs.rename(source, destination);
+      return;
+    } catch (error) {
+      const retryable = LOCK_RETRYABLE_CODES.has(error?.code);
+      if (!retryable || attempt === LOCK_RETRY_ATTEMPTS - 1) throw error;
+      await sleep(lockRetryDelayMs(attempt));
+    }
   }
 }

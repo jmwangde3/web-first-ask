@@ -378,9 +378,22 @@ async function attachSubmissionNotConfirmedDiagnosis(error, { home, turnId, last
   return error;
 }
 
+// R45/item 8: a dead-PID broker.json used to linger until the next broker
+// start — discover-only callers (broker status/stop, cdp read, the poll
+// loops) all returned null without removing it. Clean it up here so every
+// caller benefits. Only a dead PID permits the unlink: a live PID whose
+// /status probe fails (starting up, loaded, wrong token) keeps its record.
+// The unlink is best-effort and guarded by instanceId (clearBrokerRecord
+// re-reads first, so a record a new broker just wrote is never removed),
+// and a failure here must never fail the discover.
 export async function discoverBroker(home) {
   const record = await readBrokerRecord(home);
-  return record && await isInstanceAlive(record) ? record : null;
+  if (!record) return null;
+  if (await isInstanceAlive(record)) return record;
+  if (!pidAlive(record.pid)) {
+    await clearBrokerRecord(home, record.instanceId).catch(() => {});
+  }
+  return null;
 }
 
 export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000, turnId = null, deps = {} } = {}) {

@@ -196,7 +196,7 @@ Commands:
                  with an integrity self-check; a truncated answer is
                  refused, nothing is written. Never writes into a repo.
   wfa cdp cleanup [--provider <chatgpt|gemini|claude>] [--conversation-id <id>]
-                 [--run-id <id>] [--all] [--url <url>] [--keep-unfinished] [--keep-named] [--dry-run] [--json]
+                 [--run-id <id>] [--all] [--url <url>] [--force] [--keep-unfinished] [--keep-named] [--dry-run] [--json]
                  Delete only the conversations this tool created (F7);
                  pre-existing conversations are never touched, and a
                  second run deletes nothing. --dry-run lists what would
@@ -263,6 +263,11 @@ Options:
                              this flag the store-based delete set is empty)
   --dry-run                  F7: with wfa cdp cleanup, list what would be deleted
                              without opening a browser or deleting anything
+  --force                    R45: with wfa cdp cleanup --url only, delete even
+                             when the conversation store already records the
+                             URL as deleted/gone (otherwise the recorded
+                             entry is reported gone without opening a
+                             browser); rejected without --url
   --request-id <id>          Optional idempotency key (auto-generated UUID if omitted)
   --json                     Output machine-readable JSON
   --timeout <seconds>        Overall / stall timeout in seconds
@@ -1848,6 +1853,12 @@ async function handleAsk(argv, deps, extra = {}) {
     ...(repoFallback ? { repoFallback } : {}),
     ...(codeTask ? { codeTask } : {}),
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
+    // R45/item 3 (F4): the turn record carries downloads[] (engine ->
+    // broker turn record), but this reassembly dropped it, so --json
+    // never printed the field — the same drop pattern as the round-14
+    // geminiMode loss. Copy it the same conditional-spread way: only
+    // when the turn actually carries a non-empty array.
+    ...(Array.isArray(turn.downloads) && turn.downloads.length ? { downloads: turn.downloads } : {}),
     // Round 27, item 2: the turn record carries the session URL
     // (engine -> runner -> broker turn record), but this reassembly
     // copied only sendCommittedAt/geminiMode, so --no-cleanup and
@@ -2092,6 +2103,12 @@ async function handleCleanup(argv, deps = {}) {
   if (url !== undefined && (conversationId !== undefined || runId !== undefined || options.all !== undefined)) {
     throw new WfaError("INVALID_ARGUMENT", "Option --url cannot be combined with --conversation-id, --run-id, or --all.");
   }
+  // R45/item 12: --force only escapes the known-deleted record skip on
+  // the --url path; it means nothing elsewhere, so it is rejected there
+  // instead of silently ignored.
+  if (options.force !== undefined && url === undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --force only applies with --url.");
+  }
 
   const cleanupFn = deps.runCdpCleanup || defaultRunCdpCleanup;
   const result = await cleanupFn({
@@ -2101,6 +2118,7 @@ async function handleCleanup(argv, deps = {}) {
     ...(runId !== undefined ? { runId } : {}),
     ...(url !== undefined ? { url } : {}),
     dryRun: Boolean(options["dry-run"]),
+    force: Boolean(options.force),
     keepUnfinished: Boolean(options["keep-unfinished"]),
     keepNamed: Boolean(options["keep-named"]),
     ...(options["chrome-path"] ? { chromePath: String(options["chrome-path"]) } : {}),

@@ -8,8 +8,8 @@ import { WfaError } from "../errors.js";
 //
 // Upload (D3) and download are separate paths; this module only handles the
 // download side: enable the browser download behavior, click a provider
-// download control (via the adapter hook), capture the file that lands in a
-// directory, and verify it by size and SHA-256.
+// download control (via the adapter hook), capture the file(s) that land
+// in a directory, and verify them by size and SHA-256.
 //
 // Turn-record shape: a captured download is one entry of the existing
 // `downloads` field (an array, `null` when nothing was captured). One entry:
@@ -240,4 +240,103 @@ export async function downloadFromProvider(cdp, sessionId, adapter, {
   });
   const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
   return buildDownloadRecord({ ...verified, provider: adapter?.id || null });
+}
+
+// R45/item 3 (F4) — multi-file capture: one answer can produce several
+// downloadable files, and the adapter click hook now clicks EVERY match
+// in one evaluate. This loops the per-file capture (wait + verify) once
+// per clicked control instead of stopping after the first file.
+//
+// The click happens exactly once: looping downloadFromProvider would
+// re-evaluate the click-all on every iteration and re-download the same
+// files. expectedCount comes from the click result (clickedCount); an
+// adapter that does not report it falls back to a single file, the
+// pre-R45 behaviour. Throws DOWNLOAD_NOT_SUPPORTED /
+// DOWNLOAD_CONTROL_NOT_FOUND / DOWNLOAD_TIMEOUT with the same codes as
+// downloadFromProvider when nothing was clicked or nothing landed. A
+// partial capture (some files landed, fewer than clicked) throws
+// DOWNLOAD_TIMEOUT with the verified records it did land in
+// error.details.records, so the caller can keep them and flag the
+// shortfall instead of dropping everything.
+export async function downloadAllFromProvider(cdp, sessionId, adapter, {
+  downloadDir,
+  timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
+  pollIntervalMs = DEFAULT_DOWNLOAD_POLL_MS,
+  expectedSizeBytes = null,
+  expectedSha256 = null,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = () => Date.now(),
+  signal,
+} = {}) {
+  if (!cdp || typeof cdp.send !== "function") {
+    throw new WfaError("DOWNLOAD_CAPTURE_FAILED", "A CDP client is required to download a provider attachment");
+  }
+  if (typeof adapter?.buildDownloadClickJs !== "function") {
+    throw new WfaError("DOWNLOAD_NOT_SUPPORTED", `Provider ${adapter?.id || "unknown"} does not expose a download control hook`);
+  }
+  if (!downloadDir || typeof downloadDir !== "string") {
+    throw new WfaError("DOWNLOAD_CAPTURE_FAILED", "A download directory is required to capture a provider attachment");
+  }
+  if (signal?.aborted) {
+    const err = new Error("Operation cancelled");
+    err.code = "CANCELLED";
+    throw err;
+  }
+
+  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
+  const before = await snapshotDownloadDir(downloadPath);
+
+  const clickRes = await cdp.send("Runtime.evaluate", {
+    expression: adapter.buildDownloadClickJs(null),
+    returnByValue: true,
+  }, sessionId);
+  const clicked = clickRes?.result?.value;
+  if (!clicked?.clicked) {
+    throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
+      `No download control found for ${adapter?.id || "unknown"}${clicked?.reason ? `: ${clicked.reason}` : ""}`, {
+        details: { matchedCount: clicked?.matchedCount ?? 0, reason: clicked?.reason ?? null },
+      });
+  }
+  const expectedCount = Number.isSafeInteger(clicked.clickedCount) && clicked.clickedCount > 0
+    ? clicked.clickedCount
+    : 1;
+
+  const deadline = now() + timeoutMs;
+  const records = [];
+  const seen = new Map(before);
+  while (records.length < expectedCount) {
+    const remaining = deadline - now();
+    if (remaining <= 0) break;
+    let found;
+    try {
+      found = await waitForDownloadedFile(downloadPath, {
+        before: seen, timeoutMs: remaining, pollIntervalMs, sleep, now,
+      });
+    } catch (err) {
+      // No further file within the remaining budget. Zero records
+      // means the whole capture failed (same DOWNLOAD_TIMEOUT the
+      // single-file flow throws); a partial capture breaks out and is
+      // reported below with the records it did land.
+      if (err?.code === "DOWNLOAD_TIMEOUT" && records.length > 0) break;
+      throw err;
+    }
+    const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
+    records.push(buildDownloadRecord({ ...verified, provider: adapter?.id || null }));
+    try {
+      const info = await stat(found.path);
+      seen.set(found.fileName, { size: info.size, mtimeMs: info.mtimeMs });
+    } catch {
+      seen.set(found.fileName, { size: found.sizeBytes, mtimeMs: 0 });
+    }
+  }
+  if (records.length === 0) {
+    throw new WfaError("DOWNLOAD_TIMEOUT", `No download appeared in ${downloadPath} within ${timeoutMs}ms`);
+  }
+  if (records.length < expectedCount) {
+    throw new WfaError("DOWNLOAD_TIMEOUT",
+      `Only ${records.length} of ${expectedCount} downloads landed in ${downloadPath} within ${timeoutMs}ms`, {
+        details: { records, expectedCount, capturedCount: records.length },
+      });
+  }
+  return records;
 }

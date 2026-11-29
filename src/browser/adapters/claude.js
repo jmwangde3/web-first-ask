@@ -76,13 +76,31 @@ export function buildUploadJs() {
 // the chip hook itself is a placeholder — the D3 lesson applies here too:
 // a selector that matches the attach button itself would fake success.
 export const attachmentChipSelector = '[class*="file-chip"], [data-testid*="attachment-chip"], [class*="attachment-chip"]';
+// R45/item 6 — (n) dedup-suffix normalization (verification report
+// item 6): a duplicate-name attachment renders with "(n)" before the
+// extension ("ten(2).txt" for "ten.txt"), so plain includes can never
+// match. Same dedupOf / nameMatches shape as chatgpt.js:155 and
+// gemini.js:368 (kept in sync): strip every "(n)" from the chip text
+// and try again. The raw text is always tried first, so a file
+// genuinely named "report (1).pdf" still matches exactly, and a bare
+// rendering never matches a genuine "(1)" base.
+const claudeAttachmentNameMatchJs = `
+  const dedupOf = (t) => String(t).replace(/\\(\\d+\\)/g, "");
+  const nameMatches = (t, b) => {
+    if (t.includes(b)) return true;
+    const deduped = dedupOf(t);
+    return deduped !== t && deduped.includes(b);
+  };
+`;
+
 export function buildAttachmentVerifyJs(fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
   return `(() => {
   const bases = ${JSON.stringify(bases)};
   const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
   const texts = chips.map((el) => String((el && (el.innerText || el.textContent)) || "").trim());
-  const matched = bases.map((b) => texts.some((t) => t.includes(b)));
+${claudeAttachmentNameMatchJs}
+  const matched = bases.map((b) => texts.some((t) => nameMatches(t, b)));
   // R27 item 1 — unified visibility predicate, same as chatgpt.js /
   // gemini.js: non-zero rect AND computed style not display:none /
   // visibility:hidden|collapse / opacity:0. inViewport is diagnostic
@@ -112,7 +130,7 @@ export function buildAttachmentVerifyJs(fileNames) {
   };
   const chipVisibility = chips.map((el) => describeChipVisibility(el));
   const chipVisibleCount = chipVisibility.filter((v) => v.visible).length;
-  const visibleMatched = bases.map((b) => texts.some((t, i) => chipVisibility[i] && chipVisibility[i].visible && t.includes(b)));
+  const visibleMatched = bases.map((b) => texts.some((t, i) => chipVisibility[i] && chipVisibility[i].visible && nameMatches(t, b)));
   const input = document.querySelector(${JSON.stringify(fileInputSelector)});
   const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
   const isVisible = (el) => {
@@ -192,9 +210,8 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
   // R39/item 1 — baseline-aware selection (same rule as ChatGPT/Gemini):
   // only turns beyond the pre-submit count are candidates, so a
   // continued session never judges (or false-positives on) a stale turn
-  // while the new one is still rendering. Matching stays the plain
-  // exact-includes this adapter always had — Claude's multi-file
-  // rendering has no live DOM evidence yet, so no matcher change here.
+  // while the new one is still rendering.
+${claudeAttachmentNameMatchJs}
   const turns = [...document.querySelectorAll(${JSON.stringify(userMessageSelector)})];
   const candidates = turns.slice(baseline);
   const latest = candidates[candidates.length - 1] || null;
@@ -221,9 +238,13 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
   // a stale turn: candidates start past the baseline. Per-turn evidence
   // (turnCardCounts, matchedTurnIndex) lets the next round tell which
   // turn carried the cards; the preview/length below still describe
-  // the latest turn only. Matching stays the plain exact-includes this
-  // adapter always had — Claude's multi-file rendering has no live DOM
-  // evidence yet, so no matcher change here.
+  // the latest turn only. R45/item 6 — (n) dedup tolerance (same
+  // rule as the chip verify): a duplicate-name file renders as
+  // name(n).ext in the turn, so plain includes misses it; nameMatches
+  // tries the raw text first, then the (n)-stripped text. The
+  // post-submit verify does not share the chip matcher (it matches
+  // turn text, not chips), so the same dedupOf fragment is inlined
+  // here separately (see the R39/item 1 head above).
   const perTurn = candidates.map((el) => {
     const text = textOf(el);
     const cards = [];
@@ -258,13 +279,13 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns =
   // resource-card names + full turn text length + preview, so the
   // driver can tell "still rendering" from "settled without the names".
   const turnTextLength = previewText.length;
-  const matched = bases.map((b) => allText.includes(b));
+  const matched = bases.map((b) => nameMatches(allText, b));
   // R41/item 1 — first candidate turn that matches every file on its
   // own (null when only the union across turns matches, or nothing
   // does).
   let matchedTurnIndex = null;
   for (let i = 0; i < perTurn.length; i += 1) {
-    if (bases.every((b) => perTurn[i].text.includes(b))) { matchedTurnIndex = turns.indexOf(candidates[i]); break; }
+    if (bases.every((b) => nameMatches(perTurn[i].text, b))) { matchedTurnIndex = turns.indexOf(candidates[i]); break; }
   }
   return { userTurns: turns.length, newTurns, turnIndex, matched, fileNames: bases, turnTextPreview: previewText.slice(0, 300), turnTextLength, resourceCards, candidateTurnTexts, turnCardCounts, matchedTurnIndex };
 })()`;
@@ -290,12 +311,16 @@ export function buildDownloadClickJs(fileName) {
   };
   const controls = [...document.querySelectorAll(${JSON.stringify(downloadTriggerSelector)})].filter(isVisible);
   const named = wanted ? controls.filter((el) => labelOf(el).includes(wanted)) : [];
-  const target = named[0] || (wanted ? null : controls[0]) || null;
-  if (!target) {
+  // R45/item 3 (F4): click EVERY match, not only the first — one
+  // answer can produce several files, and the caller waits for one
+  // landed file per clicked control. Named: every control whose label
+  // matches the wanted name; unnamed: every visible control.
+  const targets = wanted ? named : controls;
+  if (!targets.length) {
     return { clicked: false, reason: "download_control_not_found", matchedCount: controls.length, fileName: wanted || null };
   }
-  target.click();
-  return { clicked: true, matchedCount: controls.length, fileName: wanted || null, label: labelOf(target).slice(0, 120) };
+  targets.forEach((el) => el.click());
+  return { clicked: true, clickedCount: targets.length, matchedCount: controls.length, fileName: wanted || null, label: labelOf(targets[0]).slice(0, 120), labels: targets.map((el) => labelOf(el).slice(0, 120)) };
 })()`;
 }
 
@@ -340,12 +365,41 @@ export function buildLoginProbeJs() {
 })()`;
 }
 
+// R45/item 2 — exclude invisible H3.sr-only prefixes and
+// message-actions <time> elements from the answer text (verification
+// report item 2, code half): buildReadStateJs / buildAnswerTextJs read
+// the whole last assistant container's innerText with no exclusion, so
+// a screen-reader-only heading or the actions row's timestamp would
+// land inside answerText. The exclusion runs on a clone — the live DOM
+// is never mutated — and falls back to the uncleaned root when
+// cloneNode is unavailable, so the read never fails because of the
+// cleaning. Live symptom UNCONFIRMED (round-41 re-reads returned exact
+// marker bodies), so this is the exclusion + tests, not a claimed live
+// fix.
+const claudeAnswerCleanJs = `
+  const cleanAnswerRoot = (root) => {
+    if (!root) return root;
+    try {
+      if (typeof root.cloneNode !== "function") return root;
+      const copy = root.cloneNode(true);
+      if (copy && typeof copy.querySelectorAll === "function") {
+        for (const el of [...copy.querySelectorAll("h3.sr-only, message-actions time")]) {
+          try { if (typeof el.remove === "function") el.remove(); } catch (e) {}
+        }
+      }
+      return copy;
+    } catch (e) { return root; }
+  };
+`;
+
 export function buildAnswerTextJs() {
   return `(() => {
+${claudeAnswerCleanJs}
   const containers = [...document.querySelectorAll(${JSON.stringify(assistantMessageSelector)})];
   const last = containers[containers.length - 1];
   if (!last) return "";
-  return String((last.innerText || last.textContent) || "").trim();
+  const clean = cleanAnswerRoot(last);
+  return String((clean.innerText || clean.textContent) || "").trim();
 })()`;
 }
 
@@ -362,7 +416,11 @@ export function buildReadStateJs() {
   const LF = String.fromCharCode(10);
   const CODE_SEL = "pre, code-block, code[class*=block]";
   const LABEL_RE = /^(代码|CODE|Code|code|[A-Za-z0-9+#._-]{1,20})$/;
+${claudeAnswerCleanJs}
   const withCodeFences = (root) => {
+    // R45/item 2 — strip H3.sr-only / message-actions <time> from a
+    // clone before reading (see claudeAnswerCleanJs above).
+    root = cleanAnswerRoot(root);
     let text = String((root && (root.innerText || root.textContent)) || "").trim();
     const blocks = root && typeof root.querySelectorAll === "function"
       ? [...root.querySelectorAll(CODE_SEL)].filter((el) => !el.parentElement || !el.parentElement.closest(CODE_SEL))

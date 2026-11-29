@@ -266,6 +266,82 @@ function findMatchingTarget(targets, targetId, conversationUrl, provider, strict
   ) || null;
 }
 
+// R45/item 11 — a URL-matched tab's DOM is cached from whenever that tab
+// last loaded the conversation. A tab left behind after the session was
+// deleted (round 31/42 live: `read --url` right after a delete returned
+// `completed` with the old body while a fresh tab showed the redirect)
+// still matches by URL and still renders the old answer, so a completed
+// verdict from it must be re-validated against server state before it is
+// returned — by opening a fresh tab to the same URL and watching where it
+// lands / whether the conversation renders — instead of trusting the
+// cached DOM. The matched tab itself is never reloaded, navigated, or
+// closed: it may be a completed turn's work tab (R36 N2 keeps those), so
+// the check runs in a throwaway tab that is closed afterwards. Task-bound
+// reads never reach this: a bound target is matched by targetId, not URL,
+// and stays strict/fail-closed since R43.
+const STALE_TAB_VERIFY_TIMEOUT_MS = 10000;
+
+function isProviderLandingUrl(value, provider) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  let actualProvider;
+  try {
+    actualProvider = providerFromUrl(value);
+  } catch {
+    return false;
+  }
+  if (actualProvider !== provider) return false;
+  return parsed.pathname.replace(/\/+$/, "") === "";
+}
+
+async function verifyUrlMatchedTab({
+  cdp, conversationUrl, provider, adapter,
+  listTargetsFn, openTabFn, readStateFn, sleepFn, nowFn, timeoutMs,
+}) {
+  // "alive": the fresh tab rendered answer text for this conversation.
+  // "gone": the fresh tab landed on the provider root — the R31 defect B
+  // shape for a deleted session (opening the URL lands on "/").
+  // "unknown": neither signal fired inside the budget (slow load, an
+  // empty conversation, a provider that keeps the URL but shows an
+  // inline not-found state) — the caller falls back to the old behaviour
+  // and attaches to the matched tab. The check must never fail the read:
+  // any error opening, reading, or closing the throwaway tab is "unknown".
+  let verifyTab = null;
+  try {
+    verifyTab = await openTabFn(cdp, conversationUrl, { timeoutMs });
+    const verifyTargetId = verifyTab?.targetId;
+    const verifySessionId = verifyTab?.sessionId;
+    if (!verifyTargetId || !verifySessionId) return "unknown";
+    const deadline = nowFn() + STALE_TAB_VERIFY_TIMEOUT_MS;
+    while (true) {
+      try {
+        const targets = await listTargetsFn(cdp);
+        const current = targets.find((target) => target.targetId === verifyTargetId);
+        if (current && isProviderLandingUrl(current.url, provider)) return "gone";
+      } catch {}
+      try {
+        const page = await readStateFn(cdp, verifySessionId, adapter);
+        if (typeof page?.answerText === "string" && page.answerText.trim().length > 0) return "alive";
+      } catch {}
+      if (nowFn() >= deadline) return "unknown";
+      await sleepFn(Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - nowFn())));
+    }
+  } catch {
+    return "unknown";
+  } finally {
+    if (verifyTab?.targetId) {
+      try {
+        await cdp.send("Target.closeTarget", { targetId: verifyTab.targetId });
+      } catch {}
+    }
+  }
+}
+
 export async function readConversation({
   home,
   provider,
@@ -553,6 +629,12 @@ export async function readConversation({
   // URL reads leave this null and keep the open-by-URL path.
   const boundTargetId = targetId;
   let openedOnce = false;
+  // R45/item 11: true when the attached tab was found by URL matching
+  // (not by targetId, and never for a task-bound read) — only such a
+  // tab's completed verdict needs re-validation (see the D4
+  // confirmation below). A tab opened fresh by URL is server-true by
+  // construction; a bound tab is strict/fail-closed since R43.
+  let attachedViaUrlMatch = false;
   // D2: deadline (via nowFn) until which an attached or freshly opened tab
   // is polled for answer text; null when no tab was (re)attached in this read.
   let reopenSettleDeadline = null;
@@ -664,6 +746,13 @@ export async function readConversation({
         const target = findMatchingTarget(targets, selectedTargetId, conversationUrl, resolvedProvider, Boolean(hasTaskId && boundTargetId));
         const effectiveNoReopen = noReopen || terminalTurnResult?.status === "stalled";
         if (target) {
+          // R45/item 11: remember how this tab was found. A URL match
+          // (never a targetId match, and never for a task-bound read)
+          // may be a stale tab left behind after the session was deleted;
+          // the completed verdict from it is re-validated against server
+          // state before it is returned (see the D4 confirmation below).
+          attachedViaUrlMatch = !boundTargetId &&
+            (!selectedTargetId || target.targetId !== selectedTargetId);
           selectedTargetId = target.targetId;
           conversationUrl = conversationUrl || (normalizeConversationUrl(target.url, resolvedProvider) ? target.url : null);
           const attached = await attachTabFn(cdp, target.targetId, { timeoutMs });
@@ -808,6 +897,42 @@ export async function readConversation({
       // still-growing answer cannot hold the read open indefinitely.
       if (lastResult?.status === "completed") {
         if (completedCandidateText !== null && lastResult.text === completedCandidateText) {
+          // R45/item 11: only a completed verdict can be a lie from a
+          // stale tab — every other verdict (empty, streaming, thinking,
+          // needs_user) is returned exactly as before, so the check costs
+          // non-completed reads nothing. A URL-matched tab's DOM is
+          // cached from whenever that tab last loaded the conversation;
+          // after the session is deleted the tab still matches by URL and
+          // still renders the old answer (round 31/42 live: `read --url`
+          // right after a delete returned `completed` with the old body
+          // while a fresh tab showed the redirect). Re-validate the
+          // completed verdict against server state in a throwaway tab
+          // before returning it; a positively-gone session is reported
+          // instead. The matched tab itself is never reloaded, navigated,
+          // or closed — it may be a completed turn's work tab (R36 N2
+          // keeps those) — and "alive" / "unknown" return the completed
+          // result unchanged.
+          if (attachedViaUrlMatch && conversationUrl) {
+            const verdict = await verifyUrlMatchedTab({
+              cdp, conversationUrl, provider: resolvedProvider, adapter,
+              listTargetsFn, openTabFn, readStateFn, sleepFn, nowFn, timeoutMs,
+            });
+            if (verdict === "gone") {
+              return {
+                status: "unconfirmed",
+                state: "unconfirmed",
+                taskId: hasTaskId ? taskId : null,
+                provider: resolvedProvider,
+                conversationUrl,
+                targetId: selectedTargetId,
+                text: "",
+                reason: "conversation_gone",
+                evidence: null,
+                elapsedMs: nowFn() - startTime,
+                partial: false,
+              };
+            }
+          }
           return { ...lastResult, elapsedMs: nowFn() - startTime };
         }
         if (completedCandidateText === null) {

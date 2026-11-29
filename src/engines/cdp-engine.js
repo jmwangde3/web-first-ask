@@ -16,7 +16,7 @@ import { DEFAULT_MIN_INTERVAL_MS, enforceCooldown, recordLastTurn } from "../bro
 import { acquireTurnLock } from "../broker/turn-lock.js";
 import { pace as defaultPace } from "../browser/pacer.js";
 import { withSendSlot as defaultWithSendSlot } from "../browser/stagger.js";
-import { downloadFromProvider as defaultDownloadFromProvider } from "../browser/downloads.js";
+import { downloadAllFromProvider as defaultDownloadAllFromProvider } from "../browser/downloads.js";
 import { createPauseTracker, summarizePauses, appendPauseEvents } from "../stall-measurement.js";
 import { captureComposerState, appendComposerCapture } from "../browser/composer-capture.js";
 
@@ -655,6 +655,11 @@ export async function runCdpTurn({
   let urlRefresh = null;
   let submitted = false;
   let submittedAt = null;
+  // R45/item 13: whether the submit step was entered (submitTurn was
+  // called). Distinct from `submitted`: a submit that throws
+  // SEND_UNCONFIRMED may still have sent, so the tab is kept; only a
+  // turn that never reached submit has a provably blank work tab.
+  let submitStarted = false;
   // Round 12, item 3 follow-up: per-poll ACK samples from submitTurn
   // (driver attaches ackSamples to its success return and to the
   // SEND_UNCONFIRMED error). Carried here so the terminal evidence
@@ -1264,6 +1269,7 @@ export async function runCdpTurn({
           throw err;
         }
         try {
+          submitStarted = true;
           const submitResult = await driver.submitTurn(cdp, sessionId, adapter);
           // submitTurn only returns once the send verifiably landed
           // (driver verifies editor-empty / new user turn); stamp the
@@ -1560,18 +1566,25 @@ export async function runCdpTurn({
       }
 
       // F4 (coordinator wiring): capture provider-produced downloads
-      // after a completed turn. A missing control is recorded, never
-      // fatal — the turn already completed; downloads are additive.
+      // after a completed turn. R45/item 3: capture ALL files the
+      // answer produced, not just the first — downloadAllFromProvider
+      // clicks every download control once and waits for one landed
+      // file per click. A missing control is recorded, never fatal —
+      // the turn already completed; downloads are additive. A partial
+      // capture keeps the records that did land (error.details.records)
+      // and flags the shortfall in evidence.
       let downloads = null;
       let downloadError = null;
       if (downloadDir && finalStatus === "completed" && cdp && sessionId) {
         try {
-          const downloadFn = deps.downloadFromProvider || defaultDownloadFromProvider;
-          const record = await downloadFn(cdp, sessionId, adapter, {
+          const downloadFn = deps.downloadAllFromProvider || defaultDownloadAllFromProvider;
+          const records = await downloadFn(cdp, sessionId, adapter, {
             downloadDir, sleep: sleepFn, signal,
           });
-          downloads = [record];
+          downloads = Array.isArray(records) && records.length ? records : null;
         } catch (error) {
+          const partial = error?.details?.records;
+          if (Array.isArray(partial) && partial.length) downloads = partial;
           downloadError = {
             code: error?.code || "DOWNLOAD_CAPTURE_FAILED",
             message: error?.message || String(error),
@@ -1762,11 +1775,21 @@ export async function runCdpTurn({
         elapsedMs: Date.now() - startTime,
       });
     } finally {
-      // R36/item 6 (N2): a completed turn never closes its work tab —
+      // R36/item 6 (N2) as narrowed by R45/item 13: a turn that
+      // submitted — or entered the submit step, so the outcome is
+      // uncertain (SEND_UNCONFIRMED) — never closes its work tab;
       // the tab stays for the user to inspect and for wfa read to
-      // re-read. Only the CDP connection itself is closed. (keepBrowser
-      // stays an accepted option; it no longer changes tab behavior
-      // because retention is now unconditional.)
+      // re-read. A turn that never reached submit (EDITOR_NOT_FOUND,
+      // ATTACH_UPLOAD_FAILED, PROMPT_NOT_TYPED, ...) only ever opened
+      // a blank work tab, so that tab is closed here instead of
+      // leaking. Best-effort: a failed close never fails the turn's
+      // error reporting. (keepBrowser stays an accepted option; it no
+      // longer changes tab behavior.)
+      if (cdp && targetId && !submitted && !submitStarted) {
+        try {
+          await cdp.send("Target.closeTarget", { targetId });
+        } catch {}
+      }
       if (cdp) {
         try {
           cdp.close();

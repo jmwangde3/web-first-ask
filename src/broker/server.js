@@ -555,10 +555,34 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         })
       : [];
 
+    // R45/item 9: which restored turns already have submission evidence.
+    // A journal commit means the runner reached send intent for that turn
+    // (runner.js onSendIntent) — the prompt may be live on the provider
+    // page, so the turn is an orphan, not dead. When the journal cannot
+    // be read (or a test journal has no listOrphans) the evidence is
+    // unknown (null) and the new handling below is skipped, failing closed
+    // to the pre-R45 behaviour instead of terminalising a turn whose
+    // submission may be uncertain.
+    let committedTurnIds = null;
+    if (typeof journal.listOrphans === "function") {
+      try {
+        const orphans = await journal.listOrphans(home);
+        committedTurnIds = new Set(orphans.map((o) => o?.turnId).filter(Boolean));
+      } catch {
+        committedTurnIds = null;
+      }
+    }
+
     for (const record of persistedTurns) {
       if (!record?.turnId || !TURN_STATES.includes(record.state)) continue;
       const restored = restoreTurnFromStore(record, startedAt);
       turns.set(record.turnId, restored);
+      // Whether this turn's prompt was (possibly) submitted. Either signal
+      // suffices: the journal commit is written at send intent, and the
+      // snapshot's sendCommittedAt is set once the submit lands. A turn
+      // with neither never reached send intent, so nothing is live on the
+      // provider page and there is nothing to recover.
+      const submitted = committedTurnIds?.has(record.turnId) || restored.sendCommittedAt != null;
       // R34/W8: sweep stale recovered running turns to stalled. running ->
       // stalled is a legal edge in turns.js; the change is persisted via
       // persistTurnSnapshot (recordTurn rewrites the record with a fresh
@@ -579,6 +603,60 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
           turns.set(record.turnId, stalled);
           log("turn_recovered_stale", { turnId: record.turnId });
           await persistTurnSnapshot(stalled);
+        } else if (committedTurnIds !== null && Number.isFinite(updatedAtMs) && !submitted) {
+          // R45/item 9: a fresh recovered running turn has no live
+          // executor — runTurn is never called for restored turns — so
+          // reporting it `running` is only honest while its submission is
+          // uncertain. With no journal commit and no sendCommittedAt the
+          // runner never reached send intent: terminalise it as stalled
+          // instead of reporting it live until the next restart ages it
+          // past the 60-minute sweep. A committed turn (orphan) keeps
+          // `running` — POST replay must still answer 200 + running
+          // (broker.test.js orphan-replay pin) and `read --task-id` must
+          // still be able to re-read the live page. This never resends:
+          // stalling is terminal and no runner runs. An unparseable
+          // updatedAt keeps the R34 fail-closed behaviour (kept running).
+          const stalled = transition(restored, "stalled", {
+            finishedAt: new Date().toISOString(),
+            reason: "recovered_running_no_executor",
+          });
+          turns.set(record.turnId, stalled);
+          log("turn_recovered_no_executor", { turnId: record.turnId });
+          await persistTurnSnapshot(stalled);
+        }
+      } else if (record.state === "queued") {
+        // R45/item 9: a restored queued turn can never run — the turn
+        // store keeps only promptPreview, not the prompt
+        // (restoreTurnFromStore sets prompt: ""), so there is nothing to
+        // submit — and it never re-enters the scheduler, so drain() will
+        // never pick it up. Leaving it queued reports it live forever and
+        // blocks idle shutdown (hasNonTerminalTurn). Terminalise it as
+        // failed (queued -> failed is a legal edge; queued -> stalled is
+        // not). Exception: a queued record with submission evidence
+        // (journal commit or sendCommittedAt — possible when the broker
+        // crashed after send intent but before the running state was
+        // persisted) is an orphan, not dead: report it running so POST
+        // replay still answers 200 + running and the live page can still
+        // be re-read, and so a retry with a new requestId cannot duplicate
+        // the send. When the evidence is unknown the turn is left queued,
+        // failing closed like the running case above.
+        if (committedTurnIds === null) {
+          // Evidence unknown: leave the turn queued (fail closed).
+        } else if (submitted) {
+          const orphan = transition(restored, "running", {
+            ...(restored.startedAt == null ? { startedAt: new Date().toISOString() } : {}),
+          });
+          turns.set(record.turnId, orphan);
+          log("turn_recovered_queued_orphan", { turnId: record.turnId });
+          await persistTurnSnapshot(orphan);
+        } else {
+          const failed = transition(restored, "failed", {
+            finishedAt: new Date().toISOString(),
+            reason: "recovered_queued_no_executor",
+          });
+          turns.set(record.turnId, failed);
+          log("turn_recovered_queued_failed", { turnId: record.turnId });
+          await persistTurnSnapshot(failed);
         }
       }
     }

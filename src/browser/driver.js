@@ -485,6 +485,19 @@ export function normalizePromptText(str) {
     .replace(/\r\n/g, "\n")
     .replace(/\u00a0/g, " ")
     .replace(/\u200b/g, "")
+    // R45/item 1 — per-line trailing whitespace is typing noise: a
+    // trailing run of spaces/tabs (including a space-only "blank" line)
+    // never survives a round-trip through the composer, so strip it
+    // per line. Leading whitespace is untouched — code indentation
+    // still has to match exactly (see the W1 tests).
+    .replace(/[ \t]+$/gm, "")
+    // R45/item 1 — linkification: ProseMirror may insert a line break
+    // immediately before a pasted/typed URL when it linkifies it, so a
+    // run of line breaks (and surrounding spaces) before http(s):// is
+    // the same text as a single space there. Collapse the whole run so
+    // both shapes canonicalise identically; a URL on its own line at
+    // the very start has nothing before it and is unaffected.
+    .replace(/(?:[ \t]*\n)+[ \t]*(?=https?:\/\/)/gi, " ")
     .trim();
 }
 
@@ -499,6 +512,109 @@ export function isPromptTextMatch(expected, observed) {
   const a = foldEditorLines(normalizePromptText(expected));
   const b = foldEditorLines(normalizePromptText(observed));
   return a === b;
+}
+
+// R45/item 1 — describe a prompt read-back mismatch on the FOLDED
+// (canonical) forms, so a real truncation is distinguishable from the
+// whitespace/linkification differences the match now tolerates: the
+// folded lengths, the offset of the first differing character (the
+// length of the shorter side when one is a prefix of the other), and a
+// short fragment around the diff on each side. Fragments are bounded
+// (20 chars either side) so the error never carries the whole prompt.
+export function describePromptMismatch(expected, observed) {
+  const foldedExpected = foldEditorLines(normalizePromptText(expected));
+  const foldedObserved = foldEditorLines(normalizePromptText(observed));
+  const minLen = Math.min(foldedExpected.length, foldedObserved.length);
+  let firstDiffOffset = 0;
+  while (firstDiffOffset < minLen && foldedExpected[firstDiffOffset] === foldedObserved[firstDiffOffset]) {
+    firstDiffOffset += 1;
+  }
+  const fragment = (s) => s.slice(Math.max(0, firstDiffOffset - 20), firstDiffOffset + 20);
+  return {
+    foldedExpectedLength: foldedExpected.length,
+    foldedObservedLength: foldedObserved.length,
+    firstDiffOffset,
+    expectedFragment: fragment(foldedExpected),
+    observedFragment: fragment(foldedObserved),
+  };
+}
+
+function promptMismatchError(adapter, expected, observed) {
+  const normObserved = normalizePromptText(observed);
+  const normExpected = normalizePromptText(expected);
+  const d = describePromptMismatch(expected, observed);
+  return new WfaError(
+    "PROMPT_NOT_TYPED",
+    `Prompt text mismatch in editor for ${adapter.id} (observed length ${normObserved.length}, expected ${normExpected.length}; folded observed length ${d.foldedObservedLength}, folded expected length ${d.foldedExpectedLength}, first diff at offset ${d.firstDiffOffset}: expected ${JSON.stringify(d.expectedFragment)} vs observed ${JSON.stringify(d.observedFragment)})`,
+    { details: {
+      foldedObservedLength: d.foldedObservedLength,
+      foldedExpectedLength: d.foldedExpectedLength,
+      firstDiffOffset: d.firstDiffOffset,
+      expectedFragment: d.expectedFragment,
+      observedFragment: d.observedFragment,
+    } }
+  );
+}
+
+// R45/item 1 — page JS that empties the composer after a failed type:
+// editable editors get select-all + execCommand("delete") (the
+// ProseMirror-safe way to clear), with a plain textContent/innerText
+// clear as fallback when the command is unavailable or leaves text;
+// value editors get the native setter to "" plus an `input` event, the
+// same mechanism typePrompt's value branch uses to set text.
+export function buildClearEditorJs(adapter, kind) {
+  const selector = JSON.stringify(adapter?.editorSelector);
+  if (kind === "value") {
+    return `(() => {
+  // __wfaClearEditor__
+  const el = document.querySelector(${selector});
+  if (!el) return false;
+  try {
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+    setter.call(el, "");
+  } catch { try { el.value = ""; } catch {} }
+  try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch {}
+  return (el.value || "") === "";
+})()`;
+  }
+  return `(() => {
+  // __wfaClearEditor__
+  const el = document.querySelector(${selector});
+  if (!el) return false;
+  try { el.focus(); } catch {}
+  try {
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+    if (typeof document.execCommand === "function" && document.execCommand("delete")) {
+      const left = el.innerText || el.textContent || "";
+      if (left.replace(/[\\s\\u00a0\\u200b]/g, "").length === 0) return true;
+    }
+  } catch {}
+  try { el.textContent = ""; } catch {}
+  try { el.innerText = ""; } catch {}
+  const left = el.innerText || el.textContent || "";
+  return left.replace(/[\\s\\u00a0\\u200b]/g, "").length === 0;
+})()`;
+}
+
+// R45/item 1 — clear the editor after a failed type, best-effort only:
+// a clear failure never replaces (or masks) the original
+// PROMPT_NOT_TYPED error, and an unknown editor kind is not cleared.
+async function clearEditorBestEffort(cdp, sessionId, adapter, kind) {
+  if (kind !== "editable" && kind !== "value") return false;
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: buildClearEditorJs(adapter, kind),
+      returnByValue: true,
+    }, sessionId);
+    return res?.result?.value === true;
+  } catch {
+    return false;
+  }
 }
 
 export async function typePrompt(cdp, sessionId, adapter, text, {
@@ -664,12 +780,11 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
 
     const observedText = readRes?.result?.value;
     if (!isPromptTextMatch(text, observedText)) {
-      const normObserved = normalizePromptText(observedText);
-      const normExpected = normalizePromptText(text);
-      throw new WfaError(
-        "PROMPT_NOT_TYPED",
-        `Prompt text mismatch in editor for ${adapter.id} (observed length ${normObserved.length}, expected ${normExpected.length})`
-      );
+      // R45/item 1 — clear the failed text so no residue pollutes the
+      // next request; the clear is best-effort and never replaces this
+      // error.
+      await clearEditorBestEffort(cdp, sessionId, adapter, "editable");
+      throw promptMismatchError(adapter, text, observedText);
     }
 
     return { typedChars: text.length, replacedChars, humanized };
@@ -704,12 +819,8 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
         returnByValue: true,
       }, sessionId);
       if (!isPromptTextMatch(text, valueReadRes?.result?.value)) {
-        const normObserved = normalizePromptText(valueReadRes?.result?.value);
-        const normExpected = normalizePromptText(text);
-        throw new WfaError(
-          "PROMPT_NOT_TYPED",
-          `Prompt text mismatch in editor for ${adapter.id} (observed length ${normObserved.length}, expected ${normExpected.length})`
-        );
+        await clearEditorBestEffort(cdp, sessionId, adapter, "value");
+        throw promptMismatchError(adapter, text, valueReadRes?.result?.value);
       }
       return { typedChars: text.length, replacedChars, humanized };
     }
@@ -729,6 +840,20 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     }, sessionId);
 
     if (!valRes?.result?.value) {
+      // R45/item 1 — the setter reported failure; read back whatever
+      // value stuck so the error can carry the same folded lengths +
+      // first-diff diagnosis as the mismatch branches, then clear the
+      // editor so no residue pollutes the next request.
+      let stuckValue = null;
+      try {
+        const stuckRes = await cdp.send("Runtime.evaluate", {
+          expression: `(() => { const el = document.querySelector(${JSON.stringify(adapter.editorSelector)}); if (!el) return null; return el.value || ""; })()`,
+          returnByValue: true,
+        }, sessionId);
+        if (typeof stuckRes?.result?.value === "string") stuckValue = stuckRes.result.value;
+      } catch {}
+      await clearEditorBestEffort(cdp, sessionId, adapter, "value");
+      if (stuckValue !== null) throw promptMismatchError(adapter, text, stuckValue);
       throw new WfaError("PROMPT_NOT_TYPED", `Failed to set value on editor for ${adapter.id}`);
     }
 
@@ -938,6 +1063,43 @@ export async function snapshotAttachPageState(cdp, sessionId, fileNames) {
   }
 }
 
+// R45/item 7 — resolve the file input's node fresh on every call: the
+// nodeId the setter targets can go stale when the page re-renders
+// between resolution and injection, so a retry must re-resolve rather
+// than reuse the dead node. DOM.querySelector first, backendNodeId via
+// Runtime.evaluate + DOM.describeNode as fallback — the same two paths
+// attachFiles used inline before.
+async function resolveFileInputNode(cdp, sessionId, selector) {
+  let fileNodeId = null;
+  let backendNodeId = null;
+  try {
+    const doc = await cdp.send("DOM.getDocument", { depth: 0 }, sessionId);
+    if (doc?.root?.nodeId) {
+      const queryRes = await cdp.send("DOM.querySelector", {
+        nodeId: doc.root.nodeId,
+        selector,
+      }, sessionId);
+      if (queryRes?.nodeId) {
+        fileNodeId = queryRes.nodeId;
+      }
+    }
+  } catch {}
+
+  if (!fileNodeId) {
+    const evalNode = await cdp.send("Runtime.evaluate", {
+      expression: `document.querySelector(${JSON.stringify(selector)})`,
+    }, sessionId);
+    const objectId = evalNode?.result?.objectId;
+    if (objectId) {
+      try {
+        const desc = await cdp.send("DOM.describeNode", { objectId }, sessionId);
+        backendNodeId = desc?.node?.backendNodeId;
+      } catch {}
+    }
+  }
+  return { fileNodeId, backendNodeId };
+}
+
 /**
  * 批次 D 新增：为 native CDP 附加文件到 Provider 界面
  * @param {object} cdp CDP 客户端连接
@@ -963,6 +1125,13 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // describe census; a probe that fails outright does not spin.
   attachmentInputWaitMs = 10000,
   attachmentInputPollIntervalMs = 500,
+  // R45/item 7 — fresh-nodeId retries of the setter when it reports
+  // protocol success but no chip ever appears (chipCount=0: the setter
+  // likely hit a nodeId staled by a re-render). Bounded: at most this
+  // many re-injections after the first attempt. A protocol error from
+  // the setter itself, or a chip that renders but does not verify,
+  // never retries.
+  attachmentStaleNodeRetryAttempts = 2,
 } = {}) {
   if (signal?.aborted) {
     const err = new Error("Operation cancelled");
@@ -1050,186 +1219,202 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   }
   inputWaitMs = now() - inputWaitStart;
 
-  // 3. 核心机制：CDP DOM 查找与 DOM.setFileInputFiles
-  // 先通过 DOM.getDocument 拿 root nodeId，再用 DOM.querySelector 查询 input 元素
-  let fileNodeId = null;
-  let backendNodeId = null;
-
-  try {
-    const doc = await cdp.send("DOM.getDocument", { depth: 0 }, sessionId);
-    if (doc?.root?.nodeId) {
-      const queryRes = await cdp.send("DOM.querySelector", {
-        nodeId: doc.root.nodeId,
-        selector,
-      }, sessionId);
-      if (queryRes?.nodeId) {
-        fileNodeId = queryRes.nodeId;
-      }
-    }
-  } catch {}
-
-  // 兜底路径：若 DOM.querySelector 未直接拿到有效 nodeId，通过 Runtime.evaluate 解析 DOM 并提取 backendNodeId
-  if (!fileNodeId) {
-    const evalNode = await cdp.send("Runtime.evaluate", {
-      expression: `document.querySelector(${JSON.stringify(selector)})`,
-    }, sessionId);
-    const objectId = evalNode?.result?.objectId;
-    if (objectId) {
-      try {
-        const desc = await cdp.send("DOM.describeNode", { objectId }, sessionId);
-        backendNodeId = desc?.node?.backendNodeId;
-      } catch {}
-    }
-  }
-
-  // R18: describe the input(s) before the setter runs, so a failure can
-  // say which node the setter targeted (tag/type/accept/visibility,
-  // shadow-DOM/iframe, files already held). Best-effort only.
-  // R40/item 1a — the input-wait above already censused the inputs;
-  // reuse it and only re-describe when the probe failed outright.
-  if (!inputDesc) {
-    try {
-      inputDesc = await describeFileInputs(cdp, sessionId, adapter);
-    } catch {
-      inputDesc = null;
-    }
-  }
-
-  if (!fileNodeId && !backendNodeId) {
-    throw new WfaError(
-      "ATTACH_UPLOAD_FAILED",
-      `File input element not found for selector: ${selector}` +
-        ` diagnostics=${JSON.stringify({ inputDesc, inputWaitMs })}`
-    );
-  }
-
-  if (signal?.aborted) {
-    const err = new Error("Operation cancelled");
-    err.code = "CANCELLED";
-    throw err;
-  }
-
-  // 选择理由：优先采用 CDP DOM.setFileInputFiles 配合 nodeId 或 backendNodeId 注入，
-  // 避免使用 Page.setInterceptFileChooserDialog（其需要真实触发用户点击并捕获原生文件选择对话框，在隐藏式 input 或不同 OS 平台下时序不可靠）。
-  try {
-    if (fileNodeId) {
-      await cdp.send("DOM.setFileInputFiles", {
-        files: absolutePaths,
-        nodeId: fileNodeId,
-      }, sessionId);
-    } else {
-      await cdp.send("DOM.setFileInputFiles", {
-        files: absolutePaths,
-        backendNodeId,
-      }, sessionId);
-    }
-  } catch (err) {
-    throw new WfaError(
-      "ATTACH_UPLOAD_FAILED",
-      `CDP DOM.setFileInputFiles failed: ${err.message || String(err)}` +
-        (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc, inputWaitMs })}` : "")
-    );
-  }
-
-  // D3（2026-11-26，r3 排查）：setter 自身的成败在此之前是不可观测的——
-  // DOM.setFileInputFiles 只在协议层报错时才抛错，成功返回不证明文件落进
-  // 了 input；而 verify 轮询里读到的 input.files 是“setter 返回后最长
-  // 7s 之后”的值，React 读走文件进 state 后会清空 input.files（见下文
-  // 注释），所以失败诊断里的 inputFiles: [] 无法区分“setter 没落下”和
-  // “React 已消费”。因此在 setter 刚返回时立即读一次 input.files，只作
-  // 诊断记录，绝不参与成功判定（React 可能在毫秒内清空，空读数不是失败
-  // 证据）。读数失败（求值异常 / 非数组）时记 null，不掩盖 verify 结果。
-  // D3（2026-11-26，r7，真机 REPORT-c7ec2e6f.md）：真机读回是 null 而不是
-  // []。按本段表达式的语义，null 只在一种情况下出现——求值时
-  // `document.querySelector` 已找不到 input 元素（找到时即使 files 为空
-  // 也返回 `[]`，求值异常则走下面的 catch）。setter 与读回用的是同一个
-  // 选择器（`adapter.fileInputSelector`），setter 本身在协议层成功且 chip
-  // 随后出现并带有文件名，证明文件已进 React state；所以 null 的含义是
-  // React 在 setter 返回后的毫秒内消费了文件并卸载了这个瞬态 input，而
-  // 不是 setter 失败。对 Gemini 来说这个读回永远只能证明“input 还在不在”，
-  // 不能证明“文件落没落下”——chip 才是成功信号。为让诊断说清这一点，
-  // 这里同时记录 `setterInputFound`：true = 读到数组（input 在，files
-  // 可能是空）；false = 表达式跑完但 input 已不在 DOM；null = 求值本身
-  // 失败（异常 / 无结果），读回不可信。
+  // R45/item 7 — the setter + verify below run inside a bounded retry
+  // loop: when the setter reports protocol success but the verify
+  // window ends with chipCount=0, the loop re-resolves a FRESH nodeId
+  // and re-injects, instead of failing straight to
+  // ATTACH_UPLOAD_FAILED. At most attachmentStaleNodeRetryAttempts
+  // re-injections; the per-attempt diagnostics below always describe
+  // the latest attempt, and setterRetries records how many retries
+  // actually ran (0 on the first attempt, in the success return and
+  // in the failure diagnostics).
+  const maxStaleNodeRetries = Number.isInteger(attachmentStaleNodeRetryAttempts) && attachmentStaleNodeRetryAttempts >= 0
+    ? attachmentStaleNodeRetryAttempts
+    : 2;
+  let setterRetries = 0;
+  let diag = null;
   let setterInputFiles = null;
   let setterInputFound = null;
-  try {
-    const inputSelector = adapter.fileInputSelector || 'input[type="file"]';
-    const readRes = await cdp.send("Runtime.evaluate", {
-      expression: `(() => { const input = document.querySelector(${JSON.stringify(inputSelector)}); return input && input.files ? [...input.files].map((f) => f.name) : null; })()`,
-      returnByValue: true,
-    }, sessionId);
-    const result = readRes?.result;
-    if (result && !result.exceptionDetails && "value" in result) {
-      const names = result.value;
-      if (Array.isArray(names)) {
-        setterInputFiles = names;
-        setterInputFound = true;
-      } else if (names === null) {
-        setterInputFound = false;
-      }
-      // 其他非数组、非 null 的值同样不可信，setterInputFound 保持 null。
-    }
-    // 有 exceptionDetails 或根本没有 result 时读回不可信，setterInputFound 保持 null。
-  } catch {
-    setterInputFound = null;
-  }
-
-  if (signal?.aborted) {
-    const err = new Error("Operation cancelled");
-    err.code = "CANCELLED";
-    throw err;
-  }
-
-  // D3（2026-11-26，r9，真机 REPORT-28118e56.md）：setter 之后 wfa 从未派发
-  // 过任何 DOM 事件。真实用户选文件时，浏览器会在 input 上按 `input` →
-  // `change` 的顺序各派发一个冒泡事件；而框架的 change 处理函数正是把文件
-  // 登记进应用内上传状态、打开提交门禁的那一步。真机签名与之完全吻合：
-  // chip 渲染且匹配（有另一条路径读到了 input.files）、按钮可用、无处理
-  // 中指示，但受信 Enter 与受信鼠标点击都被页面静默忽略——应用从未听说
-  // 这次上传。所以在这里补派发，与真实选文件的事件序列一致；与
-  // typePrompt 的 value 分支（原生 setter + 合成 `input` 事件）同理。
-  // 目标用通用选择器而不是 adapter 选择器：真机读回已证明 setter 之后
-  // adapter 选择器找不到 input（setterInputFiles=null），可能是瞬态 input
-  // 被卸载，也可能是 class/accept 变了导致选择器失效；只对当前持有文件
-  // 的 file input 派发，两者都覆盖得到。仅作诊断记录
-  //（changeEventDispatched：true = 已派发；false = 求值跑完但没有持有
-  // 文件的 input；null = 求值本身失败），绝不参与成功判定、不抛错、不
-  // 改变无附件路径（本函数只在 filePaths 非空时走到这里）。
-  // 诚实说明：本次提交无法在无浏览器的虚拟机上验证 CDP 的 setter 本身
-  // 是否已派发过事件；若它已派发，本次派发就是一次重复（同一文件、同一
-  // 处理函数），由真机复验的 chipCount 与提交结果裁决。下轮真机若报
-  // changeEventDispatched=false，说明派发没落上（input 已不在），届时
-  // 再看 d3-live-probe 的 changeEvents 判定 change 是否根本没触发过。
   let changeEventDispatched = null;
-  try {
-    const dispatchRes = await cdp.send("Runtime.evaluate", {
-      expression: `(() => { const inputs = [...document.querySelectorAll('input[type="file"]')].filter((el) => el.files && el.files.length > 0); if (!inputs.length) return { dispatched: 0, files: [] }; const names = []; for (const el of inputs) { names.push(...[...el.files].map((f) => f.name)); el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); } return { dispatched: inputs.length, files: names }; })()`,
-      returnByValue: true,
-    }, sessionId);
-    const dResult = dispatchRes?.result;
-    if (dResult && !dResult.exceptionDetails && "value" in dResult) {
-      const v = dResult.value;
-      if (v && Number.isInteger(v.dispatched)) changeEventDispatched = v.dispatched > 0;
-    }
-    // 无 value / 异常 / 形状不对时 changeEventDispatched 保持 null（不可信）。
-  } catch {
-    changeEventDispatched = null;
-  }
 
-  // 4. 等待并验证附件 chip 出现（2026-11-24 真机证据）：
-  // React 读文件进 state 后清空 input.files，chip 才是真实成功标志；
-  // 它出现前就提交 prompt 会导致 "I don't see an attached file"。
-  // input.files 仅作诊断，绝不参与成功判定。
-  // R29：verifyAttachments 在 chip 已可见、仅 send 未就绪时，另有最多
-  // attachmentSendReadyGraceMs 的宽限（总计不超过 15 s）；chip 不可见
-  // 时仍只等 attachmentVerifyTimeoutMs，窗口不无条件拉长。
-  const diag = await verifyAttachments(cdp, sessionId, adapter, absolutePaths, {
-    signal, sleep, now,
-    timeoutMs: attachmentVerifyTimeoutMs,
-    intervalMs: attachmentVerifyIntervalMs,
-    sendReadyGraceMs: attachmentSendReadyGraceMs,
-  });
+  for (let attempt = 0; ; attempt += 1) {
+    // 3. 核心机制：CDP DOM 查找与 DOM.setFileInputFiles
+    // 先通过 DOM.getDocument 拿 root nodeId，再用 DOM.querySelector 查询 input 元素
+    // （每次尝试都重新解析：重渲染会让上一轮的 nodeId 失效）
+    const { fileNodeId, backendNodeId } = await resolveFileInputNode(cdp, sessionId, selector);
+
+    // R18: describe the input(s) before the setter runs, so a failure can
+    // say which node the setter targeted (tag/type/accept/visibility,
+    // shadow-DOM/iframe, files already held). Best-effort only.
+    // R40/item 1a — the input-wait above already censused the inputs;
+    // reuse it and only re-describe when the probe failed outright.
+    // R45/item 7 — a retry refreshes the census before continuing, so
+    // the next attempt's diagnostics describe the re-rendered page.
+    if (!inputDesc) {
+      try {
+        inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+      } catch {
+        inputDesc = null;
+      }
+    }
+
+    if (!fileNodeId && !backendNodeId) {
+      throw new WfaError(
+        "ATTACH_UPLOAD_FAILED",
+        `File input element not found for selector: ${selector}` +
+          ` diagnostics=${JSON.stringify({ inputDesc, inputWaitMs, setterRetries })}`
+      );
+    }
+
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+
+    // 选择理由：优先采用 CDP DOM.setFileInputFiles 配合 nodeId 或 backendNodeId 注入，
+    // 避免使用 Page.setInterceptFileChooserDialog（其需要真实触发用户点击并捕获原生文件选择对话框，在隐藏式 input 或不同 OS 平台下时序不可靠）。
+    try {
+      if (fileNodeId) {
+        await cdp.send("DOM.setFileInputFiles", {
+          files: absolutePaths,
+          nodeId: fileNodeId,
+        }, sessionId);
+      } else {
+        await cdp.send("DOM.setFileInputFiles", {
+          files: absolutePaths,
+          backendNodeId,
+        }, sessionId);
+      }
+    } catch (err) {
+      throw new WfaError(
+        "ATTACH_UPLOAD_FAILED",
+        `CDP DOM.setFileInputFiles failed: ${err.message || String(err)}` +
+          (inputDesc ? ` diagnostics=${JSON.stringify({ inputDesc, inputWaitMs, setterRetries })}` : "")
+      );
+    }
+
+    // D3（2026-11-26，r3 排查）：setter 自身的成败在此之前是不可观测的——
+    // DOM.setFileInputFiles 只在协议层报错时才抛错，成功返回不证明文件落进
+    // 了 input；而 verify 轮询里读到的 input.files 是“setter 返回后最长
+    // 7s 之后”的值，React 读走文件进 state 后会清空 input.files（见下文
+    // 注释），所以失败诊断里的 inputFiles: [] 无法区分“setter 没落下”和
+    // “React 已消费”。因此在 setter 刚返回时立即读一次 input.files，只作
+    // 诊断记录，绝不参与成功判定（React 可能在毫秒内清空，空读数不是失败
+    // 证据）。读数失败（求值异常 / 非数组）时记 null，不掩盖 verify 结果。
+    // D3（2026-11-26，r7，真机 REPORT-c7ec2e6f.md）：真机读回是 null 而不是
+    // []。按本段表达式的语义，null 只在一种情况下出现——求值时
+    // `document.querySelector` 已找不到 input 元素（找到时即使 files 为空
+    // 也返回 `[]`，求值异常则走下面的 catch）。setter 与读回用的是同一个
+    // 选择器（`adapter.fileInputSelector`），setter 本身在协议层成功且 chip
+    // 随后出现并带有文件名，证明文件已进 React state；所以 null 的含义是
+    // React 在 setter 返回后的毫秒内消费了文件并卸载了这个瞬态 input，而
+    // 不是 setter 失败。对 Gemini 来说这个读回永远只能证明“input 还在不在”，
+    // 不能证明“文件落没落下”——chip 才是成功信号。为让诊断说清这一点，
+    // 这里同时记录 `setterInputFound`：true = 读到数组（input 在，files
+    // 可能是空）；false = 表达式跑完但 input 已不在 DOM；null = 求值本身
+    // 失败（异常 / 无结果），读回不可信。
+    // R45/item 7 — reset per attempt; the outer lets always describe the
+    // latest attempt for the failure diagnostics below.
+    setterInputFiles = null;
+    setterInputFound = null;
+    try {
+      const inputSelector = adapter.fileInputSelector || 'input[type="file"]';
+      const readRes = await cdp.send("Runtime.evaluate", {
+        expression: `(() => { const input = document.querySelector(${JSON.stringify(inputSelector)}); return input && input.files ? [...input.files].map((f) => f.name) : null; })()`,
+        returnByValue: true,
+      }, sessionId);
+      const result = readRes?.result;
+      if (result && !result.exceptionDetails && "value" in result) {
+        const names = result.value;
+        if (Array.isArray(names)) {
+          setterInputFiles = names;
+          setterInputFound = true;
+        } else if (names === null) {
+          setterInputFound = false;
+        }
+        // 其他非数组、非 null 的值同样不可信，setterInputFound 保持 null。
+      }
+      // 有 exceptionDetails 或根本没有 result 时读回不可信，setterInputFound 保持 null。
+    } catch {
+      setterInputFound = null;
+    }
+
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+
+    // D3（2026-11-26，r9，真机 REPORT-28118e56.md）：setter 之后 wfa 从未派发
+    // 过任何 DOM 事件。真实用户选文件时，浏览器会在 input 上按 `input` →
+    // `change` 的顺序各派发一个冒泡事件；而框架的 change 处理函数正是把文件
+    // 登记进应用内上传状态、打开提交门禁的那一步。真机签名与之完全吻合：
+    // chip 渲染且匹配（有另一条路径读到了 input.files）、按钮可用、无处理
+    // 中指示，但受信 Enter 与受信鼠标点击都被页面静默忽略——应用从未听说
+    // 这次上传。所以在这里补派发，与真实选文件的事件序列一致；与
+    // typePrompt 的 value 分支（原生 setter + 合成 `input` 事件）同理。
+    // 目标用通用选择器而不是 adapter 选择器：真机读回已证明 setter 之后
+    // adapter 选择器找不到 input（setterInputFiles=null），可能是瞬态 input
+    // 被卸载，也可能是 class/accept 变了导致选择器失效；只对当前持有文件
+    // 的 file input 派发，两者都覆盖得到。仅作诊断记录
+    //（changeEventDispatched：true = 已派发；false = 求值跑完但没有持有
+    // 文件的 input；null = 求值本身失败），绝不参与成功判定、不抛错、不
+    // 改变无附件路径（本函数只在 filePaths 非空时走到这里）。
+    // 诚实说明：本次提交无法在无浏览器的虚拟机上验证 CDP 的 setter 本身
+    // 是否已派发过事件；若它已派发，本次派发就是一次重复（同一文件、同一
+    // 处理函数），由真机复验的 chipCount 与提交结果裁决。下轮真机若报
+    // changeEventDispatched=false，说明派发没落上（input 已不在），届时
+    // 再看 d3-live-probe 的 changeEvents 判定 change 是否根本没触发过。
+    // R45/item 7 — reset per attempt; the outer let always describes the
+    // latest attempt for the failure diagnostics below.
+    changeEventDispatched = null;
+    try {
+      const dispatchRes = await cdp.send("Runtime.evaluate", {
+        expression: `(() => { const inputs = [...document.querySelectorAll('input[type="file"]')].filter((el) => el.files && el.files.length > 0); if (!inputs.length) return { dispatched: 0, files: [] }; const names = []; for (const el of inputs) { names.push(...[...el.files].map((f) => f.name)); el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); } return { dispatched: inputs.length, files: names }; })()`,
+        returnByValue: true,
+      }, sessionId);
+      const dResult = dispatchRes?.result;
+      if (dResult && !dResult.exceptionDetails && "value" in dResult) {
+        const v = dResult.value;
+        if (v && Number.isInteger(v.dispatched)) changeEventDispatched = v.dispatched > 0;
+      }
+      // 无 value / 异常 / 形状不对时 changeEventDispatched 保持 null（不可信）。
+    } catch {
+      changeEventDispatched = null;
+    }
+
+    // 4. 等待并验证附件 chip 出现（2026-11-24 真机证据）：
+    // React 读文件进 state 后清空 input.files，chip 才是真实成功标志；
+    // 它出现前就提交 prompt 会导致 "I don't see an attached file"。
+    // input.files 仅作诊断，绝不参与成功判定。
+    // R29：verifyAttachments 在 chip 已可见、仅 send 未就绪时，另有最多
+    // attachmentSendReadyGraceMs 的宽限（总计不超过 15 s）；chip 不可见
+    // 时仍只等 attachmentVerifyTimeoutMs，窗口不无条件拉长。
+    diag = await verifyAttachments(cdp, sessionId, adapter, absolutePaths, {
+      signal, sleep, now,
+      timeoutMs: attachmentVerifyTimeoutMs,
+      intervalMs: attachmentVerifyIntervalMs,
+      sendReadyGraceMs: attachmentSendReadyGraceMs,
+    });
+    // R45/item 7 — the setter reported protocol success but no chip
+    // ever appeared: the nodeId it targeted was likely staled by a
+    // re-render. Re-resolve a fresh nodeId and re-inject (bounded by
+    // maxStaleNodeRetries). Any chip at all (chipCount > 0) means the
+    // setter reached a live input, so a chip that renders but does not
+    // verify is a different failure and never retries — the existing
+    // failure reasons below still name it.
+    if (diag && !diag.present && (diag.chipCount ?? 0) === 0 && attempt < maxStaleNodeRetries) {
+      setterRetries = attempt + 1;
+      try {
+        inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+      } catch {
+        inputDesc = null;
+      }
+      continue;
+    }
+    break;
+  }
   if (diag && !diag.present) {
     // R18: re-describe the input(s) and snapshot the page at failure time,
     // so the next live run can distinguish "setter hit a dead/wrong input"
@@ -1308,6 +1493,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           waitedMs: diag?.waitedMs ?? null,
           sendReadyGraceUsed: diag?.sendReadyGraceUsed ?? null,
           maxChipCount: diag?.maxChipCount ?? null,
+          setterRetries,
           inputDesc,
           inputDescAfter,
           pollState,
@@ -1326,6 +1512,9 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     // R40/item 1a — how long the attach waited for a matching file
     // input (0 when one was already present).
     inputWaitMs,
+    // R45/item 7 — how many fresh-nodeId re-injections ran (0 when
+    // the first setter's chip verified).
+    setterRetries,
   };
 }
 

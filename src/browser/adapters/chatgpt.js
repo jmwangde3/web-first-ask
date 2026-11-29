@@ -503,12 +503,16 @@ export function buildDownloadClickJs(fileName) {
   };
   const controls = [...document.querySelectorAll(${JSON.stringify(downloadTriggerSelector)})].filter(isVisible);
   const named = wanted ? controls.filter((el) => labelOf(el).includes(wanted)) : [];
-  const target = named[0] || (wanted ? null : controls[0]) || null;
-  if (!target) {
+  // R45/item 3 (F4): click EVERY match, not only the first — one
+  // answer can produce several files, and the caller waits for one
+  // landed file per clicked control. Named: every control whose label
+  // matches the wanted name; unnamed: every visible control.
+  const targets = wanted ? named : controls;
+  if (!targets.length) {
     return { clicked: false, reason: "download_control_not_found", matchedCount: controls.length, fileName: wanted || null };
   }
-  target.click();
-  return { clicked: true, matchedCount: controls.length, fileName: wanted || null, label: labelOf(target).slice(0, 120) };
+  targets.forEach((el) => el.click());
+  return { clicked: true, clickedCount: targets.length, matchedCount: controls.length, fileName: wanted || null, label: labelOf(targets[0]).slice(0, 120), labels: targets.map((el) => labelOf(el).slice(0, 120)) };
 })()`;
 }
 
