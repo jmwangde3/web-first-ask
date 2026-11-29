@@ -247,10 +247,17 @@ function mapPageState(page, turn, taskId, metadata) {
   return { ...base, status: "unconfirmed", state: "unconfirmed", reason: "no_positive_completion_signal" };
 }
 
-function findMatchingTarget(targets, targetId, conversationUrl, provider) {
+function findMatchingTarget(targets, targetId, conversationUrl, provider, strictTarget = false) {
   if (targetId) {
     const exact = targets.find((target) => target.targetId === targetId);
     if (exact) return exact;
+    // R43/item 2 (N3 fan-out part): a task-bound read is bound to its own
+    // tab. When the bound tab is gone, falling back to URL matching would
+    // silently attach to a different tab showing the same conversation
+    // and return another turn's answer — fail closed instead (the caller
+    // reports SESSION_TAB_MISSING). URL reads and task reads with no
+    // bound target keep the URL fallback: there is nothing to bind to.
+    if (strictTarget) return null;
   }
   const expected = normalizeConversationUrl(conversationUrl, provider);
   if (!expected) return null;
@@ -636,7 +643,9 @@ export async function readConversation({
 
       if (cdp && !sessionId) {
         const targets = await listTargetsFn(cdp);
-        const target = findMatchingTarget(targets, selectedTargetId, conversationUrl, resolvedProvider);
+        // R43/item 2: a task-bound read matches by target ID only; a
+        // same-URL tab is a different tab, never a substitute.
+        const target = findMatchingTarget(targets, selectedTargetId, conversationUrl, resolvedProvider, Boolean(hasTaskId && boundTargetId));
         const effectiveNoReopen = noReopen || terminalTurnResult?.status === "stalled";
         if (target) {
           selectedTargetId = target.targetId;

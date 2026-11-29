@@ -184,6 +184,7 @@ function help() {
 Commands:
   wfa send        Submit a provider request and return a non-blocking handle
   wfa read        Read a conversation or poll a submitted turn
+  wfa trio        Ask ChatGPT + Gemini the same question; one parent task ID + two child task IDs
   wfa cdp ask     Ask a provider via native CDP (--provider chatgpt|gemini)
   wfa cdp read    Read a conversation or poll a submitted turn
   wfa cdp login   Log in to a provider through native CDP
@@ -465,6 +466,11 @@ async function dispatch(argv, deps, ctx) {
   }
   if (command === "read") {
     const res = await runCdpCommand(["read", ...rest], deps);
+    if (res?.error) ctx.failure = res.error;
+    return res?.code ?? 0;
+  }
+  if (command === "trio") {
+    const res = await runCdpCommand(["trio", ...rest], deps);
     if (res?.error) ctx.failure = res.error;
     return res?.code ?? 0;
   }

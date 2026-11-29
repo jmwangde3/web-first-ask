@@ -20,6 +20,7 @@ import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetr
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { prepareTaskSubmission as defaultPrepareTaskSubmission, completeTaskSubmission as defaultCompleteTaskSubmission, bindTaskTarget as defaultBindTaskTarget, readTaskRecord as defaultReadTaskRecord } from "../task-protocol.js";
+import { buildTrioComparison as defaultBuildTrioComparison, writeTrioComparison as defaultWriteTrioComparison } from "../trio.js";
 import { extractFileBlocksToDisk as defaultExtractFileBlocks } from "../stage.js";
 
 const DEFAULT_ADAPTERS = {
@@ -175,6 +176,15 @@ Commands:
                  Retry exactly one failed provider of a recorded fan-out run.
                  The prompt must hash to the recorded brief, and only a
                  definite pre-submit failure may be retried.
+  wfa cdp trio   (--prompt <text> | --prompt-file <path> | stdin)
+                 [--mode background|visible|headless] [--serial] [--out-dir <dir>] [--json]
+                 [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
+                 [--file <path|glob|dir>] [--no-stage] [--no-cleanup] [--workspace <dir>]
+                 Trio (N4): same brief to ChatGPT + Gemini in parallel
+                 (fan-out machinery), one parent task ID + two child task
+                 IDs, and a side-by-side comparison file
+                 <runDir>/comparison.md noting who returned first and the
+                 content-difference points. Also available as wfa trio.
   wfa cdp read   (--url <conversation-url> | --task-id <id>)
                  [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
@@ -839,6 +849,10 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
         id: turnId, status: submitted?.state ?? "running",
         reason: submitted?.reason ?? null, text: "",
         conversationUrl: submitted?.conversationUrl ?? "",
+        // R43/item 2: the bound tab, when the submission already knows
+        // it, so the fan-out envelope (and fanout.json) can carry the
+        // child's target binding. Null until the engine reports it.
+        targetId: submitted?.targetId ?? null,
         sendCommittedAt: submitted.sendCommittedAt,
         elapsedMs: Date.now() - startTime,
       };
@@ -849,6 +863,10 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
     return {
       id: turn.id ?? turnId, status: turn.state, reason: turn.reason ?? null,
       text: turn.text ?? "", conversationUrl: turn.conversationUrl ?? "",
+      // R43/item 2: the broker turn record carries the bound tab
+      // (engine -> runner -> broker finish patch); the fan-out envelope
+      // needs it so fanout.json can drive a bound read-back of the child.
+      targetId: turn.targetId ?? null,
       sendCommittedAt: turn.sendCommittedAt ?? null,
       elapsedMs: Number.isFinite(startedAtMs) && Number.isFinite(finishedAtMs)
         ? Math.max(0, finishedAtMs - startedAtMs) : Math.max(0, Date.now() - startTime),
@@ -860,6 +878,73 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
       conversationId: turn.conversationId ?? null,
     };
   };
+}
+
+// R43/item 2 (N3 fan-out part): the fan-out twin of handleAsk's N1
+// wiring (src/task-protocol.js). Each fan-out child is prepared in the
+// task ledger BEFORE its turn is created — same id + same payload
+// replays, same id + different payload fails closed with
+// REQUEST_ID_CONFLICT before any send — and completed with the created
+// turn id once the broker accepts it. Target binding is NOT done here:
+// it needs the final envelope (the engine's repo fallback may replace
+// the turn after this wrapper returns), so bindFanoutChildTargets runs
+// post-hoc on the fan-out results, mirroring handleAsk's bind-then-
+// refuse-on-mismatch behavior. A replay still delegates to the broker
+// turn: the broker's own request store replays the create, so no second
+// send reaches the page, and the result is marked replayed.
+function makeTaskProtocolRunTurn({ home, deps, runTurn }) {
+  const prepareFn = deps.prepareTaskSubmission || defaultPrepareTaskSubmission;
+  const completeFn = deps.completeTaskSubmission || defaultCompleteTaskSubmission;
+  return async (turnArgs) => {
+    const { provider, prompt } = turnArgs;
+    const requestId = turnArgs.requestId;
+    // The payload is the exact child payload the broker receives (same
+    // field shape handleAsk prepares for a single turn, with the
+    // per-provider request/conversation ids the engine minted).
+    const payload = {
+      provider,
+      prompt,
+      conversationId: turnArgs.conversationId ?? null,
+      mode: turnArgs.mode ?? "background",
+      settleMs: turnArgs.settleMs,
+      stallTimeoutMs: turnArgs.stallTimeoutMs,
+      hardTimeoutMs: turnArgs.hardTimeoutMs,
+      ...(turnArgs.minIntervalMs !== undefined ? { minIntervalMs: turnArgs.minIntervalMs } : {}),
+      ...(provider === "gemini" ? { geminiMode: turnArgs.geminiMode } : {}),
+      ...(Array.isArray(turnArgs.files) && turnArgs.files.length > 0 ? { files: turnArgs.files } : {}),
+    };
+    const prepared = await prepareFn({ home, requestId, payload });
+    const result = await runTurn(turnArgs);
+    if (result?.id) {
+      try {
+        await completeFn({ home, requestId, turnId: result.id, requestHash: prepared.requestHash });
+      } catch {}
+    }
+    if (prepared?.replay && prepared.turnId && result && typeof result === "object") {
+      return { ...result, replayed: true };
+    }
+    return result;
+  };
+}
+
+// R43/item 2: bind each fan-out child's final turn to its task-ledger
+// record (target tab + conversation URL), so a later read can prove it
+// is reading the child's own tab. Best-effort: a failed bind never fails
+// a run whose answers are already in hand. bindTaskTarget refuses a
+// turnId that differs from the recorded one (repo-fallback replacement),
+// exactly like the single-provider path; children with no bound tab yet
+// (no-wait / pre-submit failure) are skipped, not force-bound.
+async function bindFanoutChildTargets({ results, home, deps }) {
+  const bindFn = deps.bindTaskTarget || defaultBindTaskTarget;
+  for (const result of results ?? []) {
+    if (!result?.requestId || !result?.turnId || !result?.targetId) continue;
+    try {
+      await bindFn({
+        home, requestId: result.requestId, turnId: result.turnId,
+        targetId: result.targetId, conversationUrl: result.conversationUrl ?? null,
+      });
+    } catch {}
+  }
 }
 
 // R36/item 1 (F8): the fan-out twin of the handleAsk fallback wiring.
@@ -1002,13 +1087,19 @@ async function printFanout({ fanout, options, stdout }) {
   stdout.write(`[cdp] run record: ${path.join(fanout.runDir, "fanout.json")}\n`);
 }
 
-async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr }) {
-  if (options.provider !== undefined) {
-    throw new WfaError("INVALID_ARGUMENT", "Use exactly one of --provider or --providers.");
-  }
+// R43: the shared fan-out execution behind handleFanout and handleTrio
+// (and, for the retry path, the same runTurn wrapper + post-hoc bind in
+// handleFanoutRetry). Runs the engine fan-out, binds each child's final
+// turn to its task-ledger record, then stages and cleans up exactly like
+// the fan-out path always did. Returns the fan-out object; printing is
+// the caller's job.
+async function runFanoutOnce({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr, providers }) {
   const fanoutFn = deps.runCdpFanout || defaultRunCdpFanout;
   const ensureRecord = makeEnsureRecord({ home, deps, mode, stdout });
-  const runTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: Boolean(options["no-wait"]) });
+  const baseRunTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: Boolean(options["no-wait"]) });
+  // R43/item 2: N1 per-child task records (prepare/complete) for every
+  // fan-out child, trio included.
+  const runTurn = makeTaskProtocolRunTurn({ home, deps, runTurn: baseRunTurn });
   // R36/item 1 (F8): the fan-out path never auto-submitted the bundled
   // fallback on REPO_UNREADABLE — the runner closes that gap.
   const repoFallbackRunner = makeRepoFallbackRunner({
@@ -1017,7 +1108,7 @@ async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, 
   });
   const outDir = options["out-dir"] ? path.resolve(String(options["out-dir"])) : null;
   const fanout = await fanoutFn({
-    providers: String(options.providers).split(","),
+    providers,
     prompt, home, baseRequestId: requestId,
     ...(outDir ? { outDir } : {}),
     serial: Boolean(options.serial), mode, geminiMode,
@@ -1027,10 +1118,112 @@ async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, 
     runTurn,
     maybeRepoFallback: repoFallbackRunner,
   });
+  // R43/item 2: target binding of each child's final turn.
+  await bindFanoutChildTargets({ results: fanout.results, home, deps });
   await stageFanoutResults({ fanout, options, home, deps, stderr });
   await cleanupFanoutResults({ fanout, options, home, deps, stderr });
+  return fanout;
+}
+
+async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr }) {
+  if (options.provider !== undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "Use exactly one of --provider or --providers.");
+  }
+  const fanout = await runFanoutOnce({
+    options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs,
+    minIntervalMs, conversationId, requestId, home, deps, stdout, stderr,
+    providers: String(options.providers).split(","),
+  });
   await printFanout({ fanout, options, stdout });
   return { code: fanout.state === "completed" ? 0 : 1, result: fanout };
+}
+
+// R43/item 1 (N4 trio): one command, same question to ChatGPT + Gemini.
+// Reuses the fan-out machinery (runFanoutOnce) for the actual sending —
+// one in-flight generation per provider, at most two across providers —
+// and adds only what fan-out lacks for the trio contract: a parent task
+// (created in the ledger, never sent) and a side-by-side comparison
+// file noting who returned first and the content-difference points.
+// Returns one parent task ID (the base request id) + two child task IDs
+// (the per-provider turn ids). A failed side never loses the other
+// side's result: the comparison file and the completed side's
+// response.md are written for partial runs too.
+async function handleTrio({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr }) {
+  if (options.provider !== undefined || options.providers !== undefined || options["retry-provider"] !== undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "wfa trio always asks ChatGPT + Gemini; do not pass --provider, --providers, or --retry-provider.");
+  }
+  if (options["code-task"]) {
+    throw new WfaError("INVALID_ARGUMENT", "--code-task is not supported for trio runs yet.");
+  }
+  if (options["download-dir"] !== undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "--download-dir is not supported for trio runs yet.");
+  }
+  if (options["no-wait"]) {
+    throw new WfaError("INVALID_ARGUMENT", "wfa trio waits for both answers; use wfa cdp ask --providers chatgpt,gemini --no-wait for submission handles.");
+  }
+  // The parent task is created in the ledger and never sent: its record
+  // keeps turnId null forever. Same id + same brief replays (proceeds);
+  // same id + a different brief fails closed here, before either child
+  // sends. The parent payload is provider-less by design.
+  const prepareParentFn = deps.prepareTaskSubmission || defaultPrepareTaskSubmission;
+  try {
+    await prepareParentFn({
+      home,
+      requestId,
+      payload: {
+        provider: null,
+        prompt,
+        conversationId: conversationId ?? null,
+        mode,
+        settleMs, stallTimeoutMs, hardTimeoutMs,
+        ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+        ...(attachedFiles.length > 0 ? { files: attachedFiles } : {}),
+      },
+    });
+  } catch (error) {
+    // Same 409 JSON contract as the single-provider conflict branch.
+    if (error?.code === "REQUEST_ID_CONFLICT" && options.json) {
+      await writeJson(stdout, { error: "REQUEST_ID_CONFLICT", status: 409, requestId });
+      return { code: 1, error };
+    }
+    throw error;
+  }
+  const fanout = await runFanoutOnce({
+    options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs,
+    minIntervalMs, conversationId, requestId, home, deps, stdout, stderr,
+    providers: ["chatgpt", "gemini"],
+  });
+  const buildComparisonFn = deps.buildTrioComparison || defaultBuildTrioComparison;
+  const writeComparisonFn = deps.writeTrioComparison || defaultWriteTrioComparison;
+  const { markdown, summary } = buildComparisonFn({
+    parentTaskId: requestId, runId: fanout.runId, runDir: fanout.runDir,
+    promptSha256: fanout.promptSha256, state: fanout.state, results: fanout.results,
+  });
+  const { comparisonPath } = await writeComparisonFn({ runDir: fanout.runDir, markdown });
+  if (options.json) {
+    await writeJson(stdout, {
+      parentTaskId: requestId, runId: fanout.runId, runDir: fanout.runDir,
+      state: fanout.state, promptSha256: fanout.promptSha256,
+      firstReturned: summary.firstReturned,
+      comparisonPath,
+      results: fanout.results.map((result) => fanoutResultSummary(result)),
+    });
+  } else {
+    stdout.write(`[cdp] trio ${fanout.runId} state=${fanout.state} parent=${requestId}\n`);
+    for (const result of fanout.results) {
+      stdout.write(`[cdp] ${result.provider}: ${result.status}${result.reason ? ` (${result.reason})` : ""}${result.turnId ? ` task=${result.turnId}` : ""}${result.resultPath ? ` -> ${result.resultPath}` : ""}\n`);
+      if (result.status !== "completed") {
+        stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
+      }
+    }
+    stdout.write(`[cdp] first returned: ${summary.firstReturned ?? "none"}\n`);
+    stdout.write(`[cdp] comparison: ${comparisonPath}\n`);
+    stdout.write(`[cdp] run record: ${path.join(fanout.runDir, "fanout.json")}\n`);
+  }
+  return {
+    code: fanout.state === "completed" ? 0 : 1,
+    result: { ...fanout, parentTaskId: requestId, comparisonPath, firstReturned: summary.firstReturned },
+  };
 }
 
 async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdout, stderr }) {
@@ -1039,7 +1232,10 @@ async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdo
   }
   const retryFn = deps.retryFanoutProvider || defaultRetryFanoutProvider;
   const ensureRecord = makeEnsureRecord({ home, deps, mode: "background", stdout });
-  const runTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: false });
+  const baseRunTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: false });
+  // R43/item 2: N1 per-child task record for the retried child too (its
+  // retry request id gets its own record).
+  const runTurn = makeTaskProtocolRunTurn({ home, deps, runTurn: baseRunTurn });
   // R36/item 1 (F8): same fallback runner as the run path.
   const repoFallbackRunner = makeRepoFallbackRunner({
     home, deps, ensureRecord,
@@ -1052,6 +1248,8 @@ async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdo
     maybeRepoFallback: repoFallbackRunner,
   });
   const fanout = { runId: record.runId, runDir, state: record.state, promptSha256: record.promptSha256, results: [result] };
+  // R43/item 2: target binding of the retried child's final turn.
+  await bindFanoutChildTargets({ results: [result], home, deps });
   await stageFanoutResults({ fanout, options, home, deps, stderr });
   await cleanupFanoutResults({ fanout, options, home, deps, stderr });
   await printFanout({ fanout, options, stdout });
@@ -1077,10 +1275,14 @@ async function attachSubmissionDiagnosis(error, { home, turnId, lastTurn = null,
   return error;
 }
 
-async function handleAsk(argv, deps) {
+async function handleAsk(argv, deps, extra = {}) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
   const home = deps.home || getHomeDir();
+  // R43/item 1 (N4 trio): `wfa trio` / `wfa cdp trio` reuse this ask
+  // parsing (prompt, mode, timeouts, files, request id) and branch to
+  // handleTrio instead of the fan-out / single-provider paths.
+  const trio = extra.trio === true;
 
   const { positional, options } = parseArgs(argv);
 
@@ -1223,7 +1425,14 @@ async function handleAsk(argv, deps) {
   // F2 — fan-out and single-provider retry branch off here; they share the
   // prompt, files, mode and timeout parsing above. The single-provider
   // --provider requirement moves below, so --providers/--retry-provider do
-  // not have to name a single provider.
+  // not have to name a single provider. Trio branches first: it forces
+  // ChatGPT + Gemini and rejects the provider/retry selectors itself.
+  if (trio) {
+    return await handleTrio({
+      options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs,
+      minIntervalMs, conversationId, requestId, home, deps, stdout, stderr,
+    });
+  }
   if (options["retry-provider"] !== undefined) {
     return await handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdout, stderr });
   }
@@ -1955,12 +2164,13 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "status", "login", "extract", "cleanup"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login|extract|cleanup>\n`);
+  if (!subcmd || !["ask", "read", "status", "login", "extract", "cleanup", "trio"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login|extract|cleanup|trio>\n`);
     return { code: 2 };
   }
 
   try {
+    if (subcmd === "trio") return await handleAsk(argv.slice(1), deps, { trio: true });
     if (subcmd === "status") {
       const { options } = parseArgs(argv.slice(1));
       if (options.help) {

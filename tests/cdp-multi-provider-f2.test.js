@@ -393,12 +393,18 @@ test("cli fanout: wfa cdp ask --providers writes per-provider files and a run re
 test("cli fanout (round 15): gemini turns default to Task; --gemini-mode chat opts out, task is accepted", async () => {
   await withHome(async (home) => {
     const record = { instanceId: "mock-inst", pid: 5000, port: 9444, host: "127.0.0.1", token: "tok" };
-    const runOnce = async (extraArgs) => {
+    // R43/item 2: each run needs its own request id — the fan-out path
+    // now enforces N1 idempotency per child (same id + different
+    // payload, here a different --gemini-mode, fails closed with
+    // REQUEST_ID_CONFLICT, exactly as the broker's fingerprint check
+    // would 409 it). The three runs below differ in geminiMode, so they
+    // must not share one id.
+    const runOnce = async (extraArgs, idSuffix) => {
       const payloads = [];
       const stdout = createMockStream();
       const stderr = createMockStream();
       const deps = {
-        home, stdout, stderr, requestId: "base-gmode",
+        home, stdout, stderr, requestId: `base-gmode-${idSuffix}`,
         ensureBroker: async () => record,
         createTurn: async (_record, payload) => {
           payloads.push(payload);
@@ -415,13 +421,13 @@ test("cli fanout (round 15): gemini turns default to Task; --gemini-mode chat op
       assert.equal(res.code, 0);
       return payloads;
     };
-    const defaultPayloads = await runOnce([]);
+    const defaultPayloads = await runOnce([], "default");
     assert.equal(defaultPayloads.find((p) => p.provider === "gemini").geminiMode, "task");
     assert.equal("geminiMode" in defaultPayloads.find((p) => p.provider === "chatgpt"), false);
-    const chatPayloads = await runOnce(["--gemini-mode", "chat"]);
+    const chatPayloads = await runOnce(["--gemini-mode", "chat"], "chat");
     assert.equal(chatPayloads.find((p) => p.provider === "gemini").geminiMode, "chat");
     // Explicit task for fan-out is accepted now (it is the default).
-    const taskPayloads = await runOnce(["--gemini-mode", "task"]);
+    const taskPayloads = await runOnce(["--gemini-mode", "task"], "task");
     assert.equal(taskPayloads.find((p) => p.provider === "gemini").geminiMode, "task");
   });
 });

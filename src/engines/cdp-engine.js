@@ -1868,7 +1868,7 @@ export function fanoutRunState(results) {
   return "failed";
 }
 
-function fanoutEnvelope({ provider, requestId, conversationId, result, error = null }) {
+function fanoutEnvelope({ provider, requestId, conversationId, result, error = null, completedAt = null }) {
   // R35/W3: the envelope is a second lossy layer — it used to copy only
   // a fixed field set, so the submission diagnosis failed() now carries
   // was dropped again on the way into the batch product. Both branches
@@ -1899,6 +1899,12 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
       reason: String(error?.code ?? "fanout_provider_error").toLowerCase(),
       error: error?.message ?? String(error),
       text: "", conversationUrl: "",
+      // R43/item 2: the target the child turn was bound to (when known),
+      // so fanout.json can drive a bound read-back of the child turn.
+      targetId: error?.turn?.targetId ?? error?.targetId ?? null,
+      // R43/item 1: when this provider's attempt settled, so the trio
+      // comparison can say who returned first.
+      completedAt: completedAt ?? null,
       sendCommittedAt: error?.turn?.sendCommittedAt ?? error?.sendCommittedAt ?? null,
       elapsedMs: null, resultPath: null,
       attempts: [],
@@ -1915,6 +1921,13 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
     // stores only the artifact path, never the answer text.
     text: typeof result?.text === "string" ? result.text : "",
     conversationUrl: result?.conversationUrl ?? "",
+    // R43/item 2: target-ID binding of the child turn, carried into
+    // fanout.json (and the CLI task ledger) for a bound read-back.
+    targetId: result?.targetId ?? null,
+    completedAt: completedAt ?? null,
+    // R43/item 2: the child was replayed from its N1 task record, not
+    // sent again (the broker replayed the create).
+    ...(result?.replayed === true ? { replayed: true } : {}),
     sendCommittedAt: result?.sendCommittedAt ?? null,
     elapsedMs: result?.elapsedMs ?? null,
     resultPath: null,
@@ -1986,6 +1999,13 @@ async function applyRepoFallback({
     reason: fallback.reason ?? null,
     text: fallback.text ?? "",
     conversationUrl: fallback.conversationUrl ?? result?.conversationUrl ?? "",
+    // R43/item 2: the mapped fallback result used to drop the target
+    // binding, so a fan-out child replaced by its fallback turn lost its
+    // targetId on the way into the envelope. The fallback continues the
+    // same conversation (same tab), so its target wins, else the parent's.
+    ...(fallback.targetId != null
+      ? { targetId: fallback.targetId }
+      : (result?.targetId != null ? { targetId: result.targetId } : {})),
     sendCommittedAt: fallback.sendCommittedAt ?? null,
     elapsedMs: fallback.elapsedMs ?? null,
     repoFallback,
@@ -2109,9 +2129,9 @@ export async function runCdpFanout({
         mode, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
         maybeRepoFallback,
       });
-      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, result: withFallback });
+      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, result: withFallback, completedAt: new Date().toISOString() });
     } catch (error) {
-      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, error });
+      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, error, completedAt: new Date().toISOString() });
     }
     envelope._text = envelope.text;
     results[index] = envelope;
@@ -2240,6 +2260,8 @@ export async function retryFanoutProvider({
     provider: normalized, requestId: retryRequestId,
     conversationId: entry.conversationId ?? null, result,
     error: null,
+    // R43/item 1: when the retried provider settled, like the run path.
+    completedAt: new Date().toISOString(),
   });
   const attempt = {
     requestId: retryRequestId, turnId: envelope.turnId, status: envelope.status,
