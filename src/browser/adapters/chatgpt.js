@@ -330,20 +330,33 @@ ${attachmentNameMatchJs}
 // `turnTextPreview`（最新 user turn 文本前 300 字符）：driver
 // confirmAttachmentsPostSubmit 把它透传进 attachmentPostSubmit 证据，
 // 下轮验证能区分“截断”、“超时未渲染”与“真的丢了”。
-export function buildAttachmentPostSubmitVerifyJs(fileNames) {
+export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns = 0) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  const baseline = Math.max(0, Number.isInteger(baselineUserTurns) ? baselineUserTurns : 0);
   return `(() => {
   const bases = ${JSON.stringify(bases)};
+  const baseline = ${JSON.stringify(baseline)};
   // R21 item 1: new DOM first (div.group/user-message, R20 live target
   // a9fae08 — page had ZERO <article> elements), article kept as the
   // legacy-DOM fallback. Matching logic (R20 ellipsis-tolerant
   // nameMatches) and text reading (innerText/textContent + aria-label/
   // title) are unchanged; only turn counting / latest-turn selection moved.
+  // R39/item 1 — baseline-aware selection: the driver passes the
+  // pre-submit turn count, and only turns beyond it are candidates.
+  // Without this the poll evaluates the STALE latest turn in a continued
+  // session while the new turn is still rendering — and can even
+  // false-positive when the old turn happens to carry the same
+  // filenames (a re-ask). When no turn beyond the baseline exists yet,
+  // latest is null and the poll keeps waiting instead of judging the
+  // old turn.
   let turns = [...document.querySelectorAll('div[class~="group/user-message"]')];
   if (!turns.length) {
     turns = [...document.querySelectorAll('article[data-message-author-role="user"]')];
   }
-  const latest = turns[turns.length - 1] || null;
+  const candidates = turns.slice(baseline);
+  const latest = candidates[candidates.length - 1] || null;
+  const turnIndex = latest ? turns.indexOf(latest) : null;
+  const newTurns = Math.max(0, turns.length - baseline);
   const textOf = (el) => {
     if (!el) return "";
     const parts = [el.innerText, el.textContent];
@@ -356,6 +369,24 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R39/item 1 — failure evidence: the resource cards that carry the
+  // filenames (BUTTON aria-label + SPAN title, live 6b0bd8f5 shape) and
+  // the full turn text length. turnTextPreview is truncated to 300
+  // chars, so a card rendering late in the turn would not move the
+  // preview at all — the driver snapshots turnTextLength +
+  // resourceCards to tell "still rendering" from "settled without the
+  // names". Names are deduped (the outer card div and its button both
+  // match the class query) and capped at 20.
+  const resourceCards = [];
+  if (latest && latest.querySelectorAll) {
+    for (const d of latest.querySelectorAll('[class*="resource-card"]')) {
+      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+      const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
+      if (name && resourceCards.indexOf(name) === -1) resourceCards.push(name);
+      if (resourceCards.length >= 20) break;
+    }
+  }
+  const turnTextLength = text.length;
   // R37/item 5: a multi-file turn does not list every filename in its
   // visible text — ChatGPT renders attachments as file chips / download
   // links whose names live in download/href/alt attributes, not in
@@ -390,7 +421,7 @@ ${attachmentNameMatchJs}
   const matchedVia = bases.map(matchSource);
   const matched = matchedVia.map((v) => v !== null);
   const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
-  return { userTurns: turns.length, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: text.slice(0, 300) };
+  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: text.slice(0, 300), turnTextLength, resourceCards };
 })()`;
 }
 

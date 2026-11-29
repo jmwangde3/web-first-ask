@@ -183,12 +183,23 @@ export function buildRemoveAttachmentChipsJs(fileNames) {
 // composer chip 已消失，文件名必须在最新一条 user turn 里复核。注意本文件
 // 全部选择器均为 UNVERIFIED（见文件头），userMessageSelector 也不例外：
 // 提交后确认在 Claude 真机核实前不可采信。
-export function buildAttachmentPostSubmitVerifyJs(fileNames) {
+export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns = 0) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  const baseline = Math.max(0, Number.isInteger(baselineUserTurns) ? baselineUserTurns : 0);
   return `(() => {
   const bases = ${JSON.stringify(bases)};
+  const baseline = ${JSON.stringify(baseline)};
+  // R39/item 1 — baseline-aware selection (same rule as ChatGPT/Gemini):
+  // only turns beyond the pre-submit count are candidates, so a
+  // continued session never judges (or false-positives on) a stale turn
+  // while the new one is still rendering. Matching stays the plain
+  // exact-includes this adapter always had — Claude's multi-file
+  // rendering has no live DOM evidence yet, so no matcher change here.
   const turns = [...document.querySelectorAll(${JSON.stringify(userMessageSelector)})];
-  const latest = turns[turns.length - 1] || null;
+  const candidates = turns.slice(baseline);
+  const latest = candidates[candidates.length - 1] || null;
+  const turnIndex = latest ? turns.indexOf(latest) : null;
+  const newTurns = Math.max(0, turns.length - baseline);
   const textOf = (el) => {
     if (!el) return "";
     const parts = [el.innerText, el.textContent];
@@ -201,8 +212,21 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R39/item 1 — failure evidence (same rule as ChatGPT/Gemini):
+  // resource-card names + full turn text length + preview, so the
+  // driver can tell "still rendering" from "settled without the names".
+  const resourceCards = [];
+  if (latest && latest.querySelectorAll) {
+    for (const d of latest.querySelectorAll('[class*="resource-card"]')) {
+      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+      const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
+      if (name && resourceCards.indexOf(name) === -1) resourceCards.push(name);
+      if (resourceCards.length >= 20) break;
+    }
+  }
+  const turnTextLength = text.length;
   const matched = bases.map((b) => text.includes(b));
-  return { userTurns: turns.length, matched, fileNames: bases };
+  return { userTurns: turns.length, newTurns, turnIndex, matched, fileNames: bases, turnTextPreview: text.slice(0, 300), turnTextLength, resourceCards };
 })()`;
 }
 

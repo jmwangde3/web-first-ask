@@ -521,11 +521,49 @@ export async function typePrompt(cdp, sessionId, adapter, text, {
   }
   const humanized = (humanizedTyping === true || process.env.WFA_HUMANIZED_TYPING === "1") &&
     text.length <= humanizedTypingMaxChars;
+  const attemptOpts = { humanized, humanizedTypingMaxChars, random, sleep };
+  try {
+    return await typePromptOnce(cdp, sessionId, adapter, text, attemptOpts);
+  } catch (err) {
+    // R39/item 2 — one safe pre-submit retry on PROMPT_NOT_TYPED: the
+    // prompt provably never reached the page (read-back mismatch before
+    // any submit), so a retry cannot double-send (prompt_not_typed is in
+    // FANOUT_RETRYABLE_REASONS for exactly this reason). The retry
+    // re-runs the focus step, which selects all editor contents first,
+    // so partial text from the failed attempt is replaced, not appended.
+    // A second failure rethrows unchanged.
+    if (err?.code === "PROMPT_NOT_TYPED") {
+      return await typePromptOnce(cdp, sessionId, adapter, text, attemptOpts);
+    }
+    throw err;
+  }
+}
 
+// R39/item 2 — a single typing attempt: focus (+ click-to-focus
+// fallback), insert/setter, read-back. Split out of typePrompt so the
+// wrapper above can retry it once on PROMPT_NOT_TYPED.
+async function typePromptOnce(cdp, sessionId, adapter, text, {
+  humanized,
+  humanizedTypingMaxChars = 200,
+  random = Math.random,
+  sleep,
+} = {}) {
   const focusExpr = `(() => {
     const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
     if (!el) return { kind: "none" };
     el.focus();
+    // R39/item 2 — verify the focus actually landed: Input.insertText
+    // inserts into the FOCUSED element, and a bare el.focus() that does
+    // not land (ProseMirror after a re-render, a competing focus target)
+    // makes insertText silently go nowhere — the R38 live
+    // prompt_not_typed (observed 0, expected 33). Report focused + the
+    // editor centre so the driver can click-to-focus as a fallback.
+    const focused = document.activeElement === el;
+    let rect = null;
+    try {
+      const r = el.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0) rect = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    } catch (e) {}
     const kind = ("value" in el) ? "value" : "editable";
     let replacedChars = 0;
     if (kind === "editable") {
@@ -546,7 +584,7 @@ export async function typePrompt(cdp, sessionId, adapter, text, {
         replacedChars = val.length;
       }
     }
-    return { kind, replacedChars };
+    return { kind, replacedChars, focused, rect };
   })()`;
 
   const focusRes = await cdp.send("Runtime.evaluate", {
@@ -567,6 +605,38 @@ export async function typePrompt(cdp, sessionId, adapter, text, {
   if (!kind || kind === "none") {
     const err = new WfaError("EDITOR_NOT_FOUND", `Editor element not found for ${adapter.id}`);
     throw err;
+  }
+
+  // R39/item 2 — click-to-focus fallback: the page reported that
+  // el.focus() did not land (focused === false; a missing field means an
+  // older mock/page that does not report it — assume focused, no
+  // behaviour change). A trusted click on the editor centre focuses
+  // ProseMirror reliably where a bare focus() does not; focus is
+  // re-checked afterwards. If focus still has not landed, fall through
+  // — the insert + read-back below still decide with PROMPT_NOT_TYPED,
+  // and the wrapper retries once.
+  const focusReported = val && typeof val === "object" && typeof val.focused === "boolean";
+  if (focusReported && val.focused === false) {
+    const center = val.rect && Number.isFinite(val.rect.x) && Number.isFinite(val.rect.y) ? val.rect : null;
+    if (center) {
+      try {
+        await dispatchTrustedClick(cdp, sessionId, center, { trajectory: "direct", random, ...(sleep ? { sleep } : {}) });
+        const recheckRes = await cdp.send("Runtime.evaluate", {
+          expression: `(() => {
+            const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
+            if (!el) return { focused: false };
+            return { focused: document.activeElement === el };
+          })()`,
+          returnByValue: true,
+        }, sessionId);
+        const recheck = recheckRes?.result?.value;
+        if (recheck && typeof recheck === "object" && recheck.focused === true) {
+          // Focus landed via the click — insert below proceeds.
+        }
+      } catch {
+        // Click failure is not fatal — insert + read-back still decide.
+      }
+    }
   }
 
   if (kind === "editable") {
@@ -1321,15 +1391,18 @@ export async function removeLeftoverAttachmentChips(cdp, sessionId, adapter, fil
 // { confirmed: false, reason }，绝不抛错：prompt 已提交，调用方要的是
 // 一条明确的失败记录，而不是一次异常。adapter 没有
 // buildAttachmentPostSubmitVerifyJs 时返回 { confirmed: null, supported:
-// false }，调用方跳过确认（不伪造通过）。timeoutMs 有界（默认 10s），
-// 确认失败不进入 completion 轮询——CLI 绝不能在已提交的无附件 prompt 上
+// false }，调用方跳过确认（不伪造通过）。timeoutMs 有界（默认 30s，
+// R39/item 1：与 submit ACK 的附件注册时限一致；失败原因区分“turn
+// 沉稳但无文件名”（attachment_not_in_user_turn）与“预算内 turn 还在
+// 变”（user_turn_still_rendering），不烧满预算也不错怪匹配器），确认
+// 失败不进入 completion 轮询——CLI 绝不能在已提交的无附件 prompt 上
 // 静默等满超时。
 export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, filePaths = [], {
   signal,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => Date.now(),
   baselineUserTurns = 0,
-  timeoutMs = 10000,
+  timeoutMs = 30000,
   intervalMs = 500,
 } = {}) {
   if (!filePaths || !filePaths.length) {
@@ -1338,8 +1411,33 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
   if (typeof adapter?.buildAttachmentPostSubmitVerifyJs !== "function") {
     return { confirmed: null, supported: false, userTurns: null, matched: [] };
   }
-  const js = adapter.buildAttachmentPostSubmitVerifyJs(filePaths);
+  // R39/item 1: the baseline goes INTO the verify JS, so only turns
+  // beyond the pre-submit count are candidates (no stale-turn judging
+  // or false-positives in a continued session).
+  const js = adapter.buildAttachmentPostSubmitVerifyJs(filePaths, baselineUserTurns);
   let diag = null;
+  // R39/item 1 — the old fixed 10 s budget could not tell "the turn
+  // settled without the names" from "the resource cards have not
+  // rendered yet" (R38 live: matched all false, no turnTextPreview
+  // quoted, matcher already correct). The budget is now 30 s — the same
+  // horizon the submit ACK already allows for attachment registration.
+  // There is deliberately NO early failure on a merely unchanged turn:
+  // a turn that is quiet for seconds can still gain its cards later,
+  // and no page signal proves finality before the completion wait, so
+  // any stability window would be a guess that reintroduces the exact
+  // failure being fixed. Instead the poll records whether the turn
+  // CHANGED at all during the budget: a present-but-unchanged turn
+  // reports attachment_not_in_user_turn, a turn that was still changing
+  // reports user_turn_still_rendering — a distinct reason, instead of
+  // blaming the matcher.
+  let lastSnapshot = null;
+  let changedDuringPoll = false;
+  const snapshotOf = (d) => [
+    d?.userTurns ?? 0,
+    d?.turnTextLength ?? "",
+    Array.isArray(d?.resourceCards) ? d.resourceCards.join(",") : "",
+    Array.isArray(d?.matched) ? d.matched.join(",") : "",
+  ].join("|");
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     if (signal?.aborted) {
@@ -1352,15 +1450,23 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
       returnByValue: true,
     }, sessionId);
     diag = res?.result?.value || null;
+    const snapshot = snapshotOf(diag);
+    if (lastSnapshot !== null && snapshot !== lastSnapshot) {
+      changedDuringPoll = true;
+    }
+    lastSnapshot = snapshot;
+    const rendered = (diag?.userTurns ?? 0) > baselineUserTurns;
     if (
       diag &&
-      (diag.userTurns ?? 0) > baselineUserTurns &&
+      rendered &&
       Array.isArray(diag.matched) &&
       diag.matched.every(Boolean)
     ) {
       return {
         confirmed: true,
         userTurns: diag.userTurns,
+        newTurns: diag.newTurns ?? null,
+        turnIndex: diag.turnIndex ?? null,
         matched: diag.matched,
         // R37/item 5: per-file match source ("text" | "download" |
         // "href" | "alt" | null) and link-candidate count pass through
@@ -1374,15 +1480,38 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
         // attachmentPostSubmit evidence, so a later verification round
         // can tell truncation apart from a genuinely missing file.
         turnTextPreview: diag.turnTextPreview ?? null,
+        // R39/item 1: resource-card summary + full turn text length
+        // pass through as well — the preview alone is truncated to 300
+        // chars and cannot show a late-rendering card.
+        turnTextLength: diag.turnTextLength ?? null,
+        resourceCards: diag.resourceCards ?? null,
       };
     }
     await sleep(intervalMs);
   }
   const rendered = (diag?.userTurns ?? 0) > baselineUserTurns;
+  if (!rendered) {
+    return failureResult(diag, baselineUserTurns, "user_turn_not_rendered");
+  }
+  // Budget spent with the turn present: if its content changed at any
+  // point during the poll it was still rendering, and the names may
+  // have arrived after the budget — report that distinctly instead of
+  // blaming the matcher. If it never changed, the turn settled without
+  // the names.
+  return failureResult(
+    diag,
+    baselineUserTurns,
+    changedDuringPoll ? "user_turn_still_rendering" : "attachment_not_in_user_turn",
+  );
+}
+
+function failureResult(diag, baselineUserTurns, reason) {
   return {
     confirmed: false,
-    reason: rendered ? "attachment_not_in_user_turn" : "user_turn_not_rendered",
+    reason,
     userTurns: diag?.userTurns ?? 0,
+    newTurns: diag?.newTurns ?? null,
+    turnIndex: diag?.turnIndex ?? null,
     baselineUserTurns,
     matched: diag?.matched ?? null,
     // R37/item 5: same pass-through on the failure path — this is the
@@ -1394,6 +1523,12 @@ export async function confirmAttachmentsPostSubmit(cdp, sessionId, adapter, file
     // R20 item 1: same preview on the failure path — this is the case
     // that needs it ("truncated" vs "never rendered" vs "really lost").
     turnTextPreview: diag?.turnTextPreview ?? null,
+    // R39/item 1: resource-card summary + full turn text length on the
+    // failure path — a later round settles matcher vs timing from these
+    // (cards present in resourceCards but matched=false means matcher;
+    // cards absent means rendering).
+    turnTextLength: diag?.turnTextLength ?? null,
+    resourceCards: diag?.resourceCards ?? null,
   };
 }
 

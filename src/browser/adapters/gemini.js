@@ -564,12 +564,21 @@ ${attachmentNameMatchJs}
 // 回答却是 "No attachment or zip file was provided"。本函数只报最新 user turn
 // 的文本是否含每个文件名；userTurns 供调用方与提交前基线比较，确认新 turn
 // 确实已渲染，而不是拿旧 turn 冒充。
-export function buildAttachmentPostSubmitVerifyJs(fileNames) {
+export function buildAttachmentPostSubmitVerifyJs(fileNames, baselineUserTurns = 0) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  const baseline = Math.max(0, Number.isInteger(baselineUserTurns) ? baselineUserTurns : 0);
   return `(() => {
   const bases = ${JSON.stringify(bases)};
+  const baseline = ${JSON.stringify(baseline)};
+  // R39/item 1 — baseline-aware selection (same rule as ChatGPT): only
+  // turns beyond the pre-submit count are candidates, so a continued
+  // session never judges (or false-positives on) a stale turn while the
+  // new one is still rendering.
   const turns = [...document.querySelectorAll("user-query")];
-  const latest = turns[turns.length - 1] || null;
+  const candidates = turns.slice(baseline);
+  const latest = candidates[candidates.length - 1] || null;
+  const turnIndex = latest ? turns.indexOf(latest) : null;
+  const newTurns = Math.max(0, turns.length - baseline);
   const textOf = (el) => {
     if (!el) return "";
     const parts = [el.innerText, el.textContent];
@@ -582,6 +591,19 @@ export function buildAttachmentPostSubmitVerifyJs(fileNames) {
     return parts.filter(Boolean).join(" ");
   };
   const text = textOf(latest);
+  // R39/item 1 — failure evidence (same rule as ChatGPT): resource-card
+  // names + full turn text length, so the driver can tell "still
+  // rendering" from "settled without the names". Names deduped, capped.
+  const resourceCards = [];
+  if (latest && latest.querySelectorAll) {
+    for (const d of latest.querySelectorAll('[class*="resource-card"]')) {
+      const get = (name) => (typeof d.getAttribute === "function" ? d.getAttribute(name) : null);
+      const name = String(get("aria-label") || get("title") || d.innerText || d.textContent || "").trim();
+      if (name && resourceCards.indexOf(name) === -1) resourceCards.push(name);
+      if (resourceCards.length >= 20) break;
+    }
+  }
+  const turnTextLength = text.length;
   // R37/item 5: same widening as ChatGPT (same rule: the two stay in
   // sync) — a multi-file turn may render filenames only in
   // download/href/alt attributes, not in the turn's visible text.
@@ -612,7 +634,7 @@ ${attachmentNameMatchJs}
   const matchedVia = bases.map(matchSource);
   const matched = matchedVia.map((v) => v !== null);
   const linkCount = linkSources.download.length + linkSources.href.length + linkSources.alt.length;
-  return { userTurns: turns.length, matched, matchedVia, linkCount, fileNames: bases };
+  return { userTurns: turns.length, newTurns, turnIndex, matched, matchedVia, linkCount, fileNames: bases, turnTextPreview: text.slice(0, 300), turnTextLength, resourceCards };
 })()`;
 }
 

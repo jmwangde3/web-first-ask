@@ -166,6 +166,11 @@ test("R37/item 5: driver confirm passes matchedVia + linkCount through on succes
   // Failure path: the turn rendered but one file is really absent —
   // fail-closed (confirmed:false), with the per-file sources intact so
   // the next round sees exactly which file was missing and why.
+  // R39/item 1: the timeout is 1500 ms (not 1000) so the poll runs 3
+  // evaluations on the static turn; the budget ends with the turn
+  // present and never changed, so the reason is
+  // attachment_not_in_user_turn (had the turn changed during the poll,
+  // it would be user_turn_still_rendering).
   fakeNow = 1000;
   const failed = await confirmAttachmentsPostSubmit(
     evaluatingCdp(makeChatgptDocument({
@@ -175,7 +180,7 @@ test("R37/item 5: driver confirm passes matchedVia + linkCount through on succes
       })],
     })),
     "sess-r37", chatgptAdapter, SIX.map((n) => `/tmp/${n}`),
-    { ...tick, baselineUserTurns: 0, timeoutMs: 1000, intervalMs: 500 },
+    { ...tick, baselineUserTurns: 0, timeoutMs: 1500, intervalMs: 500 },
   );
   assert.equal(failed.confirmed, false);
   assert.equal(failed.reason, "attachment_not_in_user_turn");
