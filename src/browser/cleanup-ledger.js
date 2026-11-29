@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import path from "node:path";
 
 const LEDGER_FILENAME = "cleanup-deleted.json";
@@ -55,7 +56,19 @@ export async function recordDeletedUrl(home, url, { provider = null, verified = 
     const targetPath = getDeletedLedgerPath(home);
     const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
     await writeFile(tmpPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
-    await rename(tmpPath, targetPath);
+    try {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          await rename(tmpPath, targetPath);
+          return true;
+        } catch (err) {
+          if (attempt + 1 >= 6 || !["EPERM", "EBUSY", "EACCES"].includes(err?.code)) throw err;
+          await sleep(Math.min(120, 20 * (attempt + 1)));
+        }
+      }
+    } finally {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
     return true;
   } catch {
     return false;

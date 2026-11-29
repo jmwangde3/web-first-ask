@@ -112,7 +112,7 @@ export function buildUploadJs() {
 
   const inputReady = await waitFor(() => {
     const input = document.querySelector(${JSON.stringify(fileInputSelector)});
-    return Boolean(input);
+    return Boolean(input && !input.disabled);
   }, 6000);
   if (!inputReady) {
     return { success: false, reason: "file_input_not_found" };
@@ -611,18 +611,24 @@ export function buildDeleteConversationJs(targetUrl, opts = {}) {
       return all.find((el) => { const t = label(el); return t === "Delete" || t === "删除" || t === "删除对话" || t === "Delete chat"; }) || null;
     };
 
-    triggerMenu(menuBtn, false);
+    if (typeof menuBtn.scrollIntoView === "function") {
+      try { menuBtn.scrollIntoView({ block: "center", inline: "nearest" }); } catch (e) {}
+    }
     let menuRetried = false;
-    let deleteItem = await waitFor(findDeleteItem, Math.min(cfg.menuRetryMs, cfg.menuWaitMs), cfg.pollIntervalMs);
-    if (!deleteItem && cfg.menuWaitMs > cfg.menuRetryMs) {
-      menuRetried = true;
-      triggerMenu(menuBtn, true);
-      deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
+    let deleteItem = findDeleteItem();
+    if (!deleteItem) {
+      triggerMenu(menuBtn, false);
+      deleteItem = await waitFor(findDeleteItem, Math.min(cfg.menuRetryMs, cfg.menuWaitMs), cfg.pollIntervalMs);
+      if (!deleteItem && cfg.menuWaitMs > cfg.menuRetryMs) {
+        menuRetried = true;
+        triggerMenu(menuBtn, true);
+        deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
+      }
     }
     if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found", scrolledSteps, menuRetried };
     deleteItem.click();
     const confirmBtn = await waitFor(() => {
-      const dialogs = [...document.querySelectorAll('mat-dialog-container[role="dialog"], [role="dialog"]')].filter(isVisible);
+      const dialogs = [...document.querySelectorAll('mat-dialog-container[role="dialog"], [role="dialog"], .mat-mdc-dialog-container, [aria-modal="true"]')].filter(isVisible);
       const dlg = dialogs.find((d) => {
         const aria = String(d.getAttribute("aria-label") || "").trim().toLowerCase();
         const text = String(d.innerText || "");

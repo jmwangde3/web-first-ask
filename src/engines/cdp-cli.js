@@ -560,10 +560,20 @@ async function runMultiProviderAsk(argv, options, deps) {
 
   // Strip --providers and --artifact-dir when delegating to single-provider handleAsk
   const baseArgs = [];
+  let parentRequestId = null;
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
     if (tok === "--providers" || tok === "--artifact-dir" || tok === "--provider") {
       i += 1;
+      continue;
+    }
+    if (tok === "--request-id") {
+      parentRequestId = argv[i + 1] ?? null;
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--request-id=")) {
+      parentRequestId = tok.slice("--request-id=".length);
       continue;
     }
     if (tok === "--json") continue;
@@ -573,8 +583,9 @@ async function runMultiProviderAsk(argv, options, deps) {
   const settled = await Promise.all(providers.map(async (prov) => {
     const subOut = { buf: "", write(s) { this.buf += String(s); } };
     const subErr = { buf: "", write(s) { this.buf += String(s); } };
+    const childReqArgs = parentRequestId ? ["--request-id", `${parentRequestId}:${prov}`] : [];
     try {
-      const res = await handleAsk([...baseArgs, "--provider", prov, "--json"], {
+      const res = await handleAsk([...baseArgs, ...childReqArgs, "--provider", prov, "--json"], {
         ...deps,
         stdout: subOut,
         stderr: subErr,
@@ -602,17 +613,22 @@ async function runMultiProviderAsk(argv, options, deps) {
       }];
     } catch (error) {
       const jsonPath = path.join(artifactDir, `${prov}.json`);
-      await writeFile(jsonPath, `${JSON.stringify({ provider: prov, code: 1, error: error?.code || "ERROR", message: error?.message || String(error) }, null, 2)}
-`, "utf8");
+      const resendMeta = {
+        ...(typeof error?.safeToResend === "boolean" ? { safeToResend: error.safeToResend } : {}),
+        ...(typeof error?.submissionState === "string" ? { submissionState: error.submissionState } : {}),
+        ...(error?.sendCommittedAt != null ? { sendCommittedAt: error.sendCommittedAt } : {}),
+      };
+      await writeFile(jsonPath, `${JSON.stringify({ provider: prov, code: 1, error: error?.code || "ERROR", message: error?.message || String(error), ...resendMeta }, null, 2)}\n`, "utf8");
       return [prov, {
         ok: false,
         code: 1,
         status: "failed",
         error: error?.code || "ERROR",
         message: error?.message || String(error),
+        ...resendMeta,
         artifactJson: jsonPath,
         artifactMd: null,
-        retryCommand: `wfa cdp ask --provider ${prov} ${baseArgs.join(" ")}`.trim(),
+        ...(resendMeta.safeToResend === false ? {} : { retryCommand: `wfa cdp ask --provider ${prov} ${baseArgs.join(" ")}`.trim() }),
       }];
     }
   }));
@@ -932,6 +948,8 @@ async function handleAsk(argv, deps) {
     reason: turn.reason ?? null,
     evidence: turn.evidence ?? null,
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
+    ...(typeof turn.safeToResend === "boolean" ? { safeToResend: turn.safeToResend } : {}),
+    ...(typeof turn.submissionState === "string" ? { submissionState: turn.submissionState } : {}),
     elapsedMs,
   };
 

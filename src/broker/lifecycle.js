@@ -102,12 +102,12 @@ export async function isInstanceAlive(record) {
   if (!record || !pidAlive(record.pid) || record.host !== "127.0.0.1" ||
       !Number.isInteger(record.port) || record.port < 1 || record.port > 65535 ||
       typeof record.token !== "string") return false;
-  for (const timeoutMs of [300, 600]) {
+  for (const timeoutMs of [300, 1500]) {
     try {
       const result = await fetchStatusOnce(record, timeoutMs);
       return result.ok;
     } catch {
-      if (timeoutMs === 600 || !pidAlive(record.pid)) return false;
+      if (timeoutMs === 1500 || !pidAlive(record.pid)) return false;
     }
   }
   return false;

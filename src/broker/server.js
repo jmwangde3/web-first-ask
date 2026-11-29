@@ -32,6 +32,8 @@ function computeRequestHash(turn, promptSha256) {
       turn.minIntervalMs ?? null,
       ...(turn.geminiMode != null ? [turn.geminiMode] : []),
       ...(Array.isArray(turn.files) && turn.files.length > 0 ? [turn.files] : []),
+      ...(turn.downloadDir != null ? [{ downloadDir: turn.downloadDir }] : []),
+      ...(turn.chromePath != null ? [{ chromePath: turn.chromePath }] : []),
     ]))
     .digest("hex");
 }
@@ -275,8 +277,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         release(scheduler, turn);
         controllers.delete(turn.id);
         active.delete(turn.id);
-        await persistTurnSnapshot(turns.get(turn.id));
-        await persistTurnResult(turns.get(turn.id));
+        await trackPersist((async () => {
+          await persistTurnSnapshot(turns.get(turn.id));
+          await persistTurnResult(turns.get(turn.id));
+        })());
         if (!closing) drain();
         trackIdle();
       }

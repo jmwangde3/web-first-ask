@@ -15,7 +15,94 @@ export const sendSelector = [
 ].join(", ");
 export const challengeTitlePattern = /just a moment|please wait|checking your browser|cloudflare|verify you are human|人机验证|sign in|log in|登录/i;
 export const turnChallengeTitlePattern = /just a moment|please wait|checking your browser|cloudflare|verify you are human|security check|unusual traffic|请稍候|人机验证/i;
+export const uploadTriggerSelector = 'button[aria-label*="Upload" i], button[aria-label*="Attach" i], button[aria-label*="添加"], button[aria-label*="上传"], button[data-testid="file-upload-button"]';
 export const fileInputSelector = 'input[type="file"][data-testid="file-upload"], input[type="file"]';
+export const attachmentChipSelector = '[data-testid="file-thumbnail"], [data-testid*="attachment"], [class*="attachment-chip"], [class*="file-preview"]';
+
+export function buildUploadJs() {
+  return `(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isVisible = (el) => {
+    if (!el || el.isConnected === false) return false;
+    const style = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    return !rect || (rect.width > 0 && rect.height > 0);
+  };
+  let input = document.querySelector(${JSON.stringify(fileInputSelector)});
+  let triggered = false;
+  if (!input || input.disabled) {
+    const trigger = [...document.querySelectorAll(${JSON.stringify(uploadTriggerSelector)})].find(isVisible) || null;
+    if (trigger && typeof trigger.click === "function") {
+      trigger.click();
+      triggered = true;
+      await sleep(250);
+    }
+  }
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const candidate = document.querySelector(${JSON.stringify(fileInputSelector)});
+    if (candidate) {
+      input = candidate;
+      if (!candidate.disabled) break;
+    }
+    await sleep(100);
+  }
+  if (!input) return { success: false, triggered, reason: "file_input_not_found" };
+  return {
+    success: !input.disabled,
+    ...(input.disabled ? { reason: "file_input_disabled" } : {}),
+    triggered,
+    inputDesc: {
+      ariaLabel: typeof input.getAttribute === "function" ? input.getAttribute("aria-label") : null,
+      accept: typeof input.getAttribute === "function" ? input.getAttribute("accept") : null,
+      multiple: Boolean(input.multiple),
+      disabled: Boolean(input.disabled),
+      id: input.id || null,
+    },
+  };
+})()`;
+}
+
+export function buildAttachmentVerifyJs(fileNames) {
+  const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  return `(() => {
+  const bases = ${JSON.stringify(bases)};
+  const isVisible = (el) => {
+    if (!el || el.isConnected === false) return false;
+    try {
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+      }
+    } catch (e) {}
+    const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    return !r || (r.width > 0 && r.height > 0);
+  };
+  const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})].filter(isVisible);
+  const dedupRe = new RegExp(${JSON.stringify("\\s*\\(\\d+\\)(?=\\.[^.\\s/\\\\]+$|$)")}, "g");
+  const stripDedup = (str) => String(str || "")
+    .split(String.fromCharCode(10))
+    .map((line) => line.split(String.fromCharCode(13)).join("").trim().replace(dedupRe, ""))
+    .join(String.fromCharCode(10))
+    .toLowerCase();
+  const texts = chips.map((el) => String((el && (el.innerText || el.textContent)) || "").trim());
+  const normTexts = texts.map(stripDedup);
+  const matched = bases.map((b) => {
+    const nb = stripDedup(b);
+    return normTexts.some((t) => t.includes(nb));
+  });
+  const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
+  const sendReady = sendBtns.some((b) => isVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
+  return {
+    present: chips.length > 0 && matched.every(Boolean),
+    matched,
+    chipCount: chips.length,
+    chipTexts: texts.slice(0, 10),
+    sendReady,
+  };
+})()`;
+}
 
 export function buildLoginProbeJs() {
   return `(() => {
@@ -220,13 +307,16 @@ export function buildDeleteConversationJs(targetUrl, opts = {}) {
       return null;
     };
 
-    triggerMenu(menuBtn, false);
     let menuRetried = false;
-    let deleteItem = await waitFor(findDeleteItem, Math.min(cfg.menuRetryMs, cfg.menuWaitMs), cfg.pollIntervalMs);
-    if (!deleteItem && cfg.menuWaitMs > cfg.menuRetryMs) {
-      menuRetried = true;
-      triggerMenu(menuBtn, true);
-      deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
+    let deleteItem = findDeleteItem();
+    if (!deleteItem) {
+      triggerMenu(menuBtn, false);
+      deleteItem = await waitFor(findDeleteItem, Math.min(cfg.menuRetryMs, cfg.menuWaitMs), cfg.pollIntervalMs);
+      if (!deleteItem && cfg.menuWaitMs > cfg.menuRetryMs) {
+        menuRetried = true;
+        triggerMenu(menuBtn, true);
+        deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
+      }
     }
     if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found", menuRetried };
     deleteItem.click();

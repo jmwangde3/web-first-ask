@@ -40,21 +40,27 @@ export async function readLock(lockPath) {
   }
 }
 
+const TRANSIENT_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+async function retryTransientRename(fromPath, toPath, { maxAttempts = 8, baseDelayMs = 20 } = {}) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await rename(fromPath, toPath);
+      return;
+    } catch (error) {
+      if (attempt + 1 >= maxAttempts || !TRANSIENT_FS_CODES.has(error?.code)) throw error;
+      await sleep(Math.min(150, baseDelayMs * (attempt + 1)));
+    }
+  }
+}
+
 export async function writeLockAtomic(lockPath, lock) {
   if (!validLock(lock)) throw new Error("INVALID_LOCK_SCHEMA");
   await mkdir(path.dirname(lockPath), { recursive: true });
   const temporary = `${lockPath}.tmp-${process.pid}-${randomUUID()}`;
   await writeFile(temporary, `${JSON.stringify(lock, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        await rename(temporary, lockPath);
-        return;
-      } catch (error) {
-        if (attempt || !["EPERM", "EBUSY"].includes(error?.code)) throw error;
-        await sleep(50);
-      }
-    }
+    await retryTransientRename(temporary, lockPath);
   } finally {
     await rm(temporary, { force: true }).catch(() => {});
   }
@@ -63,7 +69,7 @@ export async function writeLockAtomic(lockPath, lock) {
 export async function archiveLock(lockPath) {
   const archived = `${lockPath}.archive-${Date.now()}-${randomUUID()}`;
   try {
-    await rename(lockPath, archived);
+    await retryTransientRename(lockPath, archived);
     return archived;
   } catch (error) {
     if (error?.code === "ENOENT") return null;

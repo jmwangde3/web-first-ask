@@ -119,6 +119,7 @@ export async function humanClickAt(cdp, sessionId, x, y, {
   random = Math.random,
   curved = isHumanizeEnabled(),
   from,
+  recheckPoint = null,
 } = {}) {
   const hoverDelay = 40 + Math.floor(Math.max(0, Math.min(1, Number(random()) || 0)) * 61);
   const pressDelay = 80 + Math.floor(Math.max(0, Math.min(1, Number(random()) || 0)) * 61);
@@ -133,6 +134,20 @@ export async function humanClickAt(cdp, sessionId, x, y, {
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
   }
   await sleep(hoverDelay);
+  if (typeof recheckPoint === "function") {
+    try {
+      const fresh = await recheckPoint();
+      if (fresh && Number.isFinite(fresh.x) && Number.isFinite(fresh.y)) {
+        const dx = fresh.x - x;
+        const dy = fresh.y - y;
+        if (Math.hypot(dx, dy) > 4) {
+          x = fresh.x;
+          y = fresh.y;
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+        }
+      }
+    } catch {}
+  }
   await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, sessionId);
   await sleep(pressDelay);
   const driftX = curved ? Math.round((Math.max(0, Math.min(1, Number(random()) || 0)) - 0.5) * 200) / 100 : 0;
@@ -712,6 +727,11 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
     const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
     if (!el) return { kind: "none" };
     el.focus();
+    if (typeof document.activeElement !== "undefined" && document.activeElement !== el &&
+        !(typeof el.contains === "function" && el.contains(document.activeElement))) {
+      try { if (typeof el.click === "function") el.click(); } catch {}
+      el.focus();
+    }
     const kind = ("value" in el) ? "value" : "editable";
     let replacedChars = 0;
     if (kind === "editable") {
@@ -1163,6 +1183,9 @@ export async function submitTurn(cdp, sessionId, adapter, {
   if (adapter.sendSelector) {
     const startTime = now();
     let lastProbe = null;
+    let everSeen = false;
+    let lastSig = null;
+    let stateTransitions = 0;
 
     while (now() - startTime < sendButtonTimeoutMs) {
       const probeExpr = `(() => {
@@ -1197,6 +1220,12 @@ export async function submitTurn(cdp, sessionId, adapter, {
 
       const val = probeRes?.result?.value;
       lastProbe = val;
+      if (val) {
+        if (val.exists && val.visible) everSeen = true;
+        const sig = `${Boolean(val.exists)}:${Boolean(val.visible)}:${Boolean(val.disabled)}`;
+        if (lastSig !== null && sig !== lastSig) stateTransitions += 1;
+        lastSig = sig;
+      }
 
       if (val?.exists && val.visible && !val.disabled) {
         const clickExpr = `(() => {
@@ -1255,8 +1284,16 @@ export async function submitTurn(cdp, sessionId, adapter, {
         const outcome = clickRes.result?.value;
         if (outcome?.readyToClick === true && outcome?.rect) {
           const pt = pickHumanPoint(outcome.rect);
+          const curvedClick = isHumanizeEnabled();
+          const recheckPoint = curvedClick
+            ? async () => {
+                const reRes = await evaluateInWorld(cdp, sessionId, clickExpr, { returnByValue: true });
+                const reOut = reRes?.result?.value;
+                return reOut?.readyToClick === true && reOut?.rect ? pickHumanPoint(reOut.rect) : null;
+              }
+            : null;
           try {
-            await humanClickAt(cdp, sessionId, pt.x, pt.y, { sleep });
+            await humanClickAt(cdp, sessionId, pt.x, pt.y, { sleep, curved: curvedClick, recheckPoint });
           } catch (cause) {
             const err = new WfaError("SEND_UNCONFIRMED", "CDP mouse click outcome unknown; automatic retry forbidden");
             err.cause = cause;
@@ -1286,13 +1323,21 @@ export async function submitTurn(cdp, sessionId, adapter, {
       await sleep(pollIntervalMs);
     }
 
+    const diagnosis = stateTransitions > 0 ? "slow" : "stuck";
+    const sendDetails = { diagnosis, everSeen, stateTransitions, waitedMs: now() - startTime };
     if (!lastProbe?.exists || !lastProbe.visible) {
-      throw new WfaError("SEND_BUTTON_MISSING", `Send button not found or not visible for ${adapter.id}`);
+      const err = new WfaError("SEND_BUTTON_MISSING", `Send button not found or not visible for ${adapter.id} (${diagnosis})`);
+      err.details = sendDetails;
+      throw err;
     }
     if (lastProbe?.disabled) {
-      throw new WfaError("SEND_BUTTON_DISABLED", `Send button remained disabled after prompt input for ${adapter.id}`);
+      const err = new WfaError("SEND_BUTTON_DISABLED", `Send button remained disabled after prompt input for ${adapter.id} (${diagnosis})`);
+      err.details = sendDetails;
+      throw err;
     }
-    throw new WfaError("SEND_BUTTON_MISSING", `Send button could not be clicked for ${adapter.id}`);
+    const err = new WfaError("SEND_BUTTON_MISSING", `Send button could not be clicked for ${adapter.id} (${diagnosis})`);
+    err.details = sendDetails;
+    throw err;
   }
 
   // Fallback path ONLY for adapters lacking sendSelector

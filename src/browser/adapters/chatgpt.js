@@ -43,20 +43,25 @@ export function buildUploadJs() {
   const deadline = Date.now() + 4000;
   let input = null;
   while (Date.now() < deadline) {
-    input = document.querySelector(${JSON.stringify(fileInputSelector)});
-    if (input) break;
+    const candidate = document.querySelector(${JSON.stringify(fileInputSelector)});
+    if (candidate) {
+      input = candidate;
+      if (!candidate.disabled) break;
+    }
     await sleep(100);
   }
   if (!input) {
     return { success: false, triggered, reason: "file_input_not_found" };
   }
   return {
-    success: true,
+    success: !input.disabled,
+    ...(input.disabled ? { reason: "file_input_disabled" } : {}),
     triggered,
     inputDesc: {
       ariaLabel: input.getAttribute("aria-label"),
       accept: input.getAttribute("accept"),
       multiple: Boolean(input.multiple),
+      disabled: Boolean(input.disabled),
       id: input.id || null,
       inForm: Boolean(typeof input.closest === "function" && input.closest("form")),
     },
@@ -74,7 +79,19 @@ export function buildAttachmentVerifyJs(fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
   return `(() => {
   const bases = ${JSON.stringify(bases)};
-  const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
+  const isChipVisible = (el) => {
+    if (!el) return false;
+    if (el.isConnected === false) return false;
+    try {
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+      }
+    } catch (e) {}
+    const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    return !r || (r.width > 0 && r.height > 0);
+  };
+  const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})].filter(isChipVisible);
   const dedupRe = new RegExp(${JSON.stringify("\\s*\\(\\d+\\)(?=\\.[^.\\s/\\\\]+$|$)")}, "g");
   const stripDedup = (str) => String(str || "")
     .split(String.fromCharCode(10))
@@ -192,6 +209,9 @@ export function buildReadStateJs() {
   let userTurns = userHs.length;
   if (userTurns === 0) {
     userTurns = document.querySelectorAll('article[data-message-author-role="user"]').length;
+  }
+  if (userTurns === 0) {
+    userTurns = document.querySelectorAll('div[class*="user-message"]').length;
   }
 
   const assistantHs = allH4.filter((h) => {
@@ -529,18 +549,21 @@ export function buildDeleteConversationJs(targetUrl, {
         return t === "删除" || t === "Delete" || t === "删除聊天" || t === "Delete chat";
       }) || null;
     };
-    triggerMenu(menuBtn, false);
     let menuRetried = false;
-    let deleteItem = await waitFor(findDeleteItem, Math.min(cfg.menuRetryMs, cfg.menuWaitMs), cfg.pollIntervalMs);
-    if (!deleteItem && cfg.menuWaitMs > cfg.menuRetryMs) {
-      menuRetried = true;
-      triggerMenu(menuBtn, true);
-      deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
+    let deleteItem = findDeleteItem();
+    if (!deleteItem) {
+      triggerMenu(menuBtn, false);
+      deleteItem = await waitFor(findDeleteItem, Math.min(cfg.menuRetryMs, cfg.menuWaitMs), cfg.pollIntervalMs);
+      if (!deleteItem && cfg.menuWaitMs > cfg.menuRetryMs) {
+        menuRetried = true;
+        triggerMenu(menuBtn, true);
+        deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
+      }
     }
     if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found", scrolledSteps, menuRetried };
     deleteItem.click();
     const confirmBtn = await waitFor(() => {
-      const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"]')].filter((d) => {
+      const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [aria-modal="true"]')].filter((d) => {
         if (!isVisible(d)) return false;
         const cls = typeof d.className === "string" ? d.className : "";
         if (cls.indexOf("quick-chat") !== -1 || cls.indexOf("floatingSurface") !== -1) return false;
