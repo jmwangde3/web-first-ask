@@ -501,10 +501,22 @@ async function readZipEntry(filePath, wantedName) {
 
 async function bundleHead(filePath, runGit, cwd) {
   const out = await runGit(cwd, "bundle", "list-heads", filePath);
+  const refs = [];
   for (const line of String(out).split("\n")) {
     const [sha, ref] = line.trim().split(/\s+/);
-    if (ref === "HEAD" && SHA40_RE.test(sha ?? "")) return sha.toLowerCase();
+    if (!SHA40_RE.test(sha ?? "")) continue;
+    if (ref === "HEAD") return sha.toLowerCase();
+    refs.push(sha.toLowerCase());
   }
+  // Round 51 (D14): delivery bundles are created with
+  // `git bundle create <file> <tag>` and carry a single tag ref and NO
+  // HEAD ref, so a HEAD-only match returns null and the freshness check
+  // silently skips. A single ref is unambiguous — it IS the packaged
+  // commit — so use it. Multiple refs with no HEAD are ambiguous: picking
+  // one would silently guess the baseline, so the HEAD stays
+  // undeterminable and the turn proceeds exactly as before (the round-49
+  // undeterminable rule).
+  if (refs.length === 1) return refs[0];
   return null;
 }
 
