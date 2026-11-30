@@ -322,7 +322,7 @@ Browser modes:
 
 | Mode | What it does | Notes |
 |---|---|---|
-| `background` (default) | Headful Chrome positioned off-screen (`-2000,-2000`) | Renders like a real window, never steals the foreground |
+| `background` (default) | Headful Chrome at an on-screen position (x 60–140, y 40–100, jittered), sunk once to the bottom of the window stack | Renders like a real window, never steals the foreground |
 | `visible` | Headful Chrome at `100,100` | For `wfa cdp login` and for watching a run |
 | `headless` | `--headless=new` | Kept for experiments; Cloudflare currently blocks it, see below |
 

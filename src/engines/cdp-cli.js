@@ -253,6 +253,11 @@ Options:
                              baseline is intentional. Without --code-task
                              nothing is bundled or uploaded.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
+                             Round 61 (D17): background starts Chrome on-screen (x 60-140,
+                             y 40-100, jittered) and sinks it once to the bottom of the
+                             window stack instead of parking it off-screen; the
+                             AutomationControlled flag is removed and the debug port is
+                             fixed (9222 upward, never 0).
   --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
                              non-Gemini providers and for fan-out runs.

@@ -46,6 +46,39 @@ Fix round 59 (2026-12-01 — provider-restriction rule, F14):
 - Skill (`skills/web-first/SKILL.md`) and CLI help (`wfa cdp --help`,
   `wfa broker --help`) updated for the above.
 
+Fix round 61 (2026-12-01 — Gemini account-restriction incident mitigations, D17):
+
+- The AutomationControlled flag is removed; Chrome launches on a fixed debug
+  port (9222 upward, next free fixed port on collision, never port 0 — port 0
+  itself makes native `navigator.webdriver` true). No stealth plugins, JS
+  webdriver patches, or patched drivers were added to compensate.
+- Background/headful Chrome no longer parks off-screen at `-2000,-2000` (the
+  position was itself a fingerprint): it starts on-screen (x 60–140, y 40–100,
+  jittered) and, in background mode only, is sunk once to the bottom of the
+  window stack (Windows `SetWindowPos` HWND_BOTTOM + focus restore to the
+  pre-launch foreground window). A failed sink logs and continues visible,
+  never back to `-2000`. `Target.activateTarget` is kept and does not raise
+  the window (live-verified on Windows 2026-12-01).
+- Trusted clicks (`Input.dispatchMouseEvent`, `isTrusted: true`) for the Gemini
+  mode switch and the attach/upload trigger buttons; `.click()` stays as the
+  last-resort fallback with diagnostics (`modeClickMechanism` /
+  `uploadClickMechanism` in turn evidence).
+- Per-provider serialization enforced: broker scheduler defaults 4/8 → 1/2
+  (one in-flight turn per provider, at most two across providers — the repo
+  AGENTS.md phase-one rule), plus a per-provider in-flight slot in
+  `runCdpTurn` that fails fast with `PROVIDER_TURN_IN_FLIGHT`.
+- Fail closed after a provider-UI failure (`gemini_mode_failed`,
+  `attach_upload_failed`): the fan-out repo fallback is suppressed and the
+  broker fail-closes the provider (`provider_fail_closed` in `/status`,
+  cleared by restarting the broker), failing queued same-provider turns
+  instead of starting them. Other providers are unaffected.
+- Anti-throttling flags are unchanged (round 14 proved removing them breaks
+  background submits).
+- Requirements, backlog (new D17 incident record), Skill, CLI help, and README
+  updated in the same round. No Gemini live verification of any kind until the
+  account is clearly recovered (standing no-probing rule); rounds 57+59 are
+  verified together with round 61 in round 62.
+
 Fix round 57 (2026-12-01 — f1-f4 test hang + ENOTEMPTY race, ChatGPT EN UI
 selectors):
 

@@ -1125,6 +1125,20 @@ off-screen (`--window-position=-2000,-2000`), but whether Chrome raises/focuses 
 window on tab activation was not verified on Windows — if the live run shows focus
 theft, that needs a window-layer follow-up.
 
+**Status (2026-12-01, round 61 / D17): ANSWERED for one configuration, by a live
+Windows test run by the user (temp Chrome, no external sites, no repo changes).**
+Fixed port 23498, no `--enable-automation`, no AutomationControlled flag:
+`navigator.webdriver: false`; screenX/screenY 100/80; `SetWindowPos` HWND_BOTTOM sink
+kept `fgBefore === fgAfterSink`; two `Target.activateTarget` switches (T2→T1→T2)
+stole focus: false, Chrome raised above fg: false. **`Target.activateTarget` does
+NOT raise/focus the window on Windows for this configuration.** Round 61 also
+changed the premise the question was asked under: the window is no longer parked
+at `-2000,-2000` — it starts on-screen (x 60–140, y 40–100, jittered) and is sunk
+once in background mode only (`src/browser/launch.js`, `src/browser/proc.js`).
+Caveat: `visibilityState` stayed `"hidden"` for the sunk/occluded window with
+`hasFocus: true` — the window fix removes only the coordinate fingerprint, not
+the hidden-tab-interacts pattern (D17 exposure ②).
+
 **Symptom.** A background tab can be throttled or frozen by Chrome, so a read hangs or returns stale state
 until the tab is activated.
 
@@ -1313,6 +1327,30 @@ Filed on `muse` @ `c8bd560` (round-52 live verification). **Status: fixed in cod
 
 **Code fact (2026-11-30).** `ensureBrokerRecord` (`src/broker/client.js`) swallows a `BROKER_LOCKED` rejection from `spawnBroker()` and falls through to the record poll loop, which then throws bare `BROKER_TIMEOUT` at the deadline — the lock cause is discarded. W6's `diagnoseBrokerUnreachable` covers submission state (`submissionState`/`safeToResend`), not the spawn lock conflict, and the `ensureBroker` wrapper only attaches a diagnosis for `BROKER_TIMEOUT` with a known turnId — the ask flow passes no turnId at ensure time, so nothing else surfaces the cause.
 
+### D17 — Gemini account restriction, second occurrence: automation fingerprints + same-second bursts + retry-after-failure (P1, 2026-12-01)
+
+Filed 2026-12-01 (user: "这是个超级严重的问题,google短短几天触发两次封号级别的风控,这个不解决wfa这个项目以后都不用做了" — two ban-level risk controls in days; existential for wfa). **Status: mitigations fixed in code in round 61, awaiting Windows live verification (round 62). No Gemini live items of any kind until the account is clearly recovered — standing no-probing rule (user instruction 2026-12-01 01:06 JST).**
+
+**Timeline (JST).** 2026-11-26 14:37 first Google `/sorry`; 22:11 first restriction page; 11-27 recovered (neon control C3/C4 `completed`). 11-28: 50 Gemini turns, max same-second concurrency 1, all fine. 11-30 14:06–14:12: 11 Task turns (4 in 13 s, 4 more in 6 s); 16:04–16:05: 6 Task turns, 4 at the same millisecond window (16:05:32.405/.405/.416/.429); 20:07–21:00: 16 Task turns, 2× `gemini_mode_failed` + 1× `ATTACH_UPLOAD_FAILED`, batch continued after each; 21:00:17 last successful turn; 22:06:45 restriction page (`editor_not_found`). 11-30 total: 46 Gemini turns (45 Task + 1 Chat), same-second peak 4 — the only day in three with same-second concurrency. Still restricted as of 2026-12-01 01:00. Restriction page `https://myaccount.google.com/restrictions/280`, category "试图绕过或规避滥用行为防范措施/安全过滤器，或者试图违反 Google 政策". Full agent-written report: `GEMINI-RESTRICTION-INCIDENT-REPORT-2026-12-01.md` (agent-written, not the user's opinion).
+
+**Corresponding behaviors (code facts).** (1) `--disable-blink-features=AutomationControlled` (`src/browser/launch.js`); (2) CDP automation + `--remote-debugging-port=0` (`launch.js:60`) — port 0 itself makes native `navigator.webdriver` true (Blink/MDN); (3) four anti-throttling flags (`launch.js:71-87`); (4) same-second bursts: broker scheduler defaults 4 per provider / 8 total (`src/broker/queue.js`) contradicting the repo AGENTS.md phase-one rule (1 per provider, max 2 across providers), and the turn lock is per conversation (anonymous/new conversations get a unique key) so it never excludes two NEW conversations on the same provider; (5) retry/continue after `gemini_mode_failed` / `ATTACH_UPLOAD_FAILED` — the fan-out retry set, the repo fallback, and the broker drain all continued the batch after a provider-UI failure.
+
+**Exclusions.** NOT sheer volume, NOT quota, NOT attachments/code-task, NOT a single session/network issue (an independent Chrome was still restricted).
+
+**Flag decisions (user, 2026-12-01).** Anti-throttling flags KEEP — round 14 proved removing them breaks background submits. AutomationControlled flag: REMOVE + fixed port (option ③), decided after online research (`research_notes/automation-controlled-flag-20261130-1641/report.md`: the flag does exactly one measurable thing — stops Blink setting `navigator.webdriver` to `true`; no public evidence Google or Cloudflare fingerprint the flag itself) and RESONEO verification (Oct 2026 BotGuard 2×2, Chrome 153, same machine/IP, 2 trials/cell: outcomes follow the NATIVE `navigator.webdriver` value, the flag itself doesn't distinguish; report hedges, 2 trials/cell, not generalizable) and the live Windows test below. RESONEO is Search BotGuard — the direct link to the Gemini account restriction is inference, not proof. No new stealth: no stealth plugins, JS webdriver patches, or patched drivers to compensate.
+
+**Round-61 mitigations (code, `tests/r61-incident-mitigations.test.js` 21/21).** (1) Flag removed; fixed debug port from 9222 upward with collision fallback to the next free fixed port, NEVER port 0 (`INVALID_DEBUG_PORT` on 0/invalid, `PORT_EXHAUSTED` when none free; `WFA_DEBUG_PORT` overrides the base). (2) Background/headful window starts on-screen with jitter (x 60–140, y 40–100); one-time platform sink in background mode only (Windows `SetWindowPos` HWND_BOTTOM + focus restore to the pre-launch foreground window via `src/browser/proc.js`; macOS osascript is secondary); sink failure logs and continues visible, NEVER silently back to `-2000`. `Target.activateTarget` kept; `Page.bringToFront` never called. (3) Trusted clicks (`Input.dispatchMouseEvent`, `isTrusted: true`) for the Gemini mode switch and the attach/upload trigger buttons (`buildTaskModeRectJs` / `buildUploadRectJs` probes; `skipTriggerClick` so the in-page JS never clicks the trigger a second time and toggles the menu closed); `.click()` kept as last-resort fallback WITH diagnostics (`modeClickMechanism` / `uploadClickMechanism` in evidence: `trusted` | `js-fallback` | `trusted_then_js_fallback` | `already` | `none`). (4) Per-provider serialization: scheduler defaults 4/8 → 1/2 (`src/broker/queue.js`, the AGENTS.md phase-one rule, matching the fan-out's `FANOUT_MAX_PER_PROVIDER = 1` / `FANOUT_MAX_TOTAL = 2`); a per-provider in-flight slot in `runCdpTurn` (same bakery lock, fixed conversation id `__wfa_provider_slot__`, 2000 ms fail-fast timeout → `PROVIDER_TURN_IN_FLIGHT`, same throw contract as `CONCURRENT_TURN_BUSY`). (5) Fail closed after a provider-UI failure (`FAIL_CLOSED_REASONS`: `gemini_mode_failed`, `attach_upload_failed`): the fan-out repo fallback is suppressed (`repoFallback.action: "none"`), the broker marks the provider fail-closed (`provider_fail_closed` in `/status`, per-process flag cleared by restart) and fails queued same-provider turns with `provider_fail_closed`; turns submitted later for that provider are failed at POST time instead of queueing. Other providers are unaffected. (6) Anti-throttling flags unchanged. (7) Docs/skill/help synced in the same round.
+
+**Three exposures from the RESONEO verification (all code-true).** ① Window parked at (-2000,-2000) in default background mode; Screen API is in BotGuard's fingerprint surface → fixed by (2) above. ② Hidden-tab-interacts pattern: `visibilityState` stays `"hidden"` for the sunk/occluded window while the turn interacts — NOT fixed by round 61 (the window fix removes only the coordinate fingerprint). ③ Cross-visit localStorage history module (July 2026, 10.5% then ~1%) + Welford stats confirmed in RESONEO, but the "20 visits / 32 counters" numbers are unverified, and all of this is Search BotGuard. Also verified in the same pass: `Runtime.enable` is truly never sent in production (only tests assert it); the isolated world covers only the probe path (`evaluatePage`), most `Runtime.evaluate` calls are main-world — the classic leak is dead since V8 M137, so the claim was overstated but the conclusion roughly right.
+
+**Live Windows test (user, 2026-12-01, temp Chrome, no external sites, no repo changes).** Fixed port 23498, NO `--enable-automation`, NO AutomationControlled flag → `navigator.webdriver: false`; screenX/screenY 100/80 (position flag honored); `SetWindowPos` HWND_BOTTOM sink kept `fgBefore === fgAfterSink`; two `Target.activateTarget` switches (T2→T1→T2) stole focus: false, Chrome raised above fg: false. **D8 ANSWERED for this configuration** (see the D8 status line). Caveat: `visibilityState` stayed `"hidden"` (sunk/occluded window) with `hasFocus: true`.
+
+**Window-position follow-up (user decision 2026-12-01 02:44 JST: "这轮先做完，下轮再改").** Round 61 ships per-launch jitter (x 60–140, y 40–100); the NEXT fix round (round 63) changes it to pick-once-keep-fixed per profile/machine (persist the chosen position, or derive it deterministically from the profile path hash) — a real user's window position is stable, per-launch jitter is the opposite; the fix keeps cross-machine diversity without cross-visit variance.
+
+**Skip notes.** Round-58 verification SKIPPED (user 2026-12-01 01:20 JST: "所以现在这轮不用验等下一轮一起是吧"). Round-60 verification SKIPPED (user ~01:36 JST: "这轮也先不验了,先处理这个问题"). Rounds 57+59 are verified together with round 61 in round 62.
+
+**No-probing rule (standing).** NO Gemini probing of any kind until clearly recovered (user instruction 2026-12-01 01:06 JST). D3-Gemini, F1, all Gemini live items are open/blocked — neither pass nor fail. ChatGPT/Claude unaffected. No appeal filed, the restriction page "采取行动" not clicked, no bypass or account-switch attempted. The structural escape (official APIs, esp. Gemini API/CLI) is a separate decision outside round 61.
+
 ---
 
 ## Planned work
@@ -1461,6 +1499,19 @@ cooldown are configurable (`resolvePaceConfig`, `resolveStaggerConfig`,
 config is threaded: `pace` in `DEFAULT_CONFIG`, validated in `loadConfig`, loaded by
 the broker starter and passed to `runCdpTurn` via `deps.config`
 (`src/engines/cdp-engine.js`). `WFA_NO_PACE=1` still disables pacing.
+
+**Round 61 (2026-12-01, D17): serialization is now enforced, not just paced.**
+The broker scheduler defaults were 4 per provider / 8 total, which is what let 4
+Gemini Task sessions start in the same second on 2026-11-30 — directly contradicting
+the repo AGENTS.md phase-one rule. Defaults are now 1 per provider / 2 total
+(`src/broker/queue.js`, matching the fan-out's `FANOUT_MAX_PER_PROVIDER = 1` /
+`FANOUT_MAX_TOTAL = 2`); turns past the limit stay queued, never failed. On top
+of that, `runCdpTurn` holds a per-provider in-flight slot (same bakery lock, fixed
+conversation id `__wfa_provider_slot__`, 2000 ms fail-fast → `PROVIDER_TURN_IN_FLIGHT`)
+because the per-conversation turn lock never excludes two NEW conversations on the
+same provider. The 3–5 s new-session staggering (§二.3 of the requirements) is
+unchanged; the slot and the scheduler cap are additional enforcement of the same
+burst-density principle.
 
 Configurable delays between actions (1–2 s per action, 4–6 s per batch, randomised) to reduce the chance of
 rate limiting.
@@ -1638,6 +1689,27 @@ is expected to hit the restrictions redirect (the account has been restricted
 since 2026-11-30) and must fail fast with `provider_restricted` — a genuine
 live trigger, not a fabricated one; ChatGPT/Claude restrictions only if they
 occur naturally, never fabricated.
+
+**Round-61 extension (2026-12-01, D17): fail closed after a provider-UI failure,
+not just after a restriction signal.** A turn ending `gemini_mode_failed` or
+`attach_upload_failed` stopped before submit because the provider UI itself
+failed; starting another turn against the same provider would hammer the same
+broken UI. The fan-out repo fallback is now suppressed for these two reasons
+(`repoFallback.action: "none"`, reason `fail_closed_after_<reason>`), and the
+broker marks the provider fail-closed (`provider_fail_closed` in `/status`;
+per-process flag, cleared by restarting the broker) and fails queued
+same-provider turns with `provider_fail_closed` instead of starting them; turns
+submitted later for that provider are failed at POST time. Other providers are
+unaffected. The fail-closed set (`FAIL_CLOSED_REASONS`, `src/engines/cdp-engine.js`)
+is deliberately separate from `PROVIDER_RESTRICTION_REASONS` and from
+`FANOUT_RETRYABLE_REASONS` (`attach_upload_failed` stays retryable by manual
+retry — a deliberate user decision, not automatic batch continuation).
+
+**Round-60 note (2026-12-01): round-60 verification was SKIPPED by user decision
+("这轮也先不验了,先处理这个问题") — the Gemini fast-fail live item above is
+FORBIDDEN under the standing no-Gemini-probing rule (D17) and does not count as
+pass or fail. Restriction surfacing is re-verified in round 62 on a NON-Gemini
+provider only if it occurs naturally, never fabricated.**
 
 ---
 

@@ -32,6 +32,8 @@
 
 2. **高并发与锁可靠性**：至少支持 **4 个 Gemini + 4 个 ChatGPT** 同时运行、互不串台且各自稳定拿到结果；Windows 并发场景下的锁与状态写入必须严格排他、内容完整，不得因并发文件竞争偶发报错或损坏状态。启动时撞上实例锁冲突须如实报出 `BROKER_LOCKED`（提示过几秒重试），不得以 `BROKER_TIMEOUT` 掩盖（D16）。
 
+   *第 61 轮修正（D17，2026-12-01）：上述"4+4 同时运行"对**在途生成**不再成立。2026-11-30 同一秒内起了 4 个 Gemini Task 会话，几天内第二次触发 Google 账号级风控；broker 调度器默认 4/8 与仓库 AGENTS.md 一期规则（每 provider 最多 1 个在途生成，全局最多 2 个）直接冲突。现行规则：在途生成每 provider 最多 1 个、全局最多 2 个（broker 调度器默认值与 fan-out 上限一致）；超限的 turn 排队等待，不失败。不同会话仍可并行排队，同会话严格串行。*
+
 3. **同 provider 新会话错峰**：同一 provider 并发发起新会话时，必须强制随机间隔 **3–5 秒**，模拟真人操作节奏，避免同时触发风控。
 
 4. **代码仓库读取与改代码规则**：
@@ -52,7 +54,11 @@
 
 1. **原生 CDP 驱动与低特征暴露**：使用 CDP 接口控制真实 Chrome（不用 Playwright 以规避 ChatGPT 风控）；保持贴近普通用户浏览器的最小化启动参数与协议调用，减少自动化暴露面。
 
+   *第 61 轮修正（D17，2026-12-01）：`--disable-blink-features=AutomationControlled` 已移除——固定调试端口下原生 `navigator.webdriver` 本来就是 `false`（RESONEO 2026-10 BotGuard 2×2：结果跟随原生 webdriver 值，flag 本身不构成区分；2026-12-01 Windows 真机验证：固定端口 23498、无 flag → webdriver false）。调试端口固定（默认 9222 起向上找空闲端口，冲突时换下一个固定端口，永不回落到端口 0——端口 0 本身就会让原生 webdriver 为 true）；端口 0 或非法端口启动即报错。不得以 stealth 插件、JS webdriver 补丁或改过驱动来补偿 flag 的移除。*
+
 2. **双模式与前台无干扰**：支持后台/无干扰模式（不得抢占前台焦点、不得干扰桌面工作或全屏游戏）与前台可见模式（便于调试或人工审阅/接管）。ChatGPT 永远是 headful-hidden（后台 = 有界面、最小化/移出屏幕、绝不抢占前台），不提供 ChatGPT headless——标准 headless 会被 Cloudflare 拦截；`--mode headless` 对 ChatGPT 自动降级为后台模式，并在结果里如实报告（`browser.modeRequested` / `modeDowngradeReason`）。Headless 只用于 Gemini。
+
+   *第 61 轮修正（D17，2026-12-01）：后台模式不再把窗口移到屏幕外。旧的 `--window-position=-2000,-2000` 本身就是一个指纹（`screenX/screenY === -2000`）；现在后台/headful 窗口以合法屏内坐标启动（x 60–140、y 40–100，带抖动），启动成功后仅在后台模式下一次性把窗口沉到底部（Windows `SetWindowPos` HWND_BOTTOM，并把焦点还给启动前的前台窗口；`Target.activateTarget` 不会把沉底窗口重新抬起，2026-12-01 Windows 真机已验证）。沉底失败只记日志、窗口保持可见继续跑，永不悄悄回落到 -2000。注意：沉底窗口的 `visibilityState` 仍为 `"hidden"`，这是预期现象，不是失败；本次修正只解决坐标指纹，不解决"隐藏标签页交互"本身。*
 
 3. **单 Chrome、单 Profile、多标签复用**：不同 provider 共用同一个 Chrome 窗口与同一套 Profile，不同会话使用独立标签页；避免频繁开关 Chrome，确认拿到结果前不随意关闭，需要人工干预时保留窗口；人工登录与二次验证过程不得被自动跳转打断。
 
@@ -69,6 +75,8 @@
    * 日常操作随机间隔 **1–2 秒**，批量操作随机间隔 **4–6 秒**，大批量连续操作需有批间长休眠，并对单 provider 的短时间窗口操作密度做平滑上限保护；
 
    * 关键交互尽量模拟真实用户操作而非明显脚本痕迹（逐字拟人打字可选开启、默认关闭；完整鼠标移动曲线默认开启）。
+
+   *第 61 轮修正（D17，2026-12-01）：关键点击优先用真实输入事件（`Input.dispatchMouseEvent`，`isTrusted: true`）——Gemini 模式切换与上传/附件触发按钮；`.click()` 保留为最后兜底，并记录实际走的路径（`modeClickMechanism` / `uploadClickMechanism`）。provider 界面本身失败（`gemini_mode_failed` / `attach_upload_failed`）后整批停手：不再启动同一 provider 的下一 turn（fan-out 的仓库回退不启动；broker 排队的同 provider turn 以 `provider_fail_closed` 失败；之后提交的同 provider turn 在提交时即失败），其他 provider 不受影响。*
 
 6. **中英文界面兼容**：ChatGPT 与 Gemini 的核心功能（收发、停止、读回答、上传附件、模式切换、登录识别、删除会话）需同时支持中文和英文网页界面。
 
