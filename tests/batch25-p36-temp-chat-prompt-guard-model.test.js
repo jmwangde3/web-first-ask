@@ -404,3 +404,58 @@ test("P38-2: tmp-prompts file is preserved if waitForTurn throws (e.g. hard time
   const parsed = JSON.parse(stdoutDone.output);
   assert.equal(parsed.promptConvertedToFile?.cleaned, true);
 });
+
+test("P39-1: gemini buildReadStateJs strips mat-icon/svg ligature text from activeModel", () => {
+  let iconRemoved = false;
+  const mockBtn = {
+    innerText: "4 Neon keyboard_arrow_down",
+    cloneNode: () => ({
+      querySelectorAll: (sel) => {
+        if (String(sel).includes("mat-icon")) {
+          return [{ remove() { iconRemoved = true; } }];
+        }
+        return [];
+      },
+      get innerText() {
+        return iconRemoved ? "4   Neon" : "4 Neon keyboard_arrow_down";
+      },
+    }),
+  };
+  const mockDoc = {
+    title: "Google Gemini",
+    querySelectorAll: () => [],
+    querySelector: (sel) => (String(sel).includes("bard-mode-menu-button") ? mockBtn : null),
+  };
+  const raw = vm.runInNewContext(geminiAdapter.buildReadStateJs(), {
+    document: mockDoc,
+    location: { href: "https://gemini.google.com/app" },
+    window: { innerWidth: 1280, innerHeight: 800 },
+  });
+  const parsed = JSON.parse(raw);
+  assert.equal(iconRemoved, true);
+  assert.equal(parsed.activeModel, "4 Neon");
+});
+
+test("P39-2: gemini buildReadStateJs sets stopVisible=true when model-thoughts[aria-busy=true] is present", () => {
+  const busyThoughts = {
+    getAttribute: (k) => (k === "aria-busy" ? "true" : null),
+    className: "",
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 200, height: 32 }),
+  };
+  const mockDoc = {
+    title: "Google Gemini",
+    querySelectorAll: (sel) => {
+      if (String(sel).includes('model-thoughts[aria-busy="true"]')) return [busyThoughts];
+      return [];
+    },
+    querySelector: () => null,
+  };
+  const raw = vm.runInNewContext(geminiAdapter.buildReadStateJs(), {
+    document: mockDoc,
+    location: { href: "https://gemini.google.com/app" },
+    window: { innerWidth: 1280, innerHeight: 800 },
+  });
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.stopVisible, true);
+});

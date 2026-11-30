@@ -364,6 +364,23 @@ export function buildReadStateJs() {
       stopVisible = !stopEl.disabled;
     }
   }
+  if (!stopVisible) {
+    const busyScope = last || document;
+    if (busyScope && typeof busyScope.querySelectorAll === "function") {
+      const busyEls = busyScope.querySelectorAll('model-thoughts[aria-busy="true"], .thinking-indicator, tool-call-card, .tool-call-status');
+      for (const b of busyEls) {
+        const isThoughtsBusy = typeof b.getAttribute === "function" && b.getAttribute("aria-busy") === "true";
+        const isThinkingClass = typeof b.className === "string" && /thinking-indicator/.test(b.className);
+        const hasSpinner = typeof b.querySelector === "function" && Boolean(b.querySelector('mat-progress-spinner, .spinner, [class*="spin"], [class*="pulse"]'));
+        if (!isThoughtsBusy && !isThinkingClass && !hasSpinner) continue;
+        const br = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect() : null;
+        if (!br || (br.width > 0 && br.height > 0)) {
+          stopVisible = true;
+          break;
+        }
+      }
+    }
+  }
 
   const title = document.title || "";
   const hasChallenge = Boolean(
@@ -424,7 +441,18 @@ export function buildReadStateJs() {
     signedOut,
     activeModel: (() => {
       const el = document.querySelector('[data-test-id="bard-mode-menu-button"], button[data-test-id*="model-picker"], [data-test-id="logo-pill-label-container"]');
-      const t = el ? String(el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") : "";
+      if (!el) return null;
+      let target = el;
+      if (typeof el.cloneNode === "function") {
+        const clone = el.cloneNode(true);
+        if (clone && typeof clone.querySelectorAll === "function") {
+          for (const icon of clone.querySelectorAll('mat-icon, svg, .mat-icon')) {
+            if (typeof icon.remove === "function") icon.remove();
+          }
+        }
+        target = clone;
+      }
+      const t = String(target.innerText || target.textContent || "").trim().replace(/\\s+/g, " ");
       return t || null;
     })(),
     pageError,
