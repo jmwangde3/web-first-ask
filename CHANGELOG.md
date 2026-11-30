@@ -26,6 +26,27 @@ fast-fail, lock-cause surfacing, debug-log locking, Skill/help sync):
 - Skill (`skills/web-first/SKILL.md`) and CLI help (`wfa --help`,
   `wfa cdp --help`, `wfa broker --help`) updated for the above.
 
+Fix round 57 (2026-12-01 — f1-f4 test hang + ENOTEMPTY race, ChatGPT EN UI
+selectors):
+
+- Test teardown order: `tests/broker-turn-fields-f1-f4.test.js` removed the
+  temp home before closing the broker, so in-flight turn persistence could
+  recreate `turns/records/*.json` mid-`rm` (ENOTEMPTY on Windows) and the
+  thrown `rm` skipped `server.close()` — node:test runs `t.after` hooks in
+  registration order and a throwing hook skips the rest — stranding the
+  listening server so the test child never exited and the standard
+  full-suite command hung. One after-hook now closes every server first
+  (close() waits for in-flight persistence) and only then removes the home.
+- ChatGPT EN UI selectors (live literals, round-56 capture): the attach
+  trigger is `Add files and more` (the old `Add files` candidate never
+  matched); the general file input is `Attach files` (empty accept) — the
+  other three EN inputs are photo/video-only and are never the attach
+  target. No other English literal guessed; the EN attach-menu item texts
+  were not captured and the menu fallback is unchanged.
+- No Skill/help/requirements change: the Skill (44 lines) and the CLI help
+  contain no selector or test-command text, and `docs/requirements.md`
+  describes neither the teardown nor the selectors.
+
 Fix round (branch acceptance REPORT-7b9e1ceb.md, 2026-11-26 — all code-done,
 awaiting Windows re-verification):
 
