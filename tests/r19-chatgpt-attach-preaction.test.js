@@ -114,7 +114,8 @@ function chatgptFileInput({ disabled = true } = {}) {
 
 test("R19 chatgpt buildUploadJs contract: trigger selector + pre-action script", () => {
   assert.ok(chatgptAdapter.uploadTriggerSelector.includes('button[aria-label="添加文件等内容"]'));
-  assert.ok(chatgptAdapter.uploadTriggerSelector.includes('button[aria-label="Add files"]'));
+  assert.ok(chatgptAdapter.uploadTriggerSelector.includes('button[aria-label="Add files and more"]'));
+  assert.ok(!chatgptAdapter.uploadTriggerSelector.includes('button[aria-label="Add files"]'));
   const js = chatgptAdapter.buildUploadJs();
   assert.equal(typeof js, "string");
   assert.ok(js.includes("添加文件等内容"));

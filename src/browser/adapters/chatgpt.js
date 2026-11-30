@@ -20,11 +20,18 @@ export const turnChallengeTitlePattern = /please wait|just a moment|checking you
 // React 不监听这个静态 input，直到用户点击附件触发器激活上传 UI。
 // 因此 attach 前必须先执行 buildUploadJs 前置动作：点触发器，等 input
 // 变可用；仍禁用时再点菜单里的「附加文件」项兜底。
-export const fileInputSelector = 'input[type="file"][aria-label="附加文件"]';
+// R57 — 英文 file input（第 56 轮真机，--lang=en-US，2026-12-01）：页面有
+// 4 个 file input，只有 "Attach files" 的 accept 为空（通用入口）；其余
+// 3 个是图片/视频专用（Take a photo image/*、Attach photos or videos
+// image/*,video/*、Attach photos image/*），绝不能作为通用附件入口。
+// 中文候选「附加文件」不变；英文候选只取 "Attach files"，不猜其他字面量。
+export const fileInputSelector = 'input[type="file"][aria-label="附加文件"], input[type="file"][aria-label="Attach files"]';
 // 附件触发器（R19 item 1）：中文 aria-label「添加文件等内容」由第 18 轮
-// 真机 DOM 探针确认；英文 "Add files" 未在真机核实，仅作候选——若错了，
-// 找不到触发器时回退到静态 input（trigger_not_found），不破坏其他 UI 形态。
-export const uploadTriggerSelector = 'button[aria-label="添加文件等内容"], button[aria-label="Add files"]';
+// 真机 DOM 探针确认；英文候选 R57 修正：旧 "Add files" 从未在真机核实且
+// 不匹配——第 56 轮真机（--lang=en-US，2026-12-01）实测触发器是
+// aria-label="Add files and more"。若找不到触发器，回退到静态 input
+// （trigger_not_found），不破坏其他 UI 形态。
+export const uploadTriggerSelector = 'button[aria-label="添加文件等内容"], button[aria-label="Add files and more"]';
 export function buildUploadJs() {
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

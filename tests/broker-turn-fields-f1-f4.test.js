@@ -12,6 +12,34 @@ import * as resultStore from "../src/broker/result-store.js";
 const tempHome = () => mkdtemp(path.join(os.tmpdir(), "wfa-broker-f1-f4-"));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// R57/item 1+2 — teardown order is load-bearing. node:test runs t.after
+// hooks in REGISTRATION order, and a throwing hook SKIPS every hook
+// registered after it (verified 2026-12-01 with a probe file: a hook that
+// throws leaves the later hooks unrun). The old shape registered rm(home)
+// BEFORE server.close(), so the home was deleted while the broker was
+// still alive: runTurn's persistTurnSnapshot/persistTurnResult land AFTER
+// finish() sets state=completed in memory, so a record could be
+// re-created mid-rm — ENOTEMPTY on Windows (round-56 live, 2 fails) —
+// and the thrown rm then skipped server.close(), stranding the listening
+// server so the test child process never exited (round-56 live: the
+// standard full-suite command hung 13m05s with all 8 items printed).
+// close() waits for in-flight persistence (round 5), so closing first
+// removes the race; a single after-hook closes every registered server
+// and only then removes the home, so the order is structural, not
+// positional. A close failure still propagates (the test fails honestly)
+// but the finally still removes the home.
+function trackBrokerHome(t, home) {
+  const servers = [];
+  t.after(async () => {
+    try {
+      for (const server of servers) await server.close();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+  return { addServer: (server) => servers.push(server) };
+}
+
 async function eventually(fn, limitMs = 5000) {
   // R44/item 3: a transient fetch failure inside the poll (e.g. the 5 s
   // AbortSignal.timeout in broker/client.js request() surfacing as
@@ -46,7 +74,7 @@ test("F1+F4: POST /turns with geminiMode task + downloadDir reaches the runner a
   const home = await tempHome();
   const downloadDir = path.join(home, "f4-dl");
   const seen = [];
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const teardown = trackBrokerHome(t, home);
 
   const server = await startBroker({
     home,
@@ -64,7 +92,7 @@ test("F1+F4: POST /turns with geminiMode task + downloadDir reaches the runner a
       cancel() {},
     },
   });
-  t.after(async () => { await server.close(); });
+  teardown.addServer(server);
 
   const record = await discoverBroker(home);
   const created = await remoteCreateTurn(record, {
@@ -101,7 +129,7 @@ test("F1+F4: POST /turns with geminiMode task + downloadDir reaches the runner a
     mode: "tray",
     runner: { run: async () => { secondRuns++; return { status: "completed", text: "must not re-run" }; }, cancel() {} },
   });
-  t.after(async () => { await server2.close(); });
+  teardown.addServer(server2);
   const record2 = await discoverBroker(home);
   const restored = await getTurn(record2, turnId);
   assert.equal(restored.status, 200);
@@ -114,7 +142,7 @@ test("F1+F4: POST /turns with geminiMode task + downloadDir reaches the runner a
 test("F1+F4: POST /turns without geminiMode/downloadDir keeps the old defaults", async t => {
   const home = await tempHome();
   const seen = [];
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const teardown = trackBrokerHome(t, home);
 
   const server = await startBroker({
     home,
@@ -127,7 +155,7 @@ test("F1+F4: POST /turns without geminiMode/downloadDir keeps the old defaults",
       cancel() {},
     },
   });
-  t.after(async () => { await server.close(); });
+  teardown.addServer(server);
 
   const record = await discoverBroker(home);
   const created = await remoteCreateTurn(record, {
@@ -152,7 +180,7 @@ test("F1+F4: POST /turns without geminiMode/downloadDir keeps the old defaults",
 test("F1+F4: POST /turns rejects invalid geminiMode/downloadDir instead of dropping them", async t => {
   const home = await tempHome();
   let runs = 0;
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const teardown = trackBrokerHome(t, home);
 
   const server = await startBroker({
     home,
@@ -162,7 +190,7 @@ test("F1+F4: POST /turns rejects invalid geminiMode/downloadDir instead of dropp
       cancel() {},
     },
   });
-  t.after(async () => { await server.close(); });
+  teardown.addServer(server);
 
   const record = await discoverBroker(home);
   const badMode = await remoteCreateTurn(record, {
@@ -182,7 +210,7 @@ test("F1+F4: POST /turns rejects invalid geminiMode/downloadDir instead of dropp
 test("F1+F4: request fingerprint covers geminiMode/downloadDir (same payload replays, changed mode conflicts)", async t => {
   const home = await tempHome();
   let runs = 0;
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const teardown = trackBrokerHome(t, home);
 
   const server = await startBroker({
     home,
@@ -192,7 +220,7 @@ test("F1+F4: request fingerprint covers geminiMode/downloadDir (same payload rep
       cancel() {},
     },
   });
-  t.after(async () => { await server.close(); });
+  teardown.addServer(server);
 
   const record = await discoverBroker(home);
   const payload = {
@@ -286,7 +314,7 @@ test("broker close waits for in-flight result persistence (slow store)", async t
   // injection as the preserved repro (r4-flake-repro.mjs): 300 ms on
   // recordTurn/recordResult in server1 only.
   const home = await tempHome();
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const teardown = trackBrokerHome(t, home);
 
   const slowTurnStore = {
     ...turnStore,
@@ -306,7 +334,7 @@ test("broker close waits for in-flight result persistence (slow store)", async t
     },
     deps: { turnStore: slowTurnStore, resultStore: slowResultStore },
   });
-  t.after(async () => { await server.close(); });
+  teardown.addServer(server);
 
   const record = await discoverBroker(home);
   const created = await remoteCreateTurn(record, {
@@ -337,7 +365,7 @@ test("broker close waits for in-flight result persistence (slow store)", async t
     mode: "tray",
     runner: { run: async () => { secondRuns++; return { status: "completed", text: "must not re-run" }; }, cancel() {} },
   });
-  t.after(async () => { await server2.close(); });
+  teardown.addServer(server2);
   const record2 = await discoverBroker(home);
   const restored = await getTurn(record2, turnId);
   assert.equal(restored.status, 200);
