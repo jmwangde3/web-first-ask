@@ -25,12 +25,68 @@ export const sendSelector = [
   'button[aria-label="傳送"]',
 ].join(", ");
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证|sign in|log in|登录/i;
-export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
+export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|unusual activity|cloudflare|review service restriction|service usage limit|account restricted|请稍候|正在确认您是真人|人机验证|查看服务使用限制|异常流量|异常活动|账号受限/i;
 
 // 批次 D 附件上传契约：Gemini 需点击 trigger 展开菜单，并点击 menuitem 后由 DOM 插入 input
 // F1（2026-11-26 真机 T4 采证）：Composer 下方 Chat/Task 分段控件
 export const taskModeRowSelector = 'gem-segmented-button-row[role="group"]';
 export const taskModeButtonSelector = 'gem-segmented-button-row button.gem-segmented-button-action';
+
+export const tempChatButtonSelector = [
+  'button[aria-label*="Temporary chat" i]',
+  'button[aria-label*="临时对话"]',
+  'button[aria-label*="臨時對話"]',
+  'button[data-test-id*="temp-chat"]',
+  'button[data-test-id*="temporary-chat"]',
+].join(", ");
+
+export function buildLocateTempChatButtonJs() {
+  return `(() => {
+  const btn = document.querySelector(${JSON.stringify(tempChatButtonSelector)});
+  if (!btn) return { found: false, active: false };
+  const active = btn.getAttribute("aria-pressed") === "true" || /temporary/i.test(String(location.href || ""));
+  const rect = typeof btn.getBoundingClientRect === "function" ? btn.getBoundingClientRect() : null;
+  const x = rect && rect.width > 0 && rect.height > 0 ? Math.round(rect.left + rect.width / 2) : null;
+  const y = rect && rect.width > 0 && rect.height > 0 ? Math.round(rect.top + rect.height / 2) : null;
+  return { found: true, active, x, y };
+})()`;
+}
+
+export function buildEnableTempChatJs() {
+  return `(() => {
+  const btn = document.querySelector(${JSON.stringify(tempChatButtonSelector)});
+  if (!btn) return { applied: false, reason: "temp_chat_button_not_found" };
+  const wasActive = btn.getAttribute("aria-pressed") === "true";
+  if (!wasActive && typeof btn.click === "function") btn.click();
+  return { applied: true, alreadyActive: wasActive };
+})()`;
+}
+
+export function buildLocateModeButtonJs(targetMode = "task") {
+  const normalized = String(targetMode || "task").toLowerCase();
+  const expectedLabel = normalized === "chat" ? "chat" : "task";
+  const expectedAliases = expectedLabel === "chat"
+    ? ["chat", "聊天", "对话", "對話"]
+    : ["task", "任务", "任務"];
+  return `(() => {
+  const aliases = ${JSON.stringify(expectedAliases)};
+  const buttons = [...document.querySelectorAll(${JSON.stringify(taskModeButtonSelector)})];
+  const btn = buttons.find((el) => {
+    const t = String((el && (el.innerText || el.textContent)) || "").trim().toLowerCase();
+    return aliases.includes(t);
+  });
+  if (!btn) {
+    return { found: false, active: false, mode: ${JSON.stringify(expectedLabel)}, reason: "mode_button_not_found" };
+  }
+  const active = typeof btn.getAttribute === "function" && btn.getAttribute("aria-pressed") === "true";
+  const rect = typeof btn.getBoundingClientRect === "function" ? btn.getBoundingClientRect() : null;
+  const x = rect && rect.width > 0 && rect.height > 0 ? Math.round(rect.left + rect.width / 2) : null;
+  const y = rect && rect.width > 0 && rect.height > 0 ? Math.round(rect.top + rect.height / 2) : null;
+  const editor = document.querySelector(${JSON.stringify(editorSelector)});
+  const placeholder = editor && typeof editor.getAttribute === "function" ? (editor.getAttribute("data-placeholder") || "") : "";
+  return { found: true, active, mode: ${JSON.stringify(expectedLabel)}, x, y, placeholder };
+})()`;
+}
 
 export function buildEnsureModeJs(targetMode = "task") {
   const normalized = String(targetMode || "task").toLowerCase();
@@ -341,7 +397,7 @@ export function buildReadStateJs() {
     if (!visible) continue;
     const txt = (el.innerText || el.textContent || "").trim();
     if (txt.length > 0) {
-      const isRateLimit = /limit|too many requests|rate limit|try again later|429|达到限制|请求过于频繁|请稍后重试|次数过多/i.test(txt);
+      const isRateLimit = /limit|usage limit|review service restriction|service usage limit|reached (?:your|the) limit|too many requests|rate limit|try again later|429|达到限制|使用限制|查看服务使用限制|配额|额度已用尽|上限|请求过于频繁|请稍后重试|次数过多/i.test(txt);
       const isInvalidated = /conversation not found|chat not found|context length|maximum context|对话不存在|上下文过长|会话已失效/i.test(txt);
       pageError = {
         reason: isInvalidated ? "conversation_invalidated" : (isRateLimit ? "provider_rate_limited" : "provider_error"),
@@ -366,6 +422,11 @@ export function buildReadStateJs() {
     loggedOut,
     signedIn,
     signedOut,
+    activeModel: (() => {
+      const el = document.querySelector('[data-test-id="bard-mode-menu-button"], button[data-test-id*="model-picker"], [data-test-id="logo-pill-label-container"]');
+      const t = el ? String(el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") : "";
+      return t || null;
+    })(),
     pageError,
   });
 })()`;

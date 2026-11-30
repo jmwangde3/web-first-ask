@@ -54,8 +54,13 @@ test("launch args subtraction: omits noisy automation flags while preserving bac
   ]) {
     assert.ok(!args.includes(forbidden), `must not include ${forbidden}`);
   }
-  assert.ok(args.includes("--window-position=-2000,-2000"), "background mode stays untouched");
-  assert.ok(args.includes("--disable-blink-features=AutomationControlled"));
+  const posArg = args.find((a) => a.startsWith("--window-position="));
+  assert.ok(posArg, "background mode sets window position");
+  const [px, py] = posArg.replace("--window-position=", "").split(",").map(Number);
+  assert.ok(px >= 0 && py >= 0, "background mode uses non-negative on-screen coordinates");
+  assert.ok(!args.includes("--disable-blink-features=AutomationControlled"), "background mode omits anti-detection switch");
+  const headlessArgs = buildChromeArgs({ userDataDir: "/tmp/p", mode: "headless" });
+  assert.ok(headlessArgs.includes("--disable-blink-features=AutomationControlled"), "headless mode keeps switch");
   assert.ok(args.includes("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
 });
 

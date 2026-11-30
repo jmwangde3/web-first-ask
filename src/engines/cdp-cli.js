@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getHomeDir } from "../paths.js";
 import { isDebugEnabled, appendDebugIssue } from "../debug-log.js";
@@ -21,7 +21,7 @@ export const CODE_TASK_VERIFY_DIRECTIVE =
   "\n\n[Verification requirement] Use the attached repository .zip (containing repo.bundle; unzip and `git clone repo.bundle repo`) to verify your patch: run `git apply --check` and full `npm test`, and report the exact pass/fail results before returning the final patch.";
 import { sleep as defaultSleep } from "../util.js";
 import { readBrokerRecord, isInstanceAlive } from "../broker/lifecycle.js";
-import { ensureBroker, createTurn, waitForTurn, waitForSubmission } from "../broker/client.js";
+import { discoverBroker, ensureBroker, createTurn, waitForTurn, waitForSubmission } from "../broker/client.js";
 import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse, extractFileBlocksToDir } from "./cdp-stage.js";
 import * as defaultResultStore from "../broker/result-store.js";
@@ -35,6 +35,9 @@ const DEFAULT_ADAPTERS = {
   claude: claudeAdapter,
 };
 
+import { clearRiskHalt, isRiskControlReason, readRiskHalt, writeRiskHalt } from "../browser/risk-halt.js";
+export { isRiskControlReason };
+
 const VALUE_FLAGS = new Set([
   "provider",
   "providers",
@@ -44,6 +47,8 @@ const VALUE_FLAGS = new Set([
   "prompt-file",
   "mode",
   "gemini-mode",
+  "expected-model",
+  "max-prompt-bytes",
   "timeout",
   "settle",
   "chrome-path",
@@ -126,14 +131,15 @@ Commands:
   wfa cdp ask    [--provider <chatgpt|gemini|claude> | --providers chatgpt,gemini] (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode background|visible|headless] [--gemini-mode task|chat] [--conversation-id <id>] [--request-id <id>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
-                 [--code-task] [--file <path|glob|dir>] [--download-dir <dir>] [--cleanup | --no-cleanup] [--fallback-bundle]
-                 [--no-stage] [--no-wait] [--workspace <dir>]
+                 [--code-task] [--file <path|glob|dir>] [--download-dir <dir>] [--cleanup | --no-cleanup] [--temp-chat] [--fallback-bundle]
+                 [--expected-model <name>] [--strict-model] [--max-prompt-bytes <N>] [--no-stage] [--no-wait] [--workspace <dir>]
   wfa cdp read   (--url <conversation-url> | --task-id <id>)
                  [--provider <chatgpt|gemini>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir> [--overwrite] [--json]
   wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible|headless] [--json]
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
+  wfa cdp reset-risk-halt [--json]
   wfa cdp status [--json]
   wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
                  [--timeout <seconds>] [--json]
@@ -147,6 +153,10 @@ Options:
   --artifact-dir <dir>       Output directory for multi-provider artifacts
   --download-dir <dir>       Directory to capture provider-generated downloads with SHA-256 verification
   --cleanup / --no-cleanup   Auto-delete newly created one-shot conversations (default on for one-shot, off for named)
+  --temp-chat                Use provider native Temporary Chat for one-shot turns (cannot combine with --conversation-id)
+  --expected-model <name>    Expected model label; warns if UI reports a different model
+  --strict-model             Fail turn on model downgrade or unreadable activeModel (requires --expected-model)
+  --max-prompt-bytes <N>     Auto-convert prompts exceeding N UTF-8 bytes to .txt attachment (default: 120000; 0 disables)
   --fallback-bundle          Auto-bundle repo and resubmit once if provider returns terminal REPO_UNREADABLE
   --file <path|glob|dir>     Repeatable attachment; native CDP uploads via DOM.setFileInputFiles
   --mode <mode>              background (default for ask, visible for login), visible, or headless
@@ -218,6 +228,21 @@ async function handleLogin(argv, deps) {
   if (options.help) {
     printCdpHelp(stdout);
     return { code: 0 };
+  }
+
+  const loginHome = deps.home || getHomeDir();
+  const activeRiskHalt = await readRiskHalt(loginHome).catch(() => null);
+  if (activeRiskHalt) {
+    const halted = {
+      status: "halted",
+      abortedReason: "risk_control_halted",
+      riskControlDetected: true,
+      stopImmediately: true,
+      riskHalt: activeRiskHalt,
+    };
+    stderr.write(`[wfa][STOP] Global risk-control halt is active (${activeRiskHalt.provider || "unknown"}: ${activeRiskHalt.reason || "risk_control_halted"}). Refusing to open browser for login; report to the user.\n`);
+    if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}\n`);
+    return { code: 1, result: halted };
   }
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "chatgpt";
@@ -603,14 +628,17 @@ async function runMultiProviderAsk(argv, options, deps) {
         await writeFile(mdPath, payload.text, "utf8");
       }
       const ok = res.code === 0 && (payload?.status === "completed" || payload?.state === "completed" || payload?.state === "running");
+      const riskHit = Boolean(payload?.riskControlDetected || payload?.evidence?.riskControlDetected || isRiskControlReason(payload?.reason));
       return [prov, {
         ok,
         code: res.code,
         status: payload?.status || payload?.state || (ok ? "completed" : "failed"),
+        ...(payload?.reason ? { reason: payload.reason } : {}),
+        ...(riskHit ? { riskControlDetected: true, stopImmediately: true } : {}),
         taskId: payload?.id || payload?.taskId || null,
         artifactJson: jsonPath,
         artifactMd: typeof payload?.text === "string" && payload.text ? mdPath : null,
-        ...(ok ? {} : { retryCommand: `wfa cdp ask --provider ${prov} ${baseArgs.join(" ")}`.trim() }),
+        ...(ok || riskHit ? {} : { retryCommand: `wfa cdp ask --provider ${prov} ${baseArgs.join(" ")}`.trim() }),
       }];
     } catch (error) {
       const jsonPath = path.join(artifactDir, `${prov}.json`);
@@ -620,24 +648,39 @@ async function runMultiProviderAsk(argv, options, deps) {
         ...(error?.sendCommittedAt != null ? { sendCommittedAt: error.sendCommittedAt } : {}),
       };
       await writeFile(jsonPath, `${JSON.stringify({ provider: prov, code: 1, error: error?.code || "ERROR", message: error?.message || String(error), ...resendMeta }, null, 2)}\n`, "utf8");
+      const catchRiskHit = Boolean(
+        error?.riskControlDetected
+        || error?.details?.riskControlDetected
+        || isRiskControlReason(error?.code)
+        || isRiskControlReason(error?.reason)
+      );
       return [prov, {
         ok: false,
         code: 1,
         status: "failed",
         error: error?.code || "ERROR",
         message: error?.message || String(error),
+        ...(catchRiskHit ? { riskControlDetected: true, stopImmediately: true } : {}),
         ...resendMeta,
         artifactJson: jsonPath,
         artifactMd: null,
-        ...(resendMeta.safeToResend === false ? {} : { retryCommand: `wfa cdp ask --provider ${prov} ${baseArgs.join(" ")}`.trim() }),
+        ...(resendMeta.safeToResend === false || catchRiskHit ? {} : { retryCommand: `wfa cdp ask --provider ${prov} ${baseArgs.join(" ")}`.trim() }),
       }];
     }
   }));
 
+  const providersMap = Object.fromEntries(settled);
+  const riskProviders = Object.entries(providersMap)
+    .filter(([, entry]) => Boolean(entry?.riskControlDetected || isRiskControlReason(entry?.reason) || isRiskControlReason(entry?.error)))
+    .map(([p]) => p);
+  if (riskProviders.length > 0) {
+    (deps.stderr || process.stderr).write(`[wfa][STOP] Risk control or usage limit detected on ${riskProviders.join(", ")}. Stop all wfa operations immediately and report to the user.\n`);
+  }
   const summary = {
     batchId,
     artifactDir,
-    providers: Object.fromEntries(settled),
+    ...(riskProviders.length > 0 ? { riskControlDetected: true, stopImmediately: true, riskControlProviders: riskProviders } : {}),
+    providers: providersMap,
   };
   const allOk = settled.every(([, info]) => info.ok);
   if (options.json) {
@@ -800,6 +843,13 @@ async function handleAsk(argv, deps) {
     }
   }
 
+  if (options["temp-chat"] && conversationId !== null) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --temp-chat cannot be combined with --conversation-id.");
+  }
+  if (options["strict-model"] && !String(options["expected-model"] || "").trim()) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --strict-model requires --expected-model <name>.");
+  }
+
   let requestId;
   if (options["request-id"] !== undefined) {
     requestId = String(options["request-id"]).trim();
@@ -815,10 +865,40 @@ async function handleAsk(argv, deps) {
   const spawnFn = deps.spawnBroker || (() => spawnDetachedBroker({ home, mode, deps, stdout }));
   const record = await ensureFn({ home, spawnBroker: spawnFn });
 
+  const DEFAULT_MAX_PROMPT_BYTES = 120000;
+  const rawMaxBytes = options["max-prompt-bytes"] ?? process.env.WFA_MAX_PROMPT_BYTES;
+  const parsedMaxBytes = rawMaxBytes !== undefined && rawMaxBytes !== "" ? Number(rawMaxBytes) : DEFAULT_MAX_PROMPT_BYTES;
+  const maxPromptBytes = Number.isInteger(parsedMaxBytes) && parsedMaxBytes >= 0 ? parsedMaxBytes : DEFAULT_MAX_PROMPT_BYTES;
+  let effectivePrompt = prompt;
+  let promptConvertedToFile = null;
+  if (maxPromptBytes > 0 && Buffer.byteLength(prompt, "utf8") > maxPromptBytes) {
+    const tmpPromptDir = path.join(home, "tmp-prompts");
+    await mkdir(tmpPromptDir, { recursive: true });
+    // Best-effort prune stale (>24h) tmp-prompts left over by --no-wait or timed-out turns.
+    try {
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      const entries = await readdir(tmpPromptDir);
+      for (const name of entries) {
+        if (!/^prompt-.*\.txt$/.test(name)) continue;
+        const full = path.join(tmpPromptDir, name);
+        const info = await stat(full).catch(() => null);
+        if (info && info.mtimeMs < cutoff) await rm(full, { force: true }).catch(() => {});
+      }
+    } catch {}
+    const tmpName = `prompt-${Date.now()}-${randomUUID().slice(0, 8)}.txt`;
+    const tmpPath = path.join(tmpPromptDir, tmpName);
+    await writeFile(tmpPath, prompt, "utf8");
+    attachedFiles.unshift(tmpPath);
+    const originalBytes = Buffer.byteLength(prompt, "utf8");
+    effectivePrompt = `Read the full prompt in the attached file ${tmpName} and respond directly to all instructions inside it.`;
+    promptConvertedToFile = { originalBytes, maxPromptBytes, filePath: tmpPath, cleaned: false };
+    stderr.write(`[wfa] Prompt (${originalBytes} bytes > ${maxPromptBytes}) auto-converted to attachment ${tmpName} to avoid silent truncation.\n`);
+  }
+
   const createTurnFn = deps.createTurn || createTurn;
   const turnRes = await createTurnFn(record, {
     provider,
-    prompt,
+    prompt: effectivePrompt,
     mode,
     requestId,
     settleMs,
@@ -829,16 +909,24 @@ async function handleAsk(argv, deps) {
     ...(geminiMode !== null ? { geminiMode } : {}),
     ...(downloadDir !== null ? { downloadDir } : {}),
     ...((options["no-cleanup"] ? false : (Boolean(options.cleanup) || conversationId === null)) ? { cleanupCreated: true } : {}),
+    ...(options["temp-chat"] && conversationId === null ? { tempChat: true } : {}),
+    ...(options["expected-model"] ? { expectedModel: String(options["expected-model"]).trim() } : {}),
+    ...(options["strict-model"] ? { strictModel: true } : {}),
     ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
     ...(options["chrome-path"] ? { chromePath: options["chrome-path"] } : {}),
   });
 
   const created = turnRes?.json;
   if (turnRes?.status !== undefined && ![200, 202].includes(turnRes.status)) {
+    const isHalt = turnRes.status === 423 || created?.code === "RISK_CONTROL_HALTED" || Boolean(created?.riskControlDetected);
+    if (isHalt) {
+      stderr.write(`[wfa][STOP] Global risk-control halt is active (${created?.riskHalt?.provider || provider}: ${created?.riskHalt?.reason || "risk_control_halted"}). Stop all wfa operations immediately and report to the user.\n`);
+    }
     if (options.json) {
       stdout.write(`${JSON.stringify({
         error: created?.error || created?.code || "BROKER_ERROR",
         status: turnRes.status,
+        ...(isHalt ? { riskControlDetected: true, stopImmediately: true, ...(created?.riskHalt ? { riskHalt: created.riskHalt } : {}) } : {}),
         ...(created?.orphan ? { orphan: created.orphan } : {}),
         ...(created?.hint ? { hint: created.hint } : {}),
         ...(created?.requestId ? { requestId: created.requestId } : {}),
@@ -849,6 +937,9 @@ async function handleAsk(argv, deps) {
       const hint = typeof created?.hint === "string" ? created.hint.trim() : "";
       const detail = [`HTTP ${turnRes.status}`, hint].filter(Boolean).join("; ");
       stderr.write(`wfa: ${code}: ${detail}\n`);
+    }
+    if (promptConvertedToFile?.filePath) {
+      await rm(promptConvertedToFile.filePath, { force: true }).catch(() => {});
     }
     return { code: 1, error: created };
   }
@@ -927,6 +1018,10 @@ async function handleAsk(argv, deps) {
     onProgress,
     deps,
   });
+  if (promptConvertedToFile?.filePath && ["completed", "failed", "stalled", "needs_human"].includes(turn?.state)) {
+    await rm(promptConvertedToFile.filePath, { force: true }).catch(() => {});
+    promptConvertedToFile = { ...promptConvertedToFile, cleaned: true };
+  }
 
   const startedAtMs = Date.parse(turn.startedAt || turn.createdAt || "");
   const finishedAtMs = Date.parse(turn.finishedAt || "");
@@ -943,6 +1038,9 @@ async function handleAsk(argv, deps) {
     ...(geminiMode !== null ? { geminiMode } : (turn.geminiMode != null ? { geminiMode: turn.geminiMode } : {})),
     ...(turn.createdCleanup != null ? { cleanup: turn.createdCleanup } : {}),
     ...(turn.downloads != null ? { downloads: turn.downloads } : {}),
+    ...(turn.evidence?.activeModel ? { activeModel: turn.evidence.activeModel } : {}),
+    ...(turn.evidence?.modelDowngraded ? { modelDowngraded: true, expectedModel: turn.evidence.expectedModel, actualModel: turn.evidence.actualModel } : {}),
+    ...(promptConvertedToFile ? { promptConvertedToFile } : {}),
     mode: turn.mode ?? mode,
     status: turn.state,
     text: rawText,
@@ -951,8 +1049,15 @@ async function handleAsk(argv, deps) {
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
     ...(typeof turn.safeToResend === "boolean" ? { safeToResend: turn.safeToResend } : {}),
     ...(typeof turn.submissionState === "string" ? { submissionState: turn.submissionState } : {}),
+    ...(isRiskControlReason(turn.reason) || turn.evidence?.riskControlDetected ? { riskControlDetected: true, stopImmediately: true } : {}),
     elapsedMs,
   };
+  if (result.modelDowngraded) {
+    stderr.write(`[wfa][WARN] Silent model downgrade detected on ${result.provider}: expected "${result.expectedModel}", actual "${result.actualModel}".\n`);
+  }
+  if (result.riskControlDetected) {
+    stderr.write(`[wfa][STOP] Risk control or usage limit detected on ${result.provider} (${result.reason || "risk_control"}). Stop all wfa operations immediately and report to the user.\n`);
+  }
 
   if (options["fallback-bundle"] && result.status === "completed" && isRepoUnreadableResponse(result.text)) {
     const fb = await runWithRepoFallback({
@@ -1418,6 +1523,20 @@ async function handleCleanup(argv, deps = {}) {
     return { code: 0 };
   }
 
+  const activeRiskHalt = await readRiskHalt(home).catch(() => null);
+  if (activeRiskHalt) {
+    const halted = {
+      status: "halted",
+      abortedReason: "risk_control_halted",
+      riskControlDetected: true,
+      stopImmediately: true,
+      riskHalt: activeRiskHalt,
+    };
+    (deps.stderr || process.stderr).write(`[wfa][STOP] Global risk-control halt is active (${activeRiskHalt.provider || "unknown"}: ${activeRiskHalt.reason || "risk_control_halted"}). Refusing to open browser tabs for cleanup; report to the user.\n`);
+    if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}\n`);
+    return { code: 1, result: halted };
+  }
+
   const bulkAll = Boolean(options.all);
   const bulkKeepUnfinished = Boolean(options["keep-unfinished"]);
   const includeUnknown = Boolean(options["include-unknown"]);
@@ -1498,6 +1617,7 @@ async function handleCleanup(argv, deps = {}) {
 
     const cleaned = [];
     const actionable = [];
+    let bulkAbortedByRisk = null;
     for (const rec of batchSlice) {
       const prov = rec.provider ? String(rec.provider).toLowerCase() : null;
       const adapter = prov ? ((deps.adapters && deps.adapters[prov]) || DEFAULT_ADAPTERS[prov]) : null;
@@ -1577,6 +1697,13 @@ async function handleCleanup(argv, deps = {}) {
               provider: prov,
               url: rec.conversationUrl,
             });
+            if (isRiskControlReason(parsed.reason)) {
+              bulkAbortedByRisk = { provider: prov, reason: parsed.reason, url: rec.conversationUrl };
+              await writeRiskHalt(home, bulkAbortedByRisk).catch(() => {});
+              await notifyBrokerRiskHalt(home, bulkAbortedByRisk, deps);
+              (deps.stderr || process.stderr).write(`[wfa][STOP] Risk control or usage limit detected during cleanup on ${prov} (${parsed.reason}). Aborting remaining cleanup immediately and reporting to the user.\n`);
+              break;
+            }
           } catch (err) {
             cleaned.push({
               turnId: rec.turnId || rec.id || null,
@@ -1602,6 +1729,7 @@ async function handleCleanup(argv, deps = {}) {
     const attemptedCount = cleaned.filter((c) => c.status === "attempted").length;
     const summary = {
       mode: bulkAll ? "all" : "keep-unfinished",
+      ...(bulkAbortedByRisk ? { riskControlDetected: true, stopImmediately: true, abortedReason: "risk_control_detected", riskControl: bulkAbortedByRisk } : {}),
       totalCandidates: records.length,
       cleanedCount: deletedCount,
       deletedCount,
@@ -1613,7 +1741,7 @@ async function handleCleanup(argv, deps = {}) {
     };
     if (options.json) stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     else stdout.write(`[cleanup] mode=${summary.mode} deleted=${deletedCount} failed=${failedCount} attempted=${attemptedCount} skipped=${summary.skippedCount}\n`);
-    return { code: 0, result: summary };
+    return { code: bulkAbortedByRisk ? 1 : 0, result: summary };
   }
 
   const hasTaskId = typeof options["task-id"] === "string" && options["task-id"].trim().length > 0;
@@ -1701,10 +1829,21 @@ async function handleCleanup(argv, deps = {}) {
       }
       await closeLeftoverTabsForUrl(cdp, targetUrl, { excludeTargetId: tab?.targetId, driver });
     }
-    const out = { ...parsed, provider, url: targetUrl };
+    const singleRisk = isRiskControlReason(parsed.reason);
+    const out = {
+      ...parsed,
+      provider,
+      url: targetUrl,
+      ...(singleRisk ? { riskControlDetected: true, stopImmediately: true } : {}),
+    };
+    if (singleRisk) {
+      await writeRiskHalt(home, { provider, reason: parsed.reason, url: targetUrl }).catch(() => {});
+      await notifyBrokerRiskHalt(home, { provider, reason: parsed.reason, url: targetUrl }, deps);
+      (deps.stderr || process.stderr).write(`[wfa][STOP] Risk control or usage limit detected during cleanup on ${provider} (${parsed.reason}). Stop all wfa operations immediately and report to the user.\n`);
+    }
     if (options.json) stdout.write(`${JSON.stringify(out, null, 2)}\n`);
     else stdout.write(`[cleanup] ${out.status}: ${targetUrl}\n`);
-    return { code: 0, result: out };
+    return { code: singleRisk ? 1 : 0, result: out };
   } finally {
     if (cdp && tab?.targetId && typeof driver.closeTab === "function") {
       try { await driver.closeTab(cdp, tab.targetId); } catch {}
@@ -1713,6 +1852,43 @@ async function handleCleanup(argv, deps = {}) {
       try { cdp.close(); } catch {}
     }
   }
+}
+
+async function notifyBrokerRiskHalt(home, info, deps = {}) {
+  try {
+    const discoverFn = deps.discoverBroker || discoverBroker;
+    const rec = await discoverFn(home);
+    if (rec?.host && rec?.port && rec?.token) {
+      await fetch(`http://${rec.host}:${rec.port}/risk-halt/trip`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-wfa-token": rec.token, connection: "close" },
+        body: JSON.stringify(info || {}),
+      }).catch(() => {});
+    }
+  } catch {}
+}
+
+async function handleResetRiskHalt(argv, deps = {}) {
+  const stdout = deps.stdout || process.stdout;
+  const home = deps.home || getHomeDir();
+  const { options } = parseArgs(argv);
+  await clearRiskHalt(home);
+  let brokerCleared = false;
+  try {
+    const discoverFn = deps.discoverBroker || discoverBroker;
+    const rec = await discoverFn(home);
+    if (rec?.host && rec?.port && rec?.token) {
+      const resp = await fetch(`http://${rec.host}:${rec.port}/risk-halt/clear`, {
+        method: "POST",
+        headers: { "x-wfa-token": rec.token, connection: "close" },
+      });
+      brokerCleared = resp.ok;
+    }
+  } catch {}
+  const payload = { cleared: true, brokerCleared };
+  if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  else stdout.write(`Risk-control halt cleared (brokerCleared=${brokerCleared}).\n`);
+  return { code: 0, result: payload };
 }
 
 async function handleLogIssue(argv, deps = {}) {
@@ -1787,8 +1963,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "status", "login"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|status|login>\n`);
+  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "reset-risk-halt", "status", "login"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|reset-risk-halt|status|login>\n`);
     return { code: 2 };
   }
 
@@ -1838,6 +2014,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
       outcome = await handleCleanup(argv.slice(1), deps);
     } else if (subcmd === "log-issue") {
       outcome = await handleLogIssue(argv.slice(1), deps);
+    } else if (subcmd === "reset-risk-halt") {
+      outcome = await handleResetRiskHalt(argv.slice(1), deps);
     } else {
       outcome = await handleAsk(argv.slice(1), deps);
     }

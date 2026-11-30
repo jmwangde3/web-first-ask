@@ -1,9 +1,10 @@
 
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import net from "node:net";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { queryProcess, resolveChromeExecutable, terminateProcessAndWait } from "./proc.js";
+import { queryProcess, resolveChromeExecutable, sinkWindowToBottom, terminateProcessAndWait } from "./proc.js";
 
 export async function readDevToolsActivePort(profileDir, { timeoutMs = 20000 } = {}) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
@@ -54,10 +55,35 @@ export async function cdpProbe(port, { timeoutMs = 1500, attempts = 3 } = {}) {
   return { ok: false, error };
 }
 
-export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
+
+export async function pickFreePort(host = "127.0.0.1") {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, host, () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      server.close((closeErr) => {
+        if (closeErr) reject(closeErr);
+        else if (Number.isInteger(port) && port > 0 && port <= 65535) resolve(port);
+        else reject(new Error("FAILED_TO_PICK_FREE_PORT"));
+      });
+    });
+  });
+}
+
+export const DEFAULT_BACKGROUND_WINDOW_POSITION = Object.freeze({ x: 100, y: 80 });
+
+export function pickOnScreenWindowPosition() {
+  return { ...DEFAULT_BACKGROUND_WINDOW_POSITION };
+}
+
+export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = 0, windowPosition = null, random = Math.random } = {}) {
+  const effectivePort = Number.isInteger(debugPort) && debugPort > 0 && debugPort <= 65535 ? debugPort : 0;
   const args = [
     `--user-data-dir=${userDataDir}`,
-    "--remote-debugging-port=0",
+    `--remote-debugging-port=${effectivePort}`,
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
     // D10 (2026-11-26): do NOT pass --restore-last-session. Both ChatGPT
@@ -68,9 +94,6 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
-    // Cloudflare fingerprints the automation switch itself: both headless and a
-    // plain headful launch land on the interstitial. Keep it in every mode.
-    "--disable-blink-features=AutomationControlled",
     // Suppress the "Chrome didn't shut down correctly" crash-restore bubble.
     // Both switches are kept: Chrome silently ignores unknown/inapplicable ones,
     // so this is a zero-risk fallback across builds (verified on this machine).
@@ -79,8 +102,16 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     // WebRTC must not leak the real/local IP via non-proxied UDP candidates.
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
-  if (mode === "headless") args.push("--headless=new");
-  if (mode === "background" || mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
+  // Headful/background/visible modes omit --enable-automation, so navigator.webdriver
+  // is already false natively without passing the anti-detection flag. Only headless
+  // needs it to prevent --headless=new from flipping navigator.webdriver to true.
+  if (mode === "headless") args.push("--headless=new", "--disable-blink-features=AutomationControlled");
+  if (mode === "background" || mode === "headful") {
+    const pos = windowPosition && Number.isFinite(windowPosition.x) && Number.isFinite(windowPosition.y)
+      ? { x: Math.max(0, Math.round(windowPosition.x)), y: Math.max(0, Math.round(windowPosition.y)) }
+      : pickOnScreenWindowPosition(random);
+    args.push("--window-size=1440,1200", `--window-position=${pos.x},${pos.y}`);
+  }
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");
   return args;
 }
@@ -98,7 +129,9 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
   await mkdir(userDataDir, { recursive: true });
   // Avoid accepting an old port file from a previously terminated Chrome.
   await rm(path.join(userDataDir, "DevToolsActivePort"), { force: true });
-  const args = buildChromeArgs({ userDataDir, mode });
+  const pickFreePortFn = deps.pickFreePort || pickFreePort;
+  const debugPort = await pickFreePortFn();
+  const args = buildChromeArgs({ userDataDir, mode, debugPort });
 
   let child;
   let pid = null;
@@ -122,10 +155,45 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
       }
     }
     if (!info) throw new Error("CHROME_PROCESS_METADATA_UNAVAILABLE");
-    const active = await readActivePortFn(userDataDir, { timeoutMs: Math.max(0, deadline - Date.now()) });
-    if (!active) throw new Error("CHROME_ACTIVE_PORT_TIMEOUT");
-    const cdp = await cdpProbeFn(active.port);
-    if (!cdp.ok) throw new Error(`CHROME_CDP_FAILED:${cdp.error}`);
+    let active = null;
+    let cdp = null;
+    if (deps.readDevToolsActivePort || debugPort === 0) {
+      active = await readActivePortFn(userDataDir, { timeoutMs: Math.max(0, deadline - Date.now()) });
+      if (!active) throw new Error("CHROME_ACTIVE_PORT_TIMEOUT");
+      cdp = await cdpProbeFn(active.port);
+      if (!cdp.ok) throw new Error(`CHROME_CDP_FAILED:${cdp.error}`);
+    } else {
+      // Chrome 158+ does not write DevToolsActivePort when launched with an explicit
+      // non-zero --remote-debugging-port=<N>; probe /json/version on debugPort directly
+      // and materialize DevToolsActivePort so downstream recovery/ADOPT still finds it.
+      let lastErr = "CDP_UNREACHABLE";
+      while (Date.now() < deadline) {
+        const probe = await cdpProbeFn(debugPort, { timeoutMs: 1000, attempts: 1 });
+        if (probe?.ok && typeof probe.webSocketDebuggerUrl === "string") {
+          const wsUrl = new URL(probe.webSocketDebuggerUrl);
+          active = { port: debugPort, wsPath: wsUrl.pathname };
+          cdp = probe;
+          break;
+        }
+        lastErr = probe?.error || lastErr;
+        if (Date.now() >= deadline) break;
+        await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      }
+      if (!active || !cdp?.ok) {
+        throw new Error(`CHROME_CDP_FAILED:${lastErr}`);
+      }
+      await writeFile(
+        path.join(userDataDir, "DevToolsActivePort"),
+        `${active.port}\n${active.wsPath}\n`,
+        { encoding: "utf8", mode: 0o600 },
+      ).catch(() => {});
+    }
+    let windowSink = null;
+    if (mode === "background" || mode === "headful") {
+      const sinkFn = deps.sinkWindowToBottom || sinkWindowToBottom;
+      // Best-effort Z-order bottom sink on Windows; never fall back to negative offscreen coords.
+      windowSink = await sinkFn(pid).catch((err) => ({ sunk: false, reason: err?.message || "sink_failed" }));
+    }
     return {
       pid,
       creationDate: info.creationDate,
@@ -133,6 +201,7 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
       actualDebugPort: active.port,
       wsPath: active.wsPath,
       userDataDir,
+      ...(windowSink ? { windowSink } : {}),
     };
   } catch (cause) {
     if (Number.isSafeInteger(pid) && pid > 0) {

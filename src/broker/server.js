@@ -7,6 +7,7 @@ import * as defaultJournal from "./journal.js";
 import * as defaultResultStore from "./result-store.js";
 import * as defaultRequestStore from "./request-store.js";
 import * as defaultTurnStore from "./turn-store.js";
+import { clearRiskHalt, isRiskControlReason, readRiskHalt, writeRiskHalt } from "../browser/risk-halt.js";
 
 function coded(code, message = code) {
   const error = new Error(message);
@@ -157,6 +158,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let idleTimer;
   let closePromise;
   let closing = false;
+  let riskHalt = await readRiskHalt(home).catch(() => null);
   let idleSince = Date.now();
   let idleTriggered = false;
   let boundPort = null;
@@ -268,6 +270,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
             result?.sendCommittedAt != null) {
           turns.set(turn.id, { ...current, sendCommittedAt: result.sendCommittedAt });
         }
+        const settledTurn = turns.get(turn.id);
+        if (settledTurn && (isRiskControlReason(settledTurn.reason) || Boolean(settledTurn.evidence?.riskControlDetected))) {
+          await tripRiskHalt(settledTurn);
+        }
       } catch (error) {
         finish(turn.id, "failed", { reason: String(error?.code ?? "runner_error") });
         log("runner_failed", { turnId: turn.id, code: String(error?.code ?? "runner_error") });
@@ -288,8 +294,57 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     active.set(turn.id, task);
   }
 
+  async function tripRiskHalt(sourceTurn) {
+    if (!riskHalt) {
+      riskHalt = await writeRiskHalt(home, {
+        provider: sourceTurn?.provider || null,
+        reason: sourceTurn?.reason || "risk_control_detected",
+        turnId: sourceTurn?.id || null,
+        url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || null,
+        title: sourceTurn?.evidence?.title || null,
+        message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || null,
+      }).catch(() => ({
+        schema: 1,
+        active: true,
+        trippedAt: new Date().toISOString(),
+        provider: sourceTurn?.provider || null,
+        reason: sourceTurn?.reason || "risk_control_detected",
+        turnId: sourceTurn?.id || null,
+      }));
+    }
+    log("risk_control_halt_tripped", { provider: riskHalt.provider, reason: riskHalt.reason, turnId: riskHalt.turnId });
+    for (const { id } of snapshot(scheduler).queued) {
+      const queuedTurn = turns.get(id);
+      if (queuedTurn && queuedTurn.state === "queued") {
+        const halted = transition(queuedTurn, "failed", {
+          reason: "risk_control_halted",
+          evidence: {
+            riskControlDetected: true,
+            stopImmediately: true,
+            trippedBy: riskHalt,
+          },
+          finishedAt: new Date().toISOString(),
+        });
+        turns.set(id, halted);
+        release(scheduler, queuedTurn);
+        void trackPersist((async () => {
+          await persistTurnSnapshot(halted);
+          await persistTurnResult(halted);
+        })());
+      }
+    }
+    // Also abort any OTHER active running turns immediately so parallel fan-out stops at once.
+    for (const [activeId, controller] of controllers) {
+      if (sourceTurn?.id && activeId === sourceTurn.id) continue;
+      controller.abort();
+      if (typeof runner.cancel === "function") {
+        Promise.resolve().then(() => runner.cancel(activeId)).catch(() => {});
+      }
+    }
+  }
+
   function drain() {
-    if (closing) return;
+    if (closing || riskHalt) return;
     // Retain FIFO order for contenders; skip blocked entries to use other providers.
     for (const { id } of snapshot(scheduler).queued) {
       const turn = turns.get(id);
@@ -314,6 +369,9 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     const url = new URL(req.url, "http://127.0.0.1");
     const pathname = url.pathname;
     if (req.method === "GET" && pathname === "/status") {
+      if (!riskHalt) {
+        riskHalt = await readRiskHalt(home).catch(() => null);
+      }
       const state = snapshot(scheduler);
       const orphanedTurns = await journal.listOrphans(home).catch(() => []);
       send(res, 200, {
@@ -322,10 +380,44 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         providers: { chatgpt: state.runningByProvider.chatgpt ?? 0, gemini: state.runningByProvider.gemini ?? 0 },
         turns: [...turns.values()].map(publicView), scheduler: state,
         orphanedTurns,
+        ...(riskHalt ? { riskControlDetected: true, stopImmediately: true, riskHalt } : {}),
       });
       return;
     }
+    if (req.method === "POST" && pathname === "/risk-halt/clear") {
+      riskHalt = null;
+      await clearRiskHalt(home);
+      log("risk_control_halt_cleared", {});
+      send(res, 200, { cleared: true });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/risk-halt/trip") {
+      const body = await parseBody(req).catch(() => ({}));
+      await tripRiskHalt({
+        provider: body?.provider || null,
+        reason: body?.reason || "risk_control_detected",
+        id: body?.turnId || null,
+        conversationUrl: body?.url || null,
+        evidence: { url: body?.url || null, title: body?.title || null, message: body?.message || null },
+      });
+      send(res, 200, { tripped: true, riskHalt });
+      return;
+    }
     if (req.method === "POST" && pathname === "/turns") {
+      if (!riskHalt) {
+        riskHalt = await readRiskHalt(home).catch(() => null);
+      }
+      if (riskHalt) {
+        send(res, 423, {
+          code: "RISK_CONTROL_HALTED",
+          error: "RISK_CONTROL_HALTED",
+          riskControlDetected: true,
+          stopImmediately: true,
+          riskHalt,
+          hint: "Risk control or service restriction was detected. Stop all wfa operations, report to the user, and run `wfa cdp reset-risk-halt` only after the user explicitly confirms recovery.",
+        });
+        return;
+      }
       const body = await parseBody(req);
       const turn = createTurn({
         provider: body.provider,
@@ -342,6 +434,9 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         ...(body.files !== undefined ? { files: body.files } : {}),
         ...(body.downloadDir !== undefined ? { downloadDir: body.downloadDir } : {}),
         ...(body.cleanupCreated !== undefined ? { cleanupCreated: Boolean(body.cleanupCreated) } : {}),
+        ...(body.tempChat !== undefined ? { tempChat: Boolean(body.tempChat) } : {}),
+        ...(body.expectedModel !== undefined ? { expectedModel: body.expectedModel } : {}),
+        ...(body.strictModel !== undefined ? { strictModel: Boolean(body.strictModel) } : {}),
       });
       const promptSha256 = journal.hashPrompt(turn.prompt);
       let requestHash = null;

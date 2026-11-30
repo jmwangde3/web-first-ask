@@ -13,7 +13,8 @@ import { DEFAULT_MIN_INTERVAL_MS, enforceCooldown, recordLastTurn } from "../bro
 import { enforceDensityBudget, recordDensityAction } from "../browser/density-guard.js";
 import { acquireTurnLock } from "../broker/turn-lock.js";
 import { pace as defaultPace } from "../browser/pacer.js";
-import { withSendSlot as defaultWithSendSlot } from "../browser/stagger.js";
+import { withSendSlot as defaultWithSendSlot, withStartSlot as defaultWithStartSlot } from "../browser/stagger.js";
+import { isRiskControlReason } from "../browser/risk-halt.js";
 import { recordDeletedUrl } from "../browser/cleanup-ledger.js";
 
 const DEFAULT_ADAPTERS = {
@@ -183,6 +184,9 @@ export async function runCdpTurn({
   geminiMode = null,
   downloadDir = null,
   cleanupCreated = false,
+  tempChat = false,
+  expectedModel = null,
+  strictModel = false,
   onWait,
   onProgress,
   keepBrowser = false,
@@ -299,8 +303,13 @@ export async function runCdpTurn({
       terminalHasAnswer = result.status === "completed" &&
         typeof result.text === "string" && result.text.trim().length > 0;
     }
+    const isRisk = isRiskControlReason(result.reason) || Boolean(result.evidence?.riskControlDetected);
+    const mergedEvidence = isRisk
+      ? { ...(result.evidence && typeof result.evidence === "object" ? result.evidence : {}), riskControlDetected: true, stopImmediately: true }
+      : result.evidence;
     return {
       ...result,
+      ...(isRisk ? { evidence: mergedEvidence } : {}),
       ...(targetId ? { targetId } : {}),
       ...(result.conversationUrl || conversationUrl
         ? { conversationUrl: result.conversationUrl || conversationUrl }
@@ -441,7 +450,9 @@ export async function runCdpTurn({
         throw err;
       }
 
-      const targetUrl = restoreUrl || adapter.url;
+      const useTempChatUrl = Boolean(tempChat && !restoreUrl && adapter.temporaryChatUrl);
+      let tempChatApplied = useTempChatUrl;
+      const targetUrl = restoreUrl || (useTempChatUrl ? adapter.temporaryChatUrl : adapter.url);
       conversationUrl = targetUrl || "";
       let downloadBeforeFiles = null;
       if (downloadDir) {
@@ -454,7 +465,12 @@ export async function runCdpTurn({
         await cfgDl(cdp, downloadDir);
         downloadBeforeFiles = await snapDl(downloadDir);
       }
-      const tab = await driver.openTab(cdp, targetUrl, { timeoutMs: hardTimeoutMs });
+      const startSlotFn = deps.withStartSlot || defaultWithStartSlot;
+      const tab = await startSlotFn(
+        normalizedProvider,
+        () => driver.openTab(cdp, targetUrl, { timeoutMs: hardTimeoutMs }),
+        { signal, ...(deps.startStagger || {}) },
+      );
       targetId = tab.targetId;
       sessionId = tab.sessionId;
       if (typeof onProgress === "function") {
@@ -471,6 +487,15 @@ export async function runCdpTurn({
         sleep: sleepFn,
         signal,
       });
+      if (tempChat && !restoreUrl && !tempChatApplied) {
+        const enableTempFn = typeof driver.enableTempChat === "function"
+          ? driver.enableTempChat
+          : defaultDriver.enableTempChat;
+        if (typeof enableTempFn === "function") {
+          const tcRes = await enableTempFn(cdp, sessionId, adapter, { sleep: sleepFn, signal }).catch(() => ({ applied: false }));
+          tempChatApplied = Boolean(tcRes?.applied);
+        }
+      }
       if (normalizedProvider === "gemini" && geminiMode) {
         const ensureModeFn = typeof driver.ensureProviderMode === "function"
           ? driver.ensureProviderMode
@@ -542,6 +567,30 @@ export async function runCdpTurn({
           reason: "conversation_invalidated",
           evidence: {
             message: initialState?.pageError?.message || "Conversation is no longer available",
+          },
+          conversationUrl,
+          browser: {
+            pid: recovery.chrome?.pid ?? null,
+            port: recovery.chrome?.port ?? null,
+            mode,
+            reused: recovery.action === "ADOPT",
+          },
+          elapsedMs: Date.now() - startTime,
+        });
+      }
+
+      if (initialState?.pageError?.reason === "provider_rate_limited") {
+        return withTerminalStatus({
+          status: "needs_human",
+          text: "",
+          reason: "provider_rate_limited",
+          evidence: {
+            title: initialState.title || "",
+            adapter: adapter.id,
+            pageError: initialState.pageError,
+            riskControlDetected: true,
+            stopImmediately: true,
+            userAlert: `Provider ${adapter.id} reported a rate/usage limit before submit; stop immediately and report to user.`,
           },
           conversationUrl,
           browser: {
@@ -849,7 +898,9 @@ export async function runCdpTurn({
       }
       const createdByWfa = Boolean(!restoreUrl && conversationUrl && conversationUrl !== adapter.url);
       let createdCleanup = null;
-      if (cleanupCreated && createdByWfa && finalStatus === "completed" && !signal?.aborted && cdp) {
+      if (cleanupCreated && tempChatApplied && finalStatus === "completed") {
+        createdCleanup = { status: "skipped", reason: "temporary_chat_ephemeral", url: conversationUrl || null, createdByWfa };
+      } else if (cleanupCreated && createdByWfa && finalStatus === "completed" && !signal?.aborted && cdp) {
         if (typeof adapter.buildDeleteConversationJs === "function") {
           try {
             const delExpr = adapter.buildDeleteConversationJs(conversationUrl);
@@ -882,14 +933,30 @@ export async function runCdpTurn({
         createdCleanup = { status: "skipped", reason: "preexisting_conversation_preserved", url: conversationUrl || null, createdByWfa: false };
       }
 
+      const activeModel = completion?.evidence?.activeModel || initialState?.activeModel || null;
+      const normalizedExpected = typeof expectedModel === "string" && expectedModel.trim() ? expectedModel.trim() : null;
+      const modelDowngraded = Boolean(
+        normalizedExpected && activeModel &&
+        !String(activeModel).toLowerCase().includes(normalizedExpected.toLowerCase())
+      );
+      const modelUnverified = Boolean(normalizedExpected && strictModel && !activeModel);
+      const effectiveStatus = ((modelDowngraded || modelUnverified) && strictModel && finalStatus === "completed") ? "failed" : finalStatus;
+      const effectiveReason = (modelDowngraded && strictModel && finalStatus === "completed")
+        ? "model_downgraded"
+        : ((modelUnverified && finalStatus === "completed") ? "model_unverified" : finalReason);
+
       return withTerminalStatus({
-        status: finalStatus,
+        status: effectiveStatus,
         text: completion.text || "",
-        reason: finalReason,
+        reason: effectiveReason,
         downloads,
         createdByWfa,
         ...(createdCleanup ? { createdCleanup } : {}),
         evidence: {
+          ...(activeModel ? { activeModel } : {}),
+          ...(tempChat ? { tempChatApplied } : {}),
+          ...(modelDowngraded ? { modelDowngraded: true, expectedModel: normalizedExpected, actualModel: activeModel } : {}),
+          ...(modelUnverified ? { modelUnverified: true, expectedModel: normalizedExpected } : {}),
           ...(completion.evidence || {}),
           replacedChars: typeRes?.replacedChars ?? 0,
           ...(sessionCleanupEvidence ? { sessionCleanup: sessionCleanupEvidence } : {}),
@@ -918,7 +985,9 @@ export async function runCdpTurn({
         !submitted &&
         submittedAt == null &&
         !signal?.aborted &&
-        error?.code !== "CANCELLED"
+        error?.code !== "CANCELLED" &&
+        error?.code !== "ACCOUNT_RESTRICTED" &&
+        error?.code !== "HUMAN_VERIFICATION_REQUIRED"
       ) {
         const actualUrl = await readCurrentUrl(cdp, sessionId);
         if (!isSameConversationUrl(normalizedProvider, actualUrl, restoreUrl)) {

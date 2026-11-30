@@ -20,6 +20,7 @@ When the user names `wfa` (or delegates to ChatGPT / Gemini / Claude via browser
 
 ## Hard Rules
 
+- **Risk-control / usage-limit immediate stop**: whenever **any** provider triggers **any** risk control, account/service restriction, anti-bot challenge, CAPTCHA, Cloudflare, `/sorry`, or rate/usage limit (`account_restricted`, `risk_control_halted`, `human_verification_required`, `provider_rate_limited`, `riskControlDetected: true`, `stopImmediately: true`, "Review service restriction" / "查看服务使用限制"), **stop ALL `wfa` operations immediately** (never retry, probe, switch commands, or run `wfa cdp reset-risk-halt` without explicit user confirmation) and **report to the user right away**.
 - **Debug mode is ON by default**: whenever `wfa` fails or behaves unexpectedly, record **only how to reproduce it** via `wfa cdp log-issue --repro "<steps>"` (saved to `<wfa-home>/debug-issues.md`; failed commands are also auto-logged unless `--no-debug` / `WFA_DEBUG=0`). **Do not attempt to fix or modify `wfa` itself.**
 - For any task that modifies code—**including same-conversation (`--conversation-id`) follow-ups for incremental fixes whenever local `HEAD` has moved**—**always attach a fresh repository bundle** (`--code-task` or `--file <git-bundle|zip>`) rather than pasting only a GitHub URL/commit, and instruct the provider to run `git apply --check` and full `npm test` (see `docs/provider-capabilities.md`).
 - Submit once; poll by returned `taskId`.

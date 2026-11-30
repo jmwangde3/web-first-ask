@@ -40,6 +40,9 @@ export function createTurn({
   files = null,
   downloadDir = null,
   cleanupCreated = false,
+  tempChat = false,
+  expectedModel = null,
+  strictModel = false,
   createdAt = new Date().toISOString(),
 } = {}) {
   if (typeof id !== "string" || !id.trim() ||
@@ -66,6 +69,9 @@ export function createTurn({
     files: Array.isArray(files) && files.length > 0 ? [...files] : null,
     downloadDir,
     cleanupCreated: Boolean(cleanupCreated),
+    tempChat: Boolean(tempChat),
+    expectedModel: typeof expectedModel === "string" && expectedModel.trim() ? expectedModel.trim() : null,
+    strictModel: Boolean(strictModel),
     createdAt,
     state: "queued", startedAt: null, finishedAt: null,
     cooldownWaitMs: null, cooldownWaitAt: null,

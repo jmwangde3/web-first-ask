@@ -60,13 +60,15 @@ test("#18 & #19: fan-out derives per-provider request-id and preserves safeToRes
 
 test("#21: broker POST /turns rejects 409 REQUEST_ID_CONFLICT when downloadDir differs", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-p32-hash-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
   const srv = await startBroker({
     home,
     mode: "tray",
     runner: { run: async () => ({ status: "completed", text: "done" }) },
   });
-  t.after(() => srv.close());
+  t.after(async () => {
+    await srv.close();
+    await rm(home, { recursive: true, force: true });
+  });
 
   const post = async (downloadDir) => {
     const r = await fetch(`${srv.url}/turns`, {

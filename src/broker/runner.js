@@ -211,6 +211,9 @@ export function createCdpRunner({
         ...(turn?.geminiMode != null ? { geminiMode: turn.geminiMode } : {}),
         ...(turn?.downloadDir != null ? { downloadDir: turn.downloadDir } : {}),
         ...(turn?.cleanupCreated ? { cleanupCreated: true } : {}),
+        ...(turn?.tempChat ? { tempChat: true } : {}),
+        ...(turn?.expectedModel != null ? { expectedModel: turn.expectedModel } : {}),
+        ...(turn?.strictModel ? { strictModel: true } : {}),
         ...(onWait ? { onWait } : {}),
         onProgress: (patch) => {
           if (patch && typeof patch === "object" && typeof onProgress === "function") {

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { WfaError } from "../errors.js";
+import { RESTRICTION_TITLE_PATTERN, RESTRICTION_URL_PATTERN } from "./risk-halt.js";
 import {
   generateMousePath,
   getLastCursor,
@@ -343,6 +344,10 @@ const DEFAULT_DOWNLOAD_TRIGGER_JS = `(() => {
     'button[aria-label="下载文件"]',
     'button[aria-label="Download file"]',
     'button[aria-label="Download"]',
+    'button[aria-label*="Download full size" i]',
+    'button[aria-label*="下载原图"]',
+    'button[aria-label*="Download image" i]',
+    'button[aria-label*="下载图片"]',
     'a[download]',
   ].join(", ");
   const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled);
@@ -411,6 +416,48 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
   return { clickedCount, labels, waitedMs: Date.now() - start };
 }
 
+
+export async function enableTempChat(cdp, sessionId, adapter, {
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  signal,
+} = {}) {
+  if (signal?.aborted) {
+    const err = new Error("Operation cancelled");
+    err.code = "CANCELLED";
+    throw err;
+  }
+  if (typeof adapter?.buildLocateTempChatButtonJs === "function") {
+    try {
+      const locRes = await cdp.send("Runtime.evaluate", {
+        expression: adapter.buildLocateTempChatButtonJs(),
+        returnByValue: true,
+      }, sessionId);
+      const loc = locRes?.result?.value;
+      if (loc?.found && loc?.active) {
+        return { applied: true, clickPath: "already_active" };
+      }
+      if (loc?.found && Number.isFinite(loc.x) && Number.isFinite(loc.y)) {
+        await humanClickAt(cdp, sessionId, loc.x, loc.y, { sleep, curved: true });
+        await sleep(200);
+        return { applied: true, clickPath: "trusted" };
+      }
+    } catch {}
+  }
+  if (typeof adapter?.buildEnableTempChatJs === "function") {
+    try {
+      const res = await cdp.send("Runtime.evaluate", {
+        expression: adapter.buildEnableTempChatJs(),
+        returnByValue: true,
+      }, sessionId);
+      const val = res?.result?.value;
+      if (val?.applied) {
+        return { applied: true, clickPath: val.alreadyActive ? "already_active" : "fallback_dom_click" };
+      }
+    } catch {}
+  }
+  return { applied: false, clickPath: null };
+}
+
 export async function ensureProviderMode(cdp, sessionId, adapter, targetMode, {
   timeoutMs = 10000,
   pollIntervalMs = 250,
@@ -422,13 +469,42 @@ export async function ensureProviderMode(cdp, sessionId, adapter, targetMode, {
     return { ok: true, skipped: true };
   }
   const expression = adapter.buildEnsureModeJs(targetMode);
+  const locateExpression = typeof adapter?.buildLocateModeButtonJs === "function"
+    ? adapter.buildLocateModeButtonJs(targetMode)
+    : null;
   const deadline = now() + timeoutMs;
   let last = null;
+  let trustedAttempted = false;
   while (now() < deadline) {
     if (signal?.aborted) {
       const err = new Error("Operation cancelled");
       err.code = "CANCELLED";
       throw err;
+    }
+    if (locateExpression && !trustedAttempted) {
+      try {
+        const locRes = await cdp.send("Runtime.evaluate", {
+          expression: locateExpression,
+          returnByValue: true,
+        }, sessionId);
+        const loc = locRes?.result?.value || null;
+        if (loc?.found && loc?.active) {
+          return { ok: true, active: true, switched: false, mode: loc.mode, placeholder: loc.placeholder || "", reason: "mode_active", clickPath: "already_active" };
+        }
+        if (loc?.found && Number.isFinite(loc.x) && Number.isFinite(loc.y)) {
+          trustedAttempted = true;
+          await humanClickAt(cdp, sessionId, loc.x, loc.y, { sleep, curved: true });
+          await sleep(Math.min(180, Math.max(0, deadline - now())));
+          const verifyRes = await cdp.send("Runtime.evaluate", {
+            expression: locateExpression,
+            returnByValue: true,
+          }, sessionId);
+          const verified = verifyRes?.result?.value || null;
+          if (verified?.found && verified?.active) {
+            return { ok: true, active: true, switched: true, mode: verified.mode, placeholder: verified.placeholder || "", reason: "mode_active", clickPath: "trusted" };
+          }
+        }
+      } catch {}
     }
     const res = await cdp.send("Runtime.evaluate", {
       expression,
@@ -437,7 +513,7 @@ export async function ensureProviderMode(cdp, sessionId, adapter, targetMode, {
     const val = res?.result?.value || null;
     last = val;
     if (val?.ok && val?.active) {
-      return val;
+      return { ...val, clickPath: val.switched ? "fallback_dom_click" : "already_active" };
     }
     if (val?.reason === "mode_button_not_found") {
       // Allow brief SPA hydration before failing.
@@ -530,6 +606,30 @@ export async function waitForEditor(cdp, sessionId, adapter, {
           return true;
         }
 
+        const isRestrictedPage = RESTRICTION_URL_PATTERN.test(val.url || "") || RESTRICTION_TITLE_PATTERN.test(val.title || "");
+        if (isRestrictedPage) {
+          const parked = await parkChallengedTab(cdp, sessionId);
+          const err = new WfaError(
+            "ACCOUNT_RESTRICTED",
+            `Account/service restriction detected for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
+            {
+              details: {
+                title: lastTitle,
+                url: lastUrl,
+                adapter: adapter.id,
+                restricted: true,
+                riskControlDetected: true,
+                stopImmediately: true,
+                bodyLength: lastBodyLength,
+                parked,
+              },
+            }
+          );
+          err.title = lastTitle;
+          err.url = lastUrl;
+          throw err;
+        }
+
         const titleMatches = challengePattern.test(val.title || "");
         const urlMatches = sorryUrlPattern.test(val.url || "");
         const hasPassword = Boolean(val.hasPassword);
@@ -554,7 +654,7 @@ export async function waitForEditor(cdp, sessionId, adapter, {
         }
       }
     } catch (err) {
-      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED") throw err;
+      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "ACCOUNT_RESTRICTED") throw err;
     }
     await sleep(pollIntervalMs);
   }
@@ -960,8 +1060,56 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     trace.beforeReadyState = before?.readyState ?? null;
     trace.beforeChipCount = before?.chipCount ?? null;
 
-    // 2. 若 adapter 需要触发前端上传前置动作（例如 Gemini / ChatGPT 展开菜单），先执行 buildUploadJs
-    if (typeof adapter.buildUploadJs === "function") {
+    // 2. 若 adapter 需要触发前端上传前置动作（例如 Gemini / ChatGPT 展开菜单），
+    // 优先走可信曲线点击（humanClickAt），未就绪再回退到 buildUploadJs（.click() 兜底）并记录路径。
+    trace.uploadClickPath = null;
+    if (adapter.uploadTriggerSelector) {
+      try {
+        const probeRes = await cdp.send("Runtime.evaluate", {
+          expression: `(() => {
+            if (document.querySelector(${JSON.stringify(selector)})) return { inputReady: true };
+            const el = document.querySelector(${JSON.stringify(adapter.uploadTriggerSelector)});
+            if (!el) return { found: false };
+            const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+            if (!r || r.width <= 0 || r.height <= 0) return { found: false };
+            return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`,
+          returnByValue: true,
+        }, sessionId);
+        const pv = probeRes?.result?.value;
+        if (pv?.found && Number.isFinite(pv.x) && Number.isFinite(pv.y)) {
+          await humanClickAt(cdp, sessionId, pv.x, pv.y, { sleep, curved: true });
+          await sleep(180);
+          if (adapter.uploadMenuItemSelector) {
+            const menuProbe = await cdp.send("Runtime.evaluate", {
+              expression: `(() => {
+                if (document.querySelector(${JSON.stringify(selector)})) return { inputReady: true };
+                const el = document.querySelector(${JSON.stringify(adapter.uploadMenuItemSelector)});
+                if (!el) return { found: false };
+                const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+                if (!r || r.width <= 0 || r.height <= 0) return { found: false };
+                return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+              })()`,
+              returnByValue: true,
+            }, sessionId);
+            const mv = menuProbe?.result?.value;
+            if (mv?.found && Number.isFinite(mv.x) && Number.isFinite(mv.y)) {
+              await humanClickAt(cdp, sessionId, mv.x, mv.y, { sleep, curved: true });
+              await sleep(180);
+            }
+          }
+          const readyCheck = await cdp.send("Runtime.evaluate", {
+            expression: `Boolean(document.querySelector(${JSON.stringify(selector)}))`,
+            returnByValue: true,
+          }, sessionId);
+          if (readyCheck?.result?.value === true) {
+            trace.uploadClickPath = "trusted";
+          }
+        }
+      } catch {}
+    }
+    if (trace.uploadClickPath !== "trusted" && typeof adapter.buildUploadJs === "function") {
+      trace.uploadClickPath = "fallback_dom_click";
       const uploadJs = adapter.buildUploadJs();
       if (uploadJs) {
         const evalRes = await cdp.send("Runtime.evaluate", {
@@ -1747,6 +1895,22 @@ export function classifyRunError(error) {
     return {
       state: "failed",
       code: "CONVERSATION_INVALIDATED",
+      detail: message,
+    };
+  }
+
+  if (
+    code === "ACCOUNT_RESTRICTED" ||
+    code === "SERVICE_USAGE_LIMIT" ||
+    code === "PROVIDER_RATE_LIMITED" ||
+    code === "RISK_CONTROL_DETECTED" ||
+    code === "RISK_CONTROL_HALTED" ||
+    RESTRICTION_URL_PATTERN.test(message) ||
+    RESTRICTION_TITLE_PATTERN.test(message)
+  ) {
+    return {
+      state: "needs_human",
+      code: code === "UNKNOWN_ERROR" ? "ACCOUNT_RESTRICTED" : code,
       detail: message,
     };
   }

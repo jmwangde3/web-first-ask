@@ -14,7 +14,7 @@ export const sendSelector = [
   'button[aria-label="发送消息"]',
 ].join(", ");
 export const challengeTitlePattern = /just a moment|please wait|checking your browser|cloudflare|verify you are human|人机验证|sign in|log in|登录/i;
-export const turnChallengeTitlePattern = /just a moment|please wait|checking your browser|cloudflare|verify you are human|security check|unusual traffic|请稍候|人机验证/i;
+export const turnChallengeTitlePattern = /just a moment|please wait|checking your browser|cloudflare|verify you are human|security check|unusual traffic|unusual activity|review service restriction|service usage limit|account restricted|请稍候|人机验证|查看服务使用限制|异常流量|异常活动|账号受限/i;
 export const uploadTriggerSelector = 'button[aria-label*="Upload" i], button[aria-label*="Attach" i], button[aria-label*="添加"], button[aria-label*="上传"], button[data-testid="file-upload-button"]';
 export const fileInputSelector = 'input[type="file"][data-testid="file-upload"], input[type="file"]';
 export const attachmentChipSelector = '[data-testid="file-thumbnail"], [data-testid*="attachment"], [class*="attachment-chip"], [class*="file-preview"]';
@@ -220,7 +220,27 @@ export function buildReadStateJs() {
     hasMobileComposer: false,
     signedIn,
     signedOut,
-    pageError: null,
+    activeModel: (() => {
+      const el = document.querySelector('[data-testid="model-selector-dropdown"], button[data-testid*="model-selector"]');
+      const t = el ? String(el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") : "";
+      return t || null;
+    })(),
+    pageError: (() => {
+      const alertEls = [...document.querySelectorAll('[role="alert"], [data-testid*="error"], [data-testid*="limit"], div[class*="text-danger"], div[class*="text-red-"]')];
+      for (const el of alertEls) {
+        const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+        if (r && (r.width <= 0 || r.height <= 0)) continue;
+        const txt = String(el.innerText || el.textContent || "").trim();
+        if (!txt) continue;
+        const isRateLimit = /limit|usage limit|review service restriction|service usage limit|reached (?:your|the) limit|too many requests|rate limit|try again later|429|达到限制|使用限制|查看服务使用限制|配额|额度已用尽|请求过于频繁|请稍后重试|次数过多/i.test(txt);
+        const isInvalidated = /conversation not found|chat not found|context length|maximum context|对话不存在|上下文过长|会话已失效/i.test(txt);
+        return {
+          reason: isInvalidated ? "conversation_invalidated" : (isRateLimit ? "provider_rate_limited" : "provider_error"),
+          message: txt.slice(0, 300),
+        };
+      }
+      return null;
+    })(),
   });
 })()`;
 }

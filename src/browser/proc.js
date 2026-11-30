@@ -263,3 +263,31 @@ export async function terminateProcessAndWait(pid, {
   }
   if (!(await wait(pid, 3000))) throw new Error("CHROME_KILL_FAILED");
 }
+
+export async function sinkWindowToBottom(pid, { platform = process.platform, execPs = runPowerShell } = {}) {
+  if (platform !== "win32") return { sunk: false, reason: "non_win32" };
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { sunk: false, reason: "invalid_pid" };
+  const script = [
+    `$ErrorActionPreference = 'Stop'`,
+    `Add-Type -TypeDefinition @"`,
+    `using System;`,
+    `using System.Runtime.InteropServices;`,
+    `public class WfaWin32Sink {`,
+    `  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);`,
+    `}`,
+    `"@`,
+    `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue`,
+    `if ($null -eq $p) { Write-Output 'no_process'; exit 0 }`,
+    `$hwnd = $p.MainWindowHandle`,
+    `for ($i = 0; $i -lt 15 -and $hwnd -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh(); $hwnd = $p.MainWindowHandle }`,
+    `if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'no_hwnd'; exit 0 }`,
+    `$ok = [WfaWin32Sink]::SetWindowPos($hwnd, [IntPtr]1, 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010)`,
+    `if ($ok) { Write-Output 'sunk' } else { Write-Output 'setwindowpos_failed' }`,
+  ].join("\n");
+  try {
+    const out = String(await execPs(script) || "").trim();
+    return out === "sunk" ? { sunk: true } : { sunk: false, reason: out || "unknown" };
+  } catch (err) {
+    return { sunk: false, reason: err?.message || "powershell_failed" };
+  }
+}

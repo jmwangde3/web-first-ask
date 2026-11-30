@@ -1,5 +1,6 @@
 export const id = "chatgpt";
 export const url = "https://chatgpt.com/";
+export const temporaryChatUrl = "https://chatgpt.com/?temporary-chat=true";
 export const editorSelector = '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea#mobile-composer-prompt, [role="textbox"][contenteditable="true"]';
 // 真机核实（2026-11-24）：生成中的停止按钮 aria-label 是「停止」（中文 UI），
 // 既没有 data-testid="stop-button" 也不在 <main> 内；旧选择器导致 stopVisible 恒为 false。
@@ -11,7 +12,7 @@ export const stopSelector = 'button[data-testid="stop-button"], button[aria-labe
 export const requiresCompletionActions = true;
 export const sendSelector = 'form:has([contenteditable="true"], textarea) button[type="submit"], button[data-testid="send-button"], button[type="submit"][aria-label="发送"], button[type="submit"][aria-label="Send"]';
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证/i;
-export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
+export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|unusual activity|cloudflare|review service restriction|service usage limit|account restricted|请稍候|正在确认您是真人|人机验证|查看服务使用限制|异常流量|异常活动|账号受限/i;
 
 // 附件上传契约（2026-11-28 真机核实）：ChatGPT 需先点击「添加文件等内容 / Add files」触发上传菜单与事件绑定，
 // 再对通用文件 input[type="file"]（aria-label="附加文件" 等，accept=null）注入文件。
@@ -326,7 +327,7 @@ ${ANSWER_BODY_READER_JS}
     if (!visible) continue;
     const txt = (el.innerText || el.textContent || "").trim();
     if (txt.length > 0) {
-      const isRateLimit = /limit|too many requests|rate limit|try again later|429|达到限制|请求过于频繁|请稍后重试|次数过多/i.test(txt);
+      const isRateLimit = /limit|usage limit|review service restriction|service usage limit|reached (?:your|the) limit|too many requests|rate limit|try again later|429|达到限制|使用限制|查看服务使用限制|配额|额度已用尽|上限|请求过于频繁|请稍后重试|次数过多/i.test(txt);
       const isInvalidated = /conversation not found|chat not found|context length|maximum context|对话不存在|上下文过长|会话已失效/i.test(txt);
       pageError = {
         reason: isInvalidated ? "conversation_invalidated" : (isRateLimit ? "provider_rate_limited" : "provider_error"),
@@ -348,6 +349,11 @@ ${ANSWER_BODY_READER_JS}
     loggedOut,
     hasProseMirror,
     hasMobileComposer,
+    activeModel: (() => {
+      const btn = document.querySelector('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model selector" i]');
+      const t = btn ? String(btn.innerText || btn.textContent || "").trim().replace(/\\s+/g, " ") : "";
+      return t || null;
+    })(),
     pageError,
   });
 })()`;
