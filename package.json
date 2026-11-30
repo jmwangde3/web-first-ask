@@ -1,7 +1,7 @@
 {
   "name": "web-first-ask",
   "version": "1.2.0",
-  "description": "A Codex-first CLI for context-aware web AI delegation, safe task recovery and staged code application through ask-bridge.",
+  "description": "A zero-runtime-dependency local CLI for native CDP delegation to ChatGPT, Gemini and Claude web sessions.",
   "type": "module",
   "private": false,
   "license": "MIT",
@@ -18,7 +18,9 @@
   "keywords": [
     "codex",
     "chatgpt",
-    "ask-bridge",
+    "gemini",
+    "claude",
+    "cdp",
     "cli",
     "agent-skill",
     "multi-provider"

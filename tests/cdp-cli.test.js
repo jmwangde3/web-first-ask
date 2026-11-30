@@ -92,6 +92,7 @@ test("runCdpTurn: full successful flow with SAFE_START, verifies driver.submitTu
     mode: "background",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecoverBrowser,
       connectCdp: async (port) => {
         assert.equal(port, 9222);
@@ -113,7 +114,10 @@ test("runCdpTurn: full successful flow with SAFE_START, verifies driver.submitTu
     mode: "background",
     reused: false,
   });
-  assert.ok(cdpSentMethods.includes("Target.closeTarget"), "tab must be closed in finally");
+  // R36/item 6 (N2): the completed one-shot work tab is retained, not
+  // closed — the multi-session task protocol needs the tab alive for a
+  // later read by taskId / targetId.
+  assert.ok(!cdpSentMethods.includes("Target.closeTarget"), "tab must NOT be closed on finish (R36 N2)");
 });
 
 test("runCdpTurn: recoverBrowser returns RECOVERY_REQUIRED -> returns status needs_human and connectCdp is never called", async () => {
@@ -131,6 +135,7 @@ test("runCdpTurn: recoverBrowser returns RECOVERY_REQUIRED -> returns status nee
     prompt: "Hello",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecoverBrowser,
       connectCdp: async () => {
         connectCdpCalled = true;
@@ -167,9 +172,11 @@ test("runCdpTurn: waitForCompletion returns stalled -> correctly passes through 
 
   const result = await runCdpTurn({
     provider: "gemini",
+    geminiMode: "chat",
     prompt: "Explain relativity",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({
         action: "ADOPT",
         reason: "verified",
@@ -206,6 +213,7 @@ test("runCdpTurn: driver throws EDITOR_NOT_FOUND -> returns status failed and re
     prompt: "Hello",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({
         action: "SAFE_START",
         reason: "no_lock_profile_free",
@@ -242,6 +250,7 @@ test("T1: onSendIntent throws -> journal_unwritable, countsForCooldown false", a
     prompt: "Hello",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({
         action: "SAFE_START",
         reason: "no_lock_profile_free",
@@ -286,6 +295,7 @@ test("T6: draft replaced then submit fails -> error evidence includes replacedCh
     prompt: "Hello",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({
         action: "SAFE_START",
         reason: "no_lock_profile_free",
@@ -329,6 +339,7 @@ test("runCdpTurn: cancellation after typePrompt preserves typedChars and replace
     prompt: "Hello",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({
         action: "SAFE_START",
         reason: "no_lock_profile_free",
@@ -371,6 +382,7 @@ test("runCdpTurn: cancellation before typePrompt leaves evidence as null", async
     prompt: "Hello",
     minIntervalMs: 0,
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({
         action: "SAFE_START",
         reason: "no_lock_profile_free",
@@ -465,6 +477,7 @@ test("runCdpCommand status: reports running when broker.json exists, returns cod
     stdout,
     stderr,
     readBrokerRecord: async () => record,
+    isInstanceAlive: async () => true,
   });
 
   assert.equal(res.code, 0);
@@ -478,11 +491,59 @@ test("runCdpCommand status: reports running when broker.json exists, returns cod
     stdout,
     stderr,
     readBrokerRecord: async () => record,
+    isInstanceAlive: async () => true,
   });
   assert.equal(resJson.code, 0);
   const parsed = JSON.parse(stdout.output);
   assert.equal(parsed.instanceId, "inst-1234");
   assert.equal(parsed.pid, 7777);
+});
+
+test("runCdpCommand status: a stale broker.json record (dead pid/port) is reported as not running, not as live", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+
+  const staleRecord = {
+    instanceId: "inst-dead",
+    pid: 33744,
+    port: 44954,
+    mode: "background",
+    startedAt: "2026-11-26T00:00:00.000Z",
+  };
+
+  const res = await runCdpCommand(["status"], {
+    stdout,
+    stderr,
+    readBrokerRecord: async () => staleRecord,
+    isInstanceAlive: async () => false,
+  });
+  assert.equal(res.code, 0);
+  assert.equal(stdout.output.trim(), "broker: not running");
+  assert.ok(!stdout.output.includes("33744"), "dead pid must not be printed as live");
+
+  stdout.clear();
+  const resJson = await runCdpCommand(["status", "--json"], {
+    stdout,
+    stderr,
+    readBrokerRecord: async () => staleRecord,
+    isInstanceAlive: async () => false,
+  });
+  assert.equal(resJson.code, 0);
+  const parsed = JSON.parse(stdout.output);
+  assert.equal(parsed.running, false);
+  assert.equal(parsed.alive, false);
+  assert.equal(parsed.pid, undefined);
+
+  // A failing liveness probe is treated the same as dead, never as live.
+  stdout.clear();
+  const resThrow = await runCdpCommand(["status", "--json"], {
+    stdout,
+    stderr,
+    readBrokerRecord: async () => staleRecord,
+    isInstanceAlive: async () => { throw new Error("probe failed"); },
+  });
+  assert.equal(resThrow.code, 0);
+  assert.equal(JSON.parse(stdout.output).running, false);
 });
 
 test("runCdpCommand status: reports 'broker: not running' when broker.json is missing, returns code: 0", async () => {
@@ -1033,7 +1094,7 @@ test("wfa cdp login: Browser.close rejects - still exits 0", async () => {
 
   assert.equal(res.code, 0);
   assert.match(stdout.output, /logged in as a@b\.c/);
-  assert.match(stdout.output, /session persisted; later runs restore it with --restore-last-session/);
+  assert.match(stdout.output, /session persisted in the profile; later runs reuse the same profile/);
 });
 
 test("wfa cdp login: exits 0 even when Browser.close never resolves", async () => {
@@ -1068,7 +1129,7 @@ test("wfa cdp login: exits 0 even when Browser.close never resolves", async () =
   assert.equal(res.code, 0);
   assert.equal(browserCloseSent, 1, "Browser.close was sent exactly once");
   assert.match(stdout.output, /hang@b\.c/);
-  assert.match(stdout.output, /session persisted; later runs restore it with --restore-last-session/);
+  assert.match(stdout.output, /session persisted in the profile; later runs reuse the same profile/);
 });
 
 test("launch.js: the argument list contains the shared switches for all browser modes", async () => {
@@ -1078,10 +1139,24 @@ test("launch.js: the argument list contains the shared switches for all browser 
   for (const mode of ["background", "visible", "headless", "headful"]) {
     // 1. Direct argument builder check
     const args = buildChromeArgs({ userDataDir: "/tmp/profile", mode });
-    assert.ok(args.includes("--restore-last-session"), `args for ${mode} must include --restore-last-session`);
-    assert.ok(args.includes("--disable-background-timer-throttling"), `args for ${mode} must include --disable-background-timer-throttling`);
-    assert.ok(args.includes("--disable-backgrounding-occluded-windows"), `args for ${mode} must include --disable-backgrounding-occluded-windows`);
-    assert.ok(args.includes("--disable-renderer-backgrounding"), `args for ${mode} must include --disable-renderer-backgrounding`);
+    // D10: --restore-last-session was removed 2026-11-26; login does not depend on it
+    // and restoring every historical tab on launch can trigger Google /sorry.
+    assert.ok(!args.includes("--restore-last-session"), `args for ${mode} must not include --restore-last-session`);
+    // R14 item 1 (2026-11-27, round 14): the --disable-background-* /
+    // --disable-renderer-backgrounding switches are RESTORED — F13
+    // removed them as non-default automation markers, but the round-13
+    // live verification (REPORT-a48b0b53.md) showed background tabs get
+    // throttled without them and the submit never executes, so the
+    // default background mode becomes intermittently unusable. They are
+    // necessary for background mode, not optional.
+    for (const flag of [
+      "--disable-background-networking",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+    ]) {
+      assert.ok(args.includes(flag), `args for ${mode} must include ${flag}`);
+    }
     assert.ok(args.includes("--disable-session-crashed-bubble"), `args for ${mode} must include --disable-session-crashed-bubble`);
     assert.ok(args.includes("--hide-crash-restore-bubble"), `args for ${mode} must include --hide-crash-restore-bubble`);
     assert.ok(
@@ -1089,8 +1164,7 @@ test("launch.js: the argument list contains the shared switches for all browser 
       `args for ${mode} must include --force-webrtc-ip-handling-policy=disable_non_proxied_udp`
     );
     const noFirstRunIdx = args.indexOf("--no-first-run");
-    const restoreIdx = args.indexOf("--restore-last-session");
-    assert.equal(restoreIdx, noFirstRunIdx + 1, "--restore-last-session must be placed next to --no-first-run");
+    assert.ok(noFirstRunIdx >= 0, `--no-first-run must be present for ${mode}`);
 
     // 2. Fake spawn via launchChrome check
     let spawnedArgs = null;
@@ -1115,7 +1189,7 @@ test("launch.js: the argument list contains the shared switches for all browser 
     } catch {}
 
     assert.ok(spawnedArgs, `spawn must have been called for mode ${mode}`);
-    assert.ok(spawnedArgs.includes("--restore-last-session"), `spawned args for ${mode} must include --restore-last-session`);
+    assert.ok(!spawnedArgs.includes("--restore-last-session"), `spawned args for ${mode} must not include --restore-last-session`);
     assert.ok(spawnedArgs.includes("--disable-session-crashed-bubble"), `spawned args for ${mode} must include --disable-session-crashed-bubble`);
     assert.ok(spawnedArgs.includes("--hide-crash-restore-bubble"), `spawned args for ${mode} must include --hide-crash-restore-bubble`);
     assert.ok(
@@ -1227,11 +1301,12 @@ test("wfa cdp login: Gemini login where both selectors match - exits 1 (signed-o
   assert.match(stdout.output, /login not detected within 1s/);
 });
 
-test("wfa cdp login: off-origin ticks for two polls then on-origin success - exits 0, Browser.close sent once, prints user", async () => {
+test("wfa cdp login: off-origin ticks for two polls then on-origin success - exits 0, Browser.close sent once, prints user, never navigates without opt-in", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let pollCount = 0;
   let browserCloseCount = 0;
+  let navigateCount = 0;
 
   const mockCdp = {
     send: async (method) => {
@@ -1266,6 +1341,10 @@ test("wfa cdp login: off-origin ticks for two polls then on-origin success - exi
         browserCloseCount++;
         return {};
       }
+      if (method === "Page.navigate") {
+        navigateCount++;
+        return {};
+      }
       return {};
     },
     close: () => {},
@@ -1283,11 +1362,64 @@ test("wfa cdp login: off-origin ticks for two polls then on-origin success - exi
 
   assert.equal(res.code, 0);
   assert.equal(browserCloseCount, 1, "Browser.close sent once");
+  assert.equal(navigateCount, 0, "D12: no redirect without --recover-off-origin");
   assert.match(stdout.output, /a@b\.c/);
   assert.match(stdout.output, /waiting for the redirect to finish \(on auth\.openai\.com\)/);
 });
 
-test("wfa cdp login: 45s of off-origin ticks - Page.navigate sent once or twice, never more than twice", async () => {
+test("wfa cdp login: 45s of off-origin ticks WITH --recover-off-origin - Page.navigate sent once or twice, never more than twice", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  let navigateCount = 0;
+  let virtualTime = 0;
+
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        // The D12 sign-in form check runs before a redirect; no form here.
+        if (typeof params?.expression === "string" && params.expression.includes("wfa-signin-form-check")) {
+          return { result: { value: { hasForm: false, matched: [], twoFa: false } } };
+        }
+        return {
+          result: {
+            value: {
+              loggedIn: false,
+              user: null,
+              title: "Sign in to OpenAI",
+              origin: "https://auth.openai.com",
+              offOrigin: true,
+            },
+          },
+        };
+      }
+      if (method === "Page.navigate") {
+        navigateCount++;
+        return {};
+      }
+      return {};
+    },
+    close: () => {},
+  };
+
+  const res = await runCdpCommand(["login", "--provider", "chatgpt", "--timeout", "150", "--recover-off-origin"], {
+    stdout,
+    stderr,
+    recoverBrowser: async () => ({ action: "ADOPT", chrome: { pid: 1, port: 9222 } }),
+    connectCdp: async () => mockCdp,
+    driver: { openTab: async () => ({ targetId: "t", sessionId: "s" }) },
+    now: () => virtualTime,
+    sleep: async () => {
+      virtualTime += 50000;
+    },
+    pollIntervalMs: 1,
+    offOriginThresholdMs: 45000,
+  });
+
+  assert.equal(res.code, 1);
+  assert.equal(navigateCount, 2, "Page.navigate attempted at most twice");
+});
+
+test("wfa cdp login: D12 default - 45s of off-origin ticks WITHOUT --recover-off-origin never navigates", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let navigateCount = 0;
@@ -1332,7 +1464,61 @@ test("wfa cdp login: 45s of off-origin ticks - Page.navigate sent once or twice,
   });
 
   assert.equal(res.code, 1);
-  assert.equal(navigateCount, 2, "Page.navigate attempted at most twice");
+  assert.equal(navigateCount, 0, "D12: the tab is left alone unless --recover-off-origin is passed");
+});
+
+test("wfa cdp login: D12 opt-in - a sign-in form present blocks the redirect", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  let navigateCount = 0;
+  let formChecks = 0;
+  let virtualTime = 0;
+
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        if (typeof params?.expression === "string" && params.expression.includes("wfa-signin-form-check")) {
+          formChecks++;
+          return { result: { value: { hasForm: true, matched: ['input[type="password"]'], twoFa: false } } };
+        }
+        return {
+          result: {
+            value: {
+              loggedIn: false,
+              user: null,
+              title: "Sign in to OpenAI",
+              origin: "https://auth.openai.com",
+              offOrigin: true,
+            },
+          },
+        };
+      }
+      if (method === "Page.navigate") {
+        navigateCount++;
+        return {};
+      }
+      return {};
+    },
+    close: () => {},
+  };
+
+  const res = await runCdpCommand(["login", "--provider", "chatgpt", "--timeout", "150", "--recover-off-origin"], {
+    stdout,
+    stderr,
+    recoverBrowser: async () => ({ action: "ADOPT", chrome: { pid: 1, port: 9222 } }),
+    connectCdp: async () => mockCdp,
+    driver: { openTab: async () => ({ targetId: "t", sessionId: "s" }) },
+    now: () => virtualTime,
+    sleep: async () => {
+      virtualTime += 50000;
+    },
+    pollIntervalMs: 1,
+    offOriginThresholdMs: 45000,
+  });
+
+  assert.equal(res.code, 1);
+  assert.ok(formChecks >= 1, "the form check ran before any redirect");
+  assert.equal(navigateCount, 0, "D12: never redirect while a sign-in form is present");
 });
 
 test("wfa cdp login: on-origin false forever with 1s timeout - exit 1, no Browser.close, no navigate", async () => {

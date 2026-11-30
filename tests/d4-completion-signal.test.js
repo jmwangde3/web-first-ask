@@ -123,7 +123,7 @@ test("gemini pending 存在时不得 completed", async () => {
   assert.ok(res.elapsedMs >= 180000);
 });
 
-test("gemini pending 冻结后 180s 退出 stalled", async () => {
+test("gemini pending 冻结后 180s 进入 continued-wait，预算耗尽后 stalled", async () => {
   let virtualTime = 0;
   const fixedText = "Fixed 23 chars answer!!";
 
@@ -151,7 +151,8 @@ test("gemini pending 冻结后 180s 退出 stalled", async () => {
 
   assert.equal(res.status, "stalled");
   assert.equal(res.reason, "no_progress");
-  assert.equal(res.elapsedMs, 180000);
+  assert.equal(res.elapsedMs, 780000);
+  assert.equal(res.evidence.stallDecision.type, "stall_continued_wait_exhausted");
 });
 
 test("gemini pending 清零后正常完成", async () => {
@@ -254,9 +255,10 @@ test("gemini pending 变化刷新 stall 计时", async () => {
   });
 
   assert.ok(seenTimes.includes(180000));
-  assert.equal(res.status, "stalled");
-  assert.equal(res.reason, "no_progress");
-  assert.equal(res.elapsedMs, 360000);
+  assert.equal(res.status, "needs_human");
+  assert.equal(res.reason, "hard_timeout");
+  assert.equal(res.elapsedMs, 900000);
+  assert.equal(res.evidence.stallDecisions[0].type, "stall_alive_continued");
 });
 
 test("chatgpt 行为零变化", async () => {
@@ -347,7 +349,7 @@ test("G3 R2: 长思考正文冻结 5 分钟后恢复增长并出现完成信号 
   assert.equal(res.elapsedMs, 309000);
 });
 
-test("G3 R2: 永久断流正文与 pending 都不动，达到超时前退出 stalled 且不无限挂起", async () => {
+test("G3 R2: 永久断流但页面仍报告 pending 时，硬超时终止 continued-wait", async () => {
   let virtualTime = 0;
 
   const mockCdp = createStateCdp(() => ({
@@ -371,8 +373,8 @@ test("G3 R2: 永久断流正文与 pending 都不动，达到超时前退出 sta
     },
   });
 
-  assert.equal(res.status, "stalled");
-  assert.equal(res.reason, "no_progress");
-  assert.equal(res.elapsedMs, 420000);
-  assert.ok(res.elapsedMs <= 900000);
+  assert.equal(res.status, "needs_human");
+  assert.equal(res.reason, "hard_timeout");
+  assert.equal(res.elapsedMs, 900000);
+  assert.equal(res.evidence.stallDecisions[0].type, "stall_alive_continued");
 });

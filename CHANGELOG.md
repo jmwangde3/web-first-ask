@@ -1,26 +1,50 @@
 # Changelog
 
-## 1.0.0 - Unreleased
+## 1.2.0 - Unreleased
 
-First stable release. The native CDP engine (`wfa cdp`) and its front-end queue
-(`wfa broker`) are now the default browser path, with `ask-bridge` retained only
-as a legacy fallback for `wfa ask` / `code` / `compare`. This release hardens the
-CDP turn lifecycle end to end:
+This patch completes the native CDP path against `docs/requirements.md` and the
+D1–D16 / F1–F13 backlog, while keeping live-browser-only claims explicitly
+unverified when this environment cannot perform them.
 
-- Prompt typing selects and replaces existing draft content with read-back
-  validation (`PROMPT_NOT_TYPED`); sends go through scoped `sendSelector` clicks
-  with single-fire semantics (`SEND_BUTTON_*`, `SEND_UNCONFIRMED`), no Enter
-  fallback and no automatic retry.
-- Page-level rate limit / provider errors fast-fail with an `answerTurns`-guarded
-  check; a per-provider cooldown (`last-turn.json`, cross-process lock) is
-  enforced by both `cdp ask` and `broker`, with `--min-interval`.
-- `waitForCompletion` adds `unresolvedGraceMs` so fast short answers are not
-  falsely failed by an empty first read, with a second confirmation before
-  `MESSAGE_SELECTOR_UNRESOLVED`.
-- Broker journals committed prompts; a broker that dies after send reports its
-  turn as orphaned and refuses a blind resend with 409
-  `previously_submitted_uncertain`, surfaced clearly by the CLI in text and JSON.
-- Send selectors aligned to current ChatGPT/Gemini DOM. 364 tests pass.
+### Patch notes
+
+- **Concurrency decision:** `docs/requirements.md` §II.2 prevails over the
+  conflicting older one-per-provider wording in `AGENTS.md`. The broker
+  supports four concurrent generations per provider and eight total, including
+  four Gemini plus four ChatGPT. `AGENTS.md`, CLI help and the README now state
+  the same rule. The per-conversation turn lock remains exclusive.
+- Hardened broker instance/turn locks and JSON state replacement with bounded
+  retries for transient Windows `EPERM`, `EBUSY` and `EACCES`; persistent errors
+  still fail closed. No unbounded retry or lock stealing was added.
+- Completed the native provider paths for Gemini Task mode, ChatGPT/Gemini
+  fan-out, verified `FILE:` extraction, provider downloads, optional Claude
+  adapter registration, repository-bundle fallback, cleanup, pacing, bilingual
+  selectors, diagnostics and the reduced agent Skill.
+- Added challenge parking, target activation before reads, opt-in off-origin
+  recovery, multiline composer read-back normalization, a doctor downgrade for
+  missing legacy ask-bridge, and bounded sidebar scrolling for cleanup.
+- D5 now treats the 420-second boundary as a liveness classification point:
+  responsive pages with a positive pending count continue under a bounded wait
+  budget. A frozen positive pending count is **not** treated as completion;
+  the hard timeout remains authoritative. `modelTextChars` is retained as a
+  length-only progress signal, not answer content.
+- Removed prompt previews and prompt fragments from turn metadata and mismatch
+  diagnostics. Automatic debug entries use safe static summaries rather than
+  arbitrary exception messages that may contain prompt/response text. Full
+  answers remain separate result artifacts.
+- Bulk cleanup reuses one provider tab, limits deletion to WFA-created
+  conversations, and applies randomized per-action and inter-batch pauses.
+- F10 keystroke timing and curved mouse trajectories remain deferred/opt-in;
+  the default interaction path uses randomized trusted CDP clicks.
+
+### Verification limits
+
+Automated tests use mocked provider DOMs and filesystem fault injection. The
+reference snapshots contain partial live evidence for Claude send/read/delete,
+but this patch did not rerun those flows or the full login/attachment/download
+matrix. Windows foreground behavior after target activation and real Windows
+file-sharing semantics also remain unverified; see `docs/backlog.md` and
+`docs/provider-capabilities.md`.
 
 ## 0.2.10 - Unreleased
 

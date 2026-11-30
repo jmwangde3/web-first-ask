@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { getHomeDir } from "../paths.js";
 
+import { retryTransientFs } from "../util.js";
 export function hashPrompt(prompt) {
   return createHash("sha256").update(String(prompt ?? "")).digest("hex");
 }
@@ -17,7 +17,7 @@ export async function recordCommit(home, { turnId, provider, promptSha256, conve
     throw new Error("INVALID_TURN_ID");
   }
   const dir = getJournalDir(home);
-  await mkdir(dir, { recursive: true });
+  await retryTransientFs(() => mkdir(dir, { recursive: true }));
   const target = path.join(dir, `${turnId}.json`);
   const temporary = `${target}.tmp-${process.pid}-${randomUUID()}`;
   const record = {
@@ -28,19 +28,12 @@ export async function recordCommit(home, { turnId, provider, promptSha256, conve
     conversationId: conversationId ?? null,
     submittedAt: submittedAt ?? new Date().toISOString(),
   };
-  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await retryTransientFs(() => writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 }));
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await rename(temporary, target);
-        return record;
-      } catch (err) {
-        if (attempt || !["EPERM", "EBUSY"].includes(err?.code)) throw err;
-        await sleep(50);
-      }
-    }
+    await retryTransientFs(() => rename(temporary, target));
+    return record;
   } finally {
-    await rm(temporary, { force: true }).catch(() => {});
+    await retryTransientFs(() => rm(temporary, { force: true })).catch(() => {});
   }
 }
 
@@ -48,7 +41,7 @@ export async function clearCommit(home, turnId) {
   if (!turnId) return;
   const target = path.join(getJournalDir(home), `${turnId}.json`);
   try {
-    await rm(target, { force: true });
+    await retryTransientFs(() => rm(target, { force: true }));
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
   }
@@ -60,23 +53,24 @@ export async function readCommit(home, turnId) {
     return null;
   }
   const target = path.join(getJournalDir(home), `${turnId}.json`);
+  let content;
   try {
-    const content = await readFile(target, "utf8");
-    const record = JSON.parse(content);
-    if (record?.schema === 1 && record?.turnId === turnId && record?.provider && record?.promptSha256 && record?.submittedAt) {
-      return record;
-    }
-    return null;
-  } catch {
-    return null;
+    content = await retryTransientFs(() => readFile(target, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
   }
+  let record;
+  try { record = JSON.parse(content); } catch { return null; }
+  if (record?.schema === 1 && record?.turnId === turnId && record?.provider && record?.promptSha256 && record?.submittedAt) return record;
+  return null;
 }
 
 export async function listOrphans(home) {
   const dir = getJournalDir(home);
   let files;
   try {
-    files = await readdir(dir);
+    files = await retryTransientFs(() => readdir(dir));
   } catch (err) {
     if (err?.code === "ENOENT") return [];
     throw err;
@@ -84,14 +78,18 @@ export async function listOrphans(home) {
   const orphans = [];
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
+    let content;
     try {
-      const content = await readFile(path.join(dir, file), "utf8");
+      content = await retryTransientFs(() => readFile(path.join(dir, file), "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    try {
       const record = JSON.parse(content);
-      if (record?.schema === 1 && record?.turnId && record?.provider && record?.promptSha256 && record?.submittedAt) {
-        orphans.push(record);
-      }
+      if (record?.schema === 1 && record?.turnId && record?.provider && record?.promptSha256 && record?.submittedAt) orphans.push(record);
     } catch {
-      // Ignored: a truncated journal file must not crash the broker
+      // Ignore a corrupt journal record, but never hide filesystem access errors.
     }
   }
   orphans.sort((a, b) => {
@@ -104,11 +102,25 @@ export async function listOrphans(home) {
   return orphans;
 }
 
-export async function findCommitted(home, { provider, promptSha256 } = {}) {
+// Same-conversation test for the orphan gate. An orphan only blocks a
+// retry when the conversation identity is the same — or unknown on either
+// side. Unknown stays conservative: a turn submitted without a
+// conversation key, or an orphan recorded before keys were stored, must
+// still block, because it might be the same conversation and the prompt
+// must never be auto-resent while its submission is uncertain.
+function sameConversation(stored, queried) {
+  const s = typeof stored === "string" && stored.trim() ? stored : null;
+  const q = typeof queried === "string" && queried.trim() ? queried : null;
+  if (s === null || q === null) return true;
+  return s === q;
+}
+
+export async function findCommitted(home, { provider, promptSha256, conversationId } = {}) {
   if (!provider || !promptSha256) return null;
   const orphans = await listOrphans(home);
   for (const orphan of orphans) {
-    if (orphan.provider === provider && orphan.promptSha256 === promptSha256) {
+    if (orphan.provider === provider && orphan.promptSha256 === promptSha256 &&
+        sameConversation(orphan.conversationId, conversationId)) {
       return orphan;
     }
   }

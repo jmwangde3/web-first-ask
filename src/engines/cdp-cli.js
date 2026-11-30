@@ -8,30 +8,49 @@ import { connectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
 import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
+import * as claudeAdapter from "../browser/adapters/claude.js";
 import { sleep as defaultSleep } from "../util.js";
 import { readBrokerRecord, isInstanceAlive } from "../broker/lifecycle.js";
-import { ensureBroker, createTurn, waitForTurn, waitForSubmission } from "../broker/client.js";
+import { ensureBroker, createTurn, waitForTurn, waitForSubmission, diagnoseBrokerUnreachable } from "../broker/client.js";
 import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "./cdp-engine.js";
+import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
+import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
+import { prepareTaskSubmission as defaultPrepareTaskSubmission, completeTaskSubmission as defaultCompleteTaskSubmission, bindTaskTarget as defaultBindTaskTarget, readTaskRecord as defaultReadTaskRecord } from "../task-protocol.js";
+import { extractFileBlocksToDisk as defaultExtractFileBlocks } from "../stage.js";
 
 const DEFAULT_ADAPTERS = {
   chatgpt: chatgptAdapter,
   gemini: geminiAdapter,
+  // F5: Claude adapter registered here (login + ask validation). The
+  // broker turn validation and conversation store still only accept
+  // chatgpt/gemini — see the F5 note in cdp-engine.js.
+  claude: claudeAdapter,
 };
 
 const VALUE_FLAGS = new Set([
   "provider",
+  "providers",
+  "retry-provider",
+  "run-dir",
+  "out-dir",
+  "download-dir",
+  "input",
   "prompt",
   "prompt-file",
   "mode",
+  "gemini-mode",
+  "code-task-format",
   "timeout",
   "settle",
   "chrome-path",
   "min-interval",
   "conversation-id",
   "request-id",
+  "run-id",
   "workspace",
   "file",
   "url",
@@ -75,6 +94,47 @@ function parseArgs(argv) {
   return { positional, options };
 }
 
+// Round 16, item 5 — --json output must be exactly one JSON document on
+// stdout. Round 15 (REPORT-e586357d) corrupted a captured ask2 JSON: a
+// `[cdp] cleanup:` line landed in the same capture as the JSON, so the
+// file was not valid JSON while the broker record was intact. Two causes:
+//   (a) process.stdout is asynchronous when redirected to a file/pipe
+//       while process.stderr is synchronous, so a fire-and-forget
+//       stdout.write of a large JSON flushes in chunks and a later
+//       stderr.write can land in the middle of it (reproduced: a
+//       post-JSON stderr line at byte 131153 of a 200 KB JSON through a
+//       merged pipe). Build the complete string first, write it in one
+//       call, and wait for the flush before returning, so no later log
+//       line can overtake it. Injected test streams append
+//       synchronously, so they resolve immediately; only the real
+//       process.stdout awaits the write callback.
+//   (b) the `[cdp] cleanup:` line itself (see the two cleanup sites
+//       below) is not emitted in --json mode: the cleanup outcome is
+//       already in the JSON payload (result.cleanup), and the line is
+//       otherwise emitted on every completed one-off --json ask, so any
+//       capture that merges stdout and stderr is corrupted by it.
+// Residual hazard (out of this item's scope): other stderr diagnostics
+// emitted during a --json run (code-task, cooldown, repo-fallback,
+// stage-skipped, 40-turn warnings) would still land in a merged
+// capture. Keep stdout and stderr separate when parsing --json output.
+// Round 36, item 4a: closed for the ask path — every diagnostic above
+// is now either already in the JSON payload (repoFallback, codeTask,
+// cleanup, evidence.conversationWarning, sendCommittedAt) or recorded
+// into it (stageError), so the stderr line is suppressed in --json
+// mode and a merged capture stays one valid JSON document. The `wfa:`
+// error lines stay: they are the failure contract, emitted only when
+// no JSON document is printed on that path.
+async function writeJson(stdout, value) {
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  if (stdout !== process.stdout) {
+    stdout.write(text);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 function readStdin(firstByteTimeoutMs = 400) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -98,24 +158,109 @@ function printCdpHelp(stdout = process.stdout) {
   stdout.write(`web-first-ask (wfa) — CDP Browser Kernel Engine
 
 Commands:
-  wfa cdp ask    --provider <chatgpt|gemini> (--prompt <text> | --prompt-file <path> | stdin)
-                 [--mode background|visible|headless] [--conversation-id <id>] [--request-id <id>] [--json]
+  wfa cdp ask    --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
+                 [--mode background|visible|headless] [--gemini-mode chat|task] [--conversation-id <id>] [--request-id <id>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
-                 [--file <path|glob|dir>] [--no-stage] [--no-wait] [--workspace <dir>]
+                 [--file <path|glob|dir>] [--download-dir <dir>] [--no-stage] [--no-wait] [--no-cleanup] [--workspace <dir>]
+  wfa cdp ask    --providers <chatgpt,gemini[,claude]> (--prompt <text> | --prompt-file <path> | stdin)
+                 [--mode background|visible|headless] [--serial] [--out-dir <dir>] [--json]
+                 [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
+                 [--file <path|glob|dir>] [--no-stage] [--no-wait] [--no-cleanup] [--workspace <dir>]
+                 Fan-out (F2): same brief to each selected provider in parallel,
+                 each answer to <runDir>/<provider>/response.md, run record
+                 <runDir>/fanout.json. The broker independently permits up to
+                 four concurrent generations per provider and eight total.
+                 --serial makes this fan-out invocation sequential.
+  wfa cdp ask    --retry-provider <chatgpt|gemini|claude> --run-dir <dir>
+                 (--prompt <text> | --prompt-file <path> | stdin) [--json] [--no-cleanup]
+                 Retry exactly one failed provider of a recorded fan-out run.
+                 The prompt must hash to the recorded brief, and only a
+                 definite pre-submit failure may be retried.
   wfa cdp read   (--url <conversation-url> | --task-id <id>)
-                 [--provider <chatgpt|gemini>] [--mode background|visible|headless]
+                 [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp status [--json]
-  wfa cdp login  [--provider <chatgpt|gemini>] [--mode visible|background]
-                 [--timeout <seconds>] [--json]
+  wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
+                 [--timeout <seconds>] [--json] [--recover-off-origin]
+  wfa cdp extract --input <answer.md> --out-dir <dir> [--json]
+                 Extract FILE: blocks from a provider answer to disk (F3),
+                 with an integrity self-check; a truncated answer is
+                 refused, nothing is written. Never writes into a repo.
+  wfa cdp cleanup [--provider <chatgpt|gemini|claude>] [--conversation-id <id>]
+                 [--run-id <id>] [--all] [--url <url>] [--force] [--keep-unfinished] [--keep-named] [--dry-run] [--json]
+                 Delete only the conversations this tool created (F7);
+                 pre-existing conversations are never touched, and a
+                 second run deletes nothing. --dry-run lists what would
+                 be deleted without opening a browser. --url (R31) deletes
+                 exactly one conversation by URL — the one-off sessions
+                 the store never sees — and rejects any other URL.
+                 Bulk mode (D11) uses ONE provider tab for the whole sweep,
+                 navigates it to each conversation in turn, waits a
+                 randomized 4–6 s between deletes and 10–20 s between
+                 batches. Completed one-off asks auto-delete their new
+                 conversation unless --no-cleanup is supplied; named and
+                 non-completed turns are retained. This command is the
+                 explicit trigger for stored-session bulk cleanup.
 
 Options:
-  --provider <name>          chatgpt or gemini
+  --provider <name>          chatgpt, gemini, or claude
+  --download-dir <dir>       F4: after a completed turn, capture provider-produced
+                             downloads into this directory (size + SHA-256 verified);
+                             recorded on the turn as downloads[]
+  --providers <a,b>          Fan-out (F2): comma-separated chatgpt, gemini, claude providers for one brief
+  --serial                   Fan-out (F2): run providers one after another
+  --out-dir <dir>            Fan-out (F2): run directory for per-provider files (default: <home>/runs/<runId>)
+  --retry-provider <name>    Fan-out retry (F2): retry one provider of a recorded run; requires --run-dir
+  --run-dir <dir>            Fan-out retry (F2): run directory holding fanout.json
   --prompt <text>            Prompt string
   --prompt-file <path>       Path to prompt file
   --file <path|glob|dir>     Repeatable attachment; native CDP uploads via DOM.setFileInputFiles
+  --code-task                Item 9 (§二.4): package the working tree (round
+                             17: a single concatenated text file by default
+                             for ChatGPT — the web uploader rejects .bundle
+                             and .zip at attach, live-verified 2026-11-28;
+                             a real git bundle for Gemini Task, which
+                             clones it; Gemini Chat and Claude keep
+                             the tracked-sources zip, see --code-task-format),
+                             attach it, and instruct the provider to verify
+                             per its sandbox ability (item 11): ChatGPT runs
+                             git apply --check + full npm test itself;
+                             Gemini/Claude deliver a diff -u patch for the
+                             local agent to apply, check and test. Not for
+                             fan-out runs; requires a Git working tree.
+  --code-task-format <bundle|zip|text>
+                             Round 17: which package --code-task ships.
+                             Default text for ChatGPT, bundle for Gemini
+                             Task, zip for Gemini Chat and Claude; an
+                             explicit value wins. If bundle/text creation
+                             fails (no git, no commits, oversize) the zip
+                             is used instead and the fallback is reported,
+                             never silent.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
+  --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
+                             In fan-out, the setting applies only to the Gemini turn;
+                             a fan-out without Gemini rejects this option.
   --conversation-id <id>     Optional conversation ID to serialize same-session turns
+  --run-id <id>            F7: with wfa cdp cleanup, delete only conversations
+                             created by this run (createdRunId); omit to clean
+                             up every conversation this tool created
+  --all                    D11: delete every wfa-created conversation in scope
+                             (the default when no --conversation-id / --run-id
+                             narrows it; makes the bulk intent explicit).
+                             Rejects --conversation-id / --run-id.
+  --keep-unfinished        D11: keep a session that still has a non-terminal
+                             turn (queued / running / needs_human / takeover);
+                             finished sessions are deleted as usual
+  --keep-named             D11: keep named continue-chat sessions (on this
+                             branch every stored session is named, so with
+                             this flag the store-based delete set is empty)
+  --dry-run                  F7: with wfa cdp cleanup, list what would be deleted
+                             without opening a browser or deleting anything
+  --force                    R45: with wfa cdp cleanup --url only, delete even
+                             when the conversation store already records the
+                             URL as deleted/gone (otherwise the recorded
+                             entry is reported gone without opening a
+                             browser); rejected without --url
   --request-id <id>          Optional idempotency key (auto-generated UUID if omitted)
   --json                     Output machine-readable JSON
   --timeout <seconds>        Overall / stall timeout in seconds
@@ -123,7 +268,24 @@ Options:
   --min-interval <ms>        Minimum interval between provider turns in milliseconds
   --no-stage                 Disable automatic file staging for code responses
   --no-wait                  Return the turn handle immediately after submission is confirmed; poll with wfa read
-  --url <url>                Conversation URL for wfa cdp read
+  --no-cleanup               Item 6 (§五.2): keep the one-off conversation instead of
+                             auto-deleting it after a completed turn. Without this
+                             flag a one-off session (no --conversation-id) is
+                             deleted from the provider once the turn completed
+                             and the result is in hand; named sessions are
+                             always kept, as are non-completed turns. --no-wait
+                             runs never auto-delete (the result is not in hand yet).
+                             Item 7 (r13): the same rule applies per provider to
+                             fan-out runs and to --retry-provider runs.
+  --recover-off-origin       D12: opt-in only — if the tab stays off the provider
+                             origin for 45 s, navigate it back (max 2 attempts),
+                             and never while a sign-in/2FA form is present.
+                             Without this flag the tab is never redirected; a
+                             manual login is never interrupted.
+  --url <url>                Conversation URL for wfa cdp read; with
+                             wfa cdp cleanup, delete exactly this
+                             conversation by URL (R31). Rejects
+                             --conversation-id / --run-id / --all.
   --task-id <id>             Broker turn ID for wfa cdp read
   --wait <seconds>           Read-only observation window (default: 0)
   --no-reopen                Do not open a missing conversation tab
@@ -150,21 +312,86 @@ async function handleStatus(options, deps) {
     } catch {}
   }
 
+  // Side finding (2026-11-26 branch acceptance): this used to print the
+  // broker.json record verbatim, so a dead broker's pid/port looked live
+  // while `wfa broker status` (which verifies via discoverBroker) said
+  // not running. Verify liveness first — same isInstanceAlive check the
+  // login path already uses — and report a stale record as not running
+  // instead of presenting it as the current state. Status stays
+  // read-only: the stale file itself is cleared on the next broker start
+  // (ensureBroker / spawnDetachedBroker), not by this command.
   if (record && typeof record === "object") {
+    const checkInstanceAlive = deps.isInstanceAlive || isInstanceAlive;
+    let alive = false;
+    try {
+      alive = await checkInstanceAlive(record);
+    } catch {
+      alive = false;
+    }
+    if (!alive) {
+      if (options.json) {
+        await writeJson(stdout, { running: false, alive: false, message: "broker: not running" });
+      } else {
+        stdout.write("broker: not running\n");
+      }
+      return { code: 0 };
+    }
     if (options.json) {
-      stdout.write(`${JSON.stringify(record, null, 2)}\n`);
+      await writeJson(stdout, record);
     } else {
       stdout.write(`instanceId: ${record.instanceId ?? ""}\npid: ${record.pid ?? ""}\nport: ${record.port ?? ""}\nmode: ${record.mode ?? ""}\nstartedAt: ${record.startedAt ?? ""}\n`);
     }
   } else {
     if (options.json) {
-      stdout.write(`${JSON.stringify({ running: false, message: "broker: not running" }, null, 2)}\n`);
+      await writeJson(stdout, { running: false, message: "broker: not running" });
     } else {
       stdout.write("broker: not running\n");
     }
   }
 
   return { code: 0 };
+}
+
+// D12 — in-page sign-in / 2FA form check, evaluated only when an opt-in
+// off-origin recovery is about to redirect. The marker comment lets tests
+// tell this probe apart from the login probe. A missing or failing probe
+// is treated as "form present" by the caller (fail-closed: no redirect).
+const OFF_ORIGIN_SIGNIN_FORM_EXPR = `/* wfa-signin-form-check */(() => {
+  const selectors = [
+    'input[type="password"]',
+    'input[autocomplete="one-time-code"]',
+    'input[autocomplete="current-password"]',
+    'input[name*="otp" i]',
+    'input[name*="verification" i]',
+    'input[id*="otp" i]'
+  ];
+  const matched = selectors.filter((s) => {
+    try { return Boolean(document.querySelector(s)); } catch { return false; }
+  });
+  const text = (document.body?.innerText || "").slice(0, 4000);
+  const twoFa = /two[- ]factor|2-step verification|two-step verification|验证码|两步验证|二次验证|人机验证/i.test(text);
+  return { hasForm: matched.length > 0 || twoFa, matched, twoFa };
+})()`;
+
+// R34/W5 — background 模式 + 已登出快速失败的探针判定。注意登录探针
+// （各 adapter 的 buildLoginProbeJs）本身不返回 `loggedOut` 字段，那是
+// read-state 探针（ask/read 路径）的字段；这里按 provider 从登录探针
+// 实际返回的字段推导"肯定已登出"，宁可漏判（退回原来的轮询至超时）
+// 也不误判：
+// - gemini/claude：signedOut 为真且 signedIn 为假（登出链接出现，同时
+//   无任何已登录标记）。两者同时出现时页面状态不明，不快速失败。
+// - chatgpt：/api/auth/session 正常返回且无用户（apiError 为空），同时
+//   DOM 里没有编辑器。接口报错时无法区分登出与网络/验证页，不快速失败。
+// offOrigin（正在跳转登录页）与已登录一律不触发。
+function isLoginProbeLoggedOut(provider, val) {
+  if (!val || val.loggedIn || val.offOrigin) return false;
+  if (provider === "gemini" || provider === "claude") {
+    return val.signedOut === true && val.signedIn === false;
+  }
+  if (provider === "chatgpt") {
+    return val.user == null && !val.apiError && val.editor === false;
+  }
+  return false;
 }
 
 async function handleLogin(argv, deps) {
@@ -178,8 +405,8 @@ async function handleLogin(argv, deps) {
   }
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "chatgpt";
-  if (provider !== "chatgpt" && provider !== "gemini") {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
+  if (provider !== "chatgpt" && provider !== "gemini" && provider !== "claude") {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
 
   let mode = "visible";
@@ -235,7 +462,7 @@ async function handleLogin(argv, deps) {
   try {
     cdp = await connect(recovery.chrome.port);
     const adapters = deps.adapters || DEFAULT_ADAPTERS;
-    const adapter = adapters[provider] || (provider === "gemini" ? geminiAdapter : chatgptAdapter);
+    const adapter = adapters[provider] || (provider === "gemini" ? geminiAdapter : provider === "claude" ? claudeAdapter : chatgptAdapter);
     const targetUrl = adapter.url || (provider === "gemini" ? "https://gemini.google.com/app" : "https://chatgpt.com/");
 
     const tab = await driver.openTab(cdp, targetUrl, { timeoutMs: timeoutSec * 1000 });
@@ -263,10 +490,15 @@ async function handleLogin(argv, deps) {
 
     const pollIntervalMs = deps.pollIntervalMs || 2000;
     const offOriginThresholdMs = deps.offOriginThresholdMs ?? deps.stallMs ?? 45000;
+    // D12: the off-origin redirect is opt-in. The default leaves the tab
+    // alone, so a manual login (password manager, 2FA, phone approval)
+    // is never interrupted.
+    const recoverOffOrigin = Boolean(options["recover-off-origin"]);
     const startTime = nowFn();
     const deadline = startTime + timeoutSec * 1000;
 
     let loggedIn = false;
+    let loggedOutFastFail = false; // R34/W5: background 模式 + 肯定已登出
     let finalTitle = "";
     let finalUser = null;
     let offOriginSince = null;
@@ -302,7 +534,9 @@ async function handleLogin(argv, deps) {
   const title = document.title || "";
   const signedInSelectors = [
     'button[aria-label*="Google 账号"]',
+    'button[aria-label*="Google Account"]',
     'img[aria-label*="个人资料"]',
+    'img[aria-label*="Profile"]',
     'a[href*="accounts.google.com/SignOutOptions"]'
   ];
   const signedOutSelectors = [
@@ -355,18 +589,47 @@ async function handleLogin(argv, deps) {
 
             if (offOriginSince === null) {
               offOriginSince = nowFn();
-            } else if (nowFn() - offOriginSince >= offOriginThresholdMs && redirectAttempts < 2) {
-              redirectAttempts++;
-              offOriginSince = nowFn();
+            } else if (
+              recoverOffOrigin &&
+              nowFn() - offOriginSince >= offOriginThresholdMs &&
+              redirectAttempts < 2
+            ) {
+              // D12: opt-in recovery only, and never while a sign-in /
+              // 2FA form is present. A probe that errors or returns no
+              // value is treated as "form present" (fail-closed: the
+              // human login proceeds untouched and the window restarts).
+              let formPresent = true;
               try {
-                await cdp.send("Page.navigate", { url: targetUrl }, sessionId);
-              } catch {}
+                const formRes = await cdp.send("Runtime.evaluate", {
+                  expression: OFF_ORIGIN_SIGNIN_FORM_EXPR,
+                  returnByValue: true,
+                }, sessionId);
+                formPresent = formRes?.result?.value?.hasForm !== false;
+              } catch {
+                formPresent = true;
+              }
+              if (formPresent) {
+                offOriginSince = nowFn();
+              } else {
+                redirectAttempts++;
+                offOriginSince = nowFn();
+                try {
+                  await cdp.send("Page.navigate", { url: targetUrl }, sessionId);
+                } catch {}
+              }
             }
           } else {
             offOriginSince = null;
             if (val.loggedIn && !isChallenged) {
               loggedIn = true;
               finalUser = val.user ?? null;
+              break;
+            }
+            // R34/W5: background 模式下窗口被隐藏，人无法手动登录；探针已
+            // 肯定登出时继续轮询只会烧满 900 秒超时，立即失败并指明改用
+            // --mode visible。visible/headless 模式不受影响。
+            if (mode === "background" && !isChallenged && isLoginProbeLoggedOut(provider, val)) {
+              loggedOutFastFail = true;
               break;
             }
           }
@@ -376,6 +639,19 @@ async function handleLogin(argv, deps) {
       }
 
       await sleepFn(pollIntervalMs);
+    }
+
+    // R34/W5: background 模式 + 肯定已登出：不烧满超时，直接返回 code 1
+    // 并明说改用 --mode visible 人工登录。与 timeout 路径一致，不发
+    // Browser.close（只关 CDP 连接，见 finally）。
+    if (loggedOutFastFail) {
+      const message = "登录已登出：登录需要可见窗口，请用 --mode visible 人工登录（background 模式无法恢复登录态）";
+      if (options.json) {
+        await writeJson(stdout, { status: "logged_out", provider, title: finalTitle, message });
+      } else {
+        stdout.write(`[cdp] ${message}\n`);
+      }
+      return { code: 1, result: { status: "logged_out", provider, title: finalTitle, message } };
     }
 
     if (loggedIn) {
@@ -400,20 +676,20 @@ async function handleLogin(argv, deps) {
       }
 
       if (options.json) {
-        stdout.write(`${JSON.stringify({ status: "completed", provider, title: finalTitle, user: finalUser ?? null }, null, 2)}\n`);
+        await writeJson(stdout, { status: "completed", provider, title: finalTitle, user: finalUser ?? null });
       } else {
         if (finalUser) {
           stdout.write(`[cdp] logged in as ${finalUser}\n`);
         } else {
           stdout.write(`[cdp] logged in (${provider})\n`);
         }
-        stdout.write("[cdp] session persisted; later runs restore it with --restore-last-session\n");
+        stdout.write("[cdp] session persisted in the profile; later runs reuse the same profile\n");
       }
       return { code: 0, result: { status: "completed", provider, title: finalTitle, user: finalUser ?? null } };
     }
 
     if (options.json) {
-      stdout.write(`${JSON.stringify({ status: "timeout", provider, timeout: timeoutSec }, null, 2)}\n`);
+      await writeJson(stdout, { status: "timeout", provider, timeout: timeoutSec });
     } else {
       stdout.write(`[cdp] login not detected within ${timeoutSec}s; the profile is unchanged\n`);
     }
@@ -445,8 +721,8 @@ async function handleRead(argv, deps) {
   }
 
   const provider = options.provider === undefined ? undefined : String(options.provider).toLowerCase();
-  if (provider !== undefined && !["chatgpt", "gemini"].includes(provider)) {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
+  if (provider !== undefined && !["chatgpt", "gemini", "claude"].includes(provider)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
 
   const mode = options.mode === undefined ? "background" : String(options.mode).toLowerCase();
@@ -485,7 +761,7 @@ async function handleRead(argv, deps) {
   }
 
   if (options.json) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    await writeJson(stdout, result);
   } else {
     stdout.write(`[read] status=${result.status} provider=${result.provider || provider || "unknown"}\n`);
     if (result.reason) stdout.write(`[read] reason: ${result.reason}\n`);
@@ -496,24 +772,428 @@ async function handleRead(argv, deps) {
   return { code: 0, result };
 }
 
+// F2 — one provider turn through the broker, shaped like a runCdpTurn
+// result so the engine fan-out can drive it. The broker record is ensured
+// once by the caller and shared across providers; the engine's
+// 1-per-provider / 2-total cap is the phase-one rule and the broker's own
+// scheduler is the backstop. Per-provider request ids come from the engine
+// (`<base>:<provider>`, `<base>:<provider>:retry:<n>`), so broker
+// idempotency is preserved per attempt.
+function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
+  const createTurnFn = deps.createTurn || createTurn;
+  const waitFn = deps.waitForTurn || waitForTurn;
+  const waitSubmissionFn = deps.waitForSubmission || waitForSubmission;
+  return async (turnArgs) => {
+    const startTime = Date.now();
+    const { provider, prompt, mode, requestId, conversationId, files,
+      settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs, geminiMode, downloadDir } = turnArgs;
+    const record = await ensureRecord();
+    const created = await createTurnFn(record, {
+      provider, prompt, mode, requestId, settleMs, stallTimeoutMs, hardTimeoutMs,
+      ...(conversationId != null ? { conversationId } : {}),
+      ...(Array.isArray(files) && files.length ? { files } : {}),
+      ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+      // F1/F4 (coordinator wiring): forwarded now that the broker accepts them.
+      ...(geminiMode === "chat" || geminiMode === "task" ? { geminiMode } : {}),
+      ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
+    });
+    const createdJson = created?.json;
+    // R35/W3: failed() stays a pure mapping — zero I/O, never diagnoses.
+    // It copies whatever decision fields the error already carries, by
+    // field existence (not a code whitelist), appending them only when
+    // present so the old shape is unchanged for plain errors. The three
+    // core fields are submissionState / safeToResend / sendCommittedAt;
+    // sendCommittedAt lives on error.turn, not on the error itself, so
+    // read both. livePage is diagnostic detail, not a decision field:
+    // it goes under details, never top-level (no evidence/details
+    // precedent exists on these results, so the key is pinned here).
+    // R35/W3 side fix: id used createdJson?.turnId, but createTurn
+    // returns { id, ... }, so failed().id was always null — use the id
+    // the broker actually returned.
+    const failed = (reason, error = null) => {
+      const out = {
+        id: createdJson?.id ?? null, status: "failed",
+        reason: String(reason).toLowerCase(), text: "", conversationUrl: "",
+        sendCommittedAt: error?.turn?.sendCommittedAt ?? error?.sendCommittedAt ?? null,
+        elapsedMs: Date.now() - startTime,
+      };
+      if (typeof error?.safeToResend === "boolean") out.safeToResend = error.safeToResend;
+      if (typeof error?.submissionState === "string" && error.submissionState) {
+        out.submissionState = error.submissionState;
+      }
+      if (error?.livePage !== undefined && error.livePage !== null) {
+        out.details = { livePage: error.livePage };
+      }
+      return out;
+    };
+    if (created?.status !== undefined && ![200, 202].includes(created.status)) {
+      return failed(createdJson?.error || createdJson?.code || "broker_error");
+    }
+    const turnId = createdJson?.id;
+    if (!turnId) return failed("broker_error");
+    if (noWait) {
+      let submitted = createdJson;
+      if (submitted?.sendCommittedAt == null) {
+        try {
+          submitted = await waitSubmissionFn({
+            record, turnId, home, timeoutMs: deps.submissionTimeoutMs ?? 60000, deps,
+          });
+        } catch (error) {
+          return failed(error?.code || "submission_not_confirmed", error);
+        }
+      }
+      if (submitted?.sendCommittedAt == null) return failed("submission_not_confirmed");
+      return {
+        id: turnId, status: submitted?.state ?? "running",
+        reason: submitted?.reason ?? null, text: "",
+        conversationUrl: submitted?.conversationUrl ?? "",
+        // R43/item 2: the bound tab, when the submission already knows
+        // it, so the fan-out envelope (and fanout.json) can carry the
+        // child's target binding. Null until the engine reports it.
+        targetId: submitted?.targetId ?? null,
+        sendCommittedAt: submitted.sendCommittedAt,
+        elapsedMs: Date.now() - startTime,
+      };
+    }
+    const turn = await waitFn({ record, turnId, home, timeoutMs: hardTimeoutMs, deps });
+    const startedAtMs = Date.parse(turn.startedAt || turn.createdAt || "");
+    const finishedAtMs = Date.parse(turn.finishedAt || "");
+    return {
+      id: turn.id ?? turnId, status: turn.state, reason: turn.reason ?? null,
+      text: turn.text ?? "", conversationUrl: turn.conversationUrl ?? "",
+      // R43/item 2: the broker turn record carries the bound tab
+      // (engine -> runner -> broker finish patch); the fan-out envelope
+      // needs it so fanout.json can drive a bound read-back of the child.
+      targetId: turn.targetId ?? null,
+      sendCommittedAt: turn.sendCommittedAt ?? null,
+      elapsedMs: Number.isFinite(startedAtMs) && Number.isFinite(finishedAtMs)
+        ? Math.max(0, finishedAtMs - startedAtMs) : Math.max(0, Date.now() - startTime),
+      // R36/item 1 (F8): the parent turn's own conversation. The fan-out
+      // fallback needs it so the follow-up turn continues the same
+      // conversation (like handleAsk) instead of starting a new one and
+      // orphaning the parent one-off. fanoutEnvelope does not copy it,
+      // so the public result shape is unchanged.
+      conversationId: turn.conversationId ?? null,
+    };
+  };
+}
+
+// R43/item 2 (N3 fan-out part): the fan-out twin of handleAsk's N1
+// wiring (src/task-protocol.js). Each fan-out child is prepared in the
+// task ledger BEFORE its turn is created — same id + same payload
+// replays, same id + different payload fails closed with
+// REQUEST_ID_CONFLICT before any send — and completed with the created
+// turn id once the broker accepts it. Target binding is NOT done here:
+// it needs the final envelope (the engine's repo fallback may replace
+// the turn after this wrapper returns), so bindFanoutChildTargets runs
+// post-hoc on the fan-out results, mirroring handleAsk's bind-then-
+// refuse-on-mismatch behavior. A replay still delegates to the broker
+// turn: the broker's own request store replays the create, so no second
+// send reaches the page, and the result is marked replayed.
+function makeTaskProtocolRunTurn({ home, deps, runTurn }) {
+  const prepareFn = deps.prepareTaskSubmission || defaultPrepareTaskSubmission;
+  const completeFn = deps.completeTaskSubmission || defaultCompleteTaskSubmission;
+  return async (turnArgs) => {
+    const { provider, prompt } = turnArgs;
+    const requestId = turnArgs.requestId;
+    // The payload is the exact child payload the broker receives (same
+    // field shape handleAsk prepares for a single turn, with the
+    // per-provider request/conversation ids the engine minted).
+    const payload = {
+      provider,
+      prompt,
+      conversationId: turnArgs.conversationId ?? null,
+      mode: turnArgs.mode ?? "background",
+      settleMs: turnArgs.settleMs,
+      stallTimeoutMs: turnArgs.stallTimeoutMs,
+      hardTimeoutMs: turnArgs.hardTimeoutMs,
+      ...(turnArgs.minIntervalMs !== undefined ? { minIntervalMs: turnArgs.minIntervalMs } : {}),
+      ...(provider === "gemini" ? { geminiMode: turnArgs.geminiMode } : {}),
+      ...(Array.isArray(turnArgs.files) && turnArgs.files.length > 0 ? { files: turnArgs.files } : {}),
+    };
+    const prepared = await prepareFn({ home, requestId, payload });
+    const result = await runTurn(turnArgs);
+    if (result?.id) {
+      try {
+        await completeFn({ home, requestId, turnId: result.id, requestHash: prepared.requestHash });
+      } catch {}
+    }
+    if (prepared?.replay && prepared.turnId && result && typeof result === "object") {
+      return { ...result, replayed: true };
+    }
+    return result;
+  };
+}
+
+// R43/item 2: bind each fan-out child's final turn to its task-ledger
+// record (target tab + conversation URL), so a later read can prove it
+// is reading the child's own tab. Best-effort: a failed bind never fails
+// a run whose answers are already in hand. bindTaskTarget refuses a
+// turnId that differs from the recorded one (repo-fallback replacement),
+// exactly like the single-provider path; children with no bound tab yet
+// (no-wait / pre-submit failure) are skipped, not force-bound.
+async function bindFanoutChildTargets({ results, home, deps }) {
+  const bindFn = deps.bindTaskTarget || defaultBindTaskTarget;
+  for (const result of results ?? []) {
+    if (!result?.requestId || !result?.turnId || !result?.targetId) continue;
+    try {
+      await bindFn({
+        home, requestId: result.requestId, turnId: result.turnId,
+        targetId: result.targetId, conversationUrl: result.conversationUrl ?? null,
+      });
+    } catch {}
+  }
+}
+
+// R36/item 1 (F8): the fan-out twin of the handleAsk fallback wiring.
+// The engine calls this per provider with the returned turn; the runner
+// fills in the broker context (record, fns, workspace) from its closure
+// and delegates to the same maybeRepoFallback the single-provider path
+// uses. Per-call values (prompt, mode, timeouts, conversation) come from
+// the engine, which knows them for both the run and the retry paths.
+// ensureRecord is memoized, so resolving the record here costs nothing
+// once a turn has run.
+function makeRepoFallbackRunner({ home, deps, ensureRecord, workspace }) {
+  const fallbackFn = deps.maybeRepoFallback || defaultMaybeRepoFallback;
+  const createTurnFn = deps.createTurn || createTurn;
+  const waitFn = deps.waitForTurn || waitForTurn;
+  return async ({ turn, provider, prompt, parentRequestId, conversationId, mode, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs }) => {
+    const record = await ensureRecord();
+    return fallbackFn({
+      turn, provider, prompt, parentRequestId, conversationId,
+      workspace, mode, settleMs, stallTimeoutMs, hardTimeoutMs,
+      ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+      record, home, createTurn: createTurnFn, waitForTurn: waitFn, deps,
+    });
+  };
+}
+
+function makeEnsureRecord({ home, deps, mode, stdout }) {
+  const ensureFn = deps.ensureBroker || ensureBroker;
+  const spawnFn = deps.spawnBroker || (() => spawnDetachedBroker({ home, mode, deps, stdout }));
+  let cached = null;
+  return () => {
+    if (!cached) cached = ensureFn({ home, spawnBroker: spawnFn });
+    return cached;
+  };
+}
+
+function fanoutResultSummary(result) {
+  const { text = "", ...rest } = result;
+  const firstLine = text.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) || "";
+  return {
+    ...rest,
+    summary: firstLine.length > 200 ? `${firstLine.slice(0, 200)}...` : firstLine,
+    textBytes: Buffer.byteLength(text, "utf8"),
+  };
+}
+
+async function stageFanoutResults({ fanout, options, home, deps, stderr }) {
+  if (options["no-stage"]) return;
+  const stageFn = deps.stageCdpResponse || defaultStageCdpResponse;
+  const workspaceRoot = options.workspace ? path.resolve(String(options.workspace)) : process.cwd();
+  for (const result of fanout.results) {
+    // A retry result carries no text: the answer lives in its artifact file.
+    let text = result.text;
+    if (!text && result.status === "completed" && result.resultPath) {
+      text = await readFile(result.resultPath, "utf8").catch(() => "");
+    }
+    if (result.status !== "completed" || !text || !result.turnId) continue;
+    try {
+      result.staged = await stageFn({
+        home, runId: result.turnId, provider: result.provider, text, workspaceRoot,
+      });
+    } catch (error) {
+      // R36/item 4a: the skip reason rides in the JSON payload
+      // (fanoutResultSummary spreads the result), so the stderr line is
+      // suppressed in --json mode and a merged capture stays valid JSON.
+      result.stageError = error?.code || error?.message || String(error);
+      if (!options.json) {
+        stderr.write(`[cdp] stage skipped for ${result.provider}: ${result.stageError}\n`);
+      }
+    }
+  }
+}
+
+// Item 7 (r13) — fan-out auto-delete: the same Item 6 (§五.2) rule as the
+// single-provider ask, applied per provider AFTER the run settles and the
+// answers are staged. Only completed one-off turns are deleted
+// (result.conversationId null; a named fan-out run passes
+// `<conversation-id>:<provider>` per result, so those are always kept),
+// only by the turn's own conversationUrl, --no-cleanup keeps, and a
+// cleanup failure never fails the ask — the answers are already in hand.
+// Deletes run sequentially, one provider at a time, so only one browser
+// recovery happens at once.
+async function cleanupFanoutResults({ fanout, options, home, deps, stderr }) {
+  if (options["no-cleanup"]) return;
+  const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+  for (const result of fanout.results) {
+    if (result.status !== "completed") continue;
+    if (result.conversationId != null) continue;
+    if (typeof result.conversationUrl !== "string" || !result.conversationUrl) continue;
+    let autoCleanup;
+    try {
+      autoCleanup = await deleteFn({
+        home,
+        provider: result.provider,
+        conversationUrl: result.conversationUrl,
+        ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+        ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+        ...(deps.driver ? { driver: deps.driver } : {}),
+        ...(deps.adapters ? { adapters: deps.adapters } : {}),
+      });
+    } catch (error) {
+      autoCleanup = {
+        status: "failed",
+        provider: result.provider,
+        conversationUrl: result.conversationUrl,
+        reason: error?.message || String(error),
+      };
+    }
+    result.cleanup = autoCleanup;
+    // Round 16, item 5: in --json mode the cleanup outcome is already in
+    // the JSON payload (result.cleanup); the stderr line is not emitted,
+    // or a capture that merges stdout and stderr is not valid JSON
+    // (round 15 ask2). Human mode keeps the line.
+    if (!options.json) {
+      if (autoCleanup.status === "deleted") {
+        stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${result.conversationUrl}\n`);
+      } else if (autoCleanup.status === "failed") {
+        stderr.write(`[cdp] cleanup: auto-delete failed for ${result.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+      }
+    }
+  }
+}
+
+async function printFanout({ fanout, options, stdout }) {
+  if (options.json) {
+    await writeJson(stdout, {
+      runId: fanout.runId, runDir: fanout.runDir, state: fanout.state,
+      promptSha256: fanout.promptSha256,
+      results: fanout.results.map((result) => fanoutResultSummary(result)),
+    });
+    return;
+  }
+  stdout.write(`[cdp] fanout ${fanout.runId} state=${fanout.state} providers=${fanout.results.map((r) => r.provider).join(",")}\n`);
+  for (const result of fanout.results) {
+    stdout.write(`[cdp] ${result.provider}: ${result.status}${result.reason ? ` (${result.reason})` : ""}${result.resultPath ? ` -> ${result.resultPath}` : ""}\n`);
+    if (result.staged) stdout.write(`[cdp] ${result.provider} stageRoot: ${result.staged.stageRoot}\n`);
+    if (result.status !== "completed") {
+      stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
+    }
+  }
+  stdout.write(`[cdp] run record: ${path.join(fanout.runDir, "fanout.json")}\n`);
+}
+
+// Shared fan-out execution behind handleFanout
+// (and, for the retry path, the same runTurn wrapper + post-hoc bind in
+// handleFanoutRetry). Runs the engine fan-out, binds each child's final
+// turn to its task-ledger record, then stages and cleans up exactly like
+// the fan-out path always did. Returns the fan-out object; printing is
+// the caller's job.
+async function runFanoutOnce({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr, providers }) {
+  const fanoutFn = deps.runCdpFanout || defaultRunCdpFanout;
+  const ensureRecord = makeEnsureRecord({ home, deps, mode, stdout });
+  const baseRunTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: Boolean(options["no-wait"]) });
+  // R43/item 2: N1 per-child task records (prepare/complete) for every
+  // fan-out child.
+  const runTurn = makeTaskProtocolRunTurn({ home, deps, runTurn: baseRunTurn });
+  // R36/item 1 (F8): the fan-out path never auto-submitted the bundled
+  // fallback on REPO_UNREADABLE — the runner closes that gap.
+  const repoFallbackRunner = makeRepoFallbackRunner({
+    home, deps, ensureRecord,
+    workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+  });
+  const outDir = options["out-dir"] ? path.resolve(String(options["out-dir"])) : null;
+  const fanout = await fanoutFn({
+    providers,
+    prompt, home, baseRequestId: requestId,
+    ...(outDir ? { outDir } : {}),
+    serial: Boolean(options.serial), mode, geminiMode,
+    ...(conversationId !== null ? { conversationId } : {}),
+    files: attachedFiles, settleMs, stallTimeoutMs, hardTimeoutMs,
+    ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+    runTurn,
+    maybeRepoFallback: repoFallbackRunner,
+  });
+  // R43/item 2: target binding of each child's final turn.
+  await bindFanoutChildTargets({ results: fanout.results, home, deps });
+  await stageFanoutResults({ fanout, options, home, deps, stderr });
+  await cleanupFanoutResults({ fanout, options, home, deps, stderr });
+  return fanout;
+}
+
+async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs, minIntervalMs, conversationId, requestId, home, deps, stdout, stderr }) {
+  if (options.provider !== undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "Use exactly one of --provider or --providers.");
+  }
+  const fanout = await runFanoutOnce({
+    options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs,
+    minIntervalMs, conversationId, requestId, home, deps, stdout, stderr,
+    providers: String(options.providers).split(","),
+  });
+  await printFanout({ fanout, options, stdout });
+  return { code: fanout.state === "completed" ? 0 : 1, result: fanout };
+}
+
+async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdout, stderr }) {
+  if (!options["run-dir"]) {
+    throw new WfaError("INVALID_ARGUMENT", "--retry-provider requires --run-dir <dir> holding fanout.json.");
+  }
+  const retryFn = deps.retryFanoutProvider || defaultRetryFanoutProvider;
+  const ensureRecord = makeEnsureRecord({ home, deps, mode: "background", stdout });
+  const baseRunTurn = makeBrokerRunTurn({ home, deps, ensureRecord, noWait: false });
+  // R43/item 2: N1 per-child task record for the retried child too (its
+  // retry request id gets its own record).
+  const runTurn = makeTaskProtocolRunTurn({ home, deps, runTurn: baseRunTurn });
+  // R36/item 1 (F8): same fallback runner as the run path.
+  const repoFallbackRunner = makeRepoFallbackRunner({
+    home, deps, ensureRecord,
+    workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+  });
+  const { record, result, runDir } = await retryFn({
+    runDir: path.resolve(String(options["run-dir"])),
+    provider: String(options["retry-provider"]),
+    prompt, home, geminiMode, runTurn,
+    maybeRepoFallback: repoFallbackRunner,
+  });
+  const fanout = { runId: record.runId, runDir, state: record.state, promptSha256: record.promptSha256, results: [result] };
+  // R43/item 2: target binding of the retried child's final turn.
+  await bindFanoutChildTargets({ results: [result], home, deps });
+  await stageFanoutResults({ fanout, options, home, deps, stderr });
+  await cleanupFanoutResults({ fanout, options, home, deps, stderr });
+  await printFanout({ fanout, options, stdout });
+  return { code: result.status === "completed" ? 0 : 1, result };
+}
+
+// R34/W3: attach the submission diagnosis to a SUBMISSION_NOT_CONFIRMED
+// error that does not already carry one, using the same fields and message
+// shape as the BROKER_UNREACHABLE attachment in src/broker/client.js
+// (submissionState / safeToResend / livePage). Best-effort: a diagnosis
+// failure never masks the original error.
+async function attachSubmissionDiagnosis(error, { home, turnId, lastTurn = null, deps } = {}) {
+  let diag;
+  try {
+    diag = await diagnoseBrokerUnreachable({ home, turnId, lastTurn, deps });
+  } catch {
+    return error;
+  }
+  error.submissionState = diag.submissionState;
+  error.safeToResend = diag.safeToResend;
+  error.livePage = diag.livePage;
+  error.message = `${error.message || String(error)} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  return error;
+}
+
 async function handleAsk(argv, deps) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
   const home = deps.home || getHomeDir();
-
   const { positional, options } = parseArgs(argv);
 
   if (options.help) {
     printCdpHelp(stdout);
     return { code: 0 };
-  }
-
-  if (!options.provider) {
-    throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt or gemini.");
-  }
-  const provider = String(options.provider).toLowerCase();
-  if (provider !== "chatgpt" && provider !== "gemini") {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
   }
 
   let prompt = "";
@@ -550,6 +1230,52 @@ async function handleAsk(argv, deps) {
     if (!["background", "visible", "headless"].includes(mode)) {
       throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background, visible, or headless.`);
     }
+  }
+
+  // F1: --mode is the window mode; the Gemini Chat/Task switch is the
+  // separate --gemini-mode flag. Rejected for task mode on a non-Gemini
+  // provider. The value is forwarded in the broker turn payload for the
+  // broker to pass to runCdpTurn.
+  // Item 10 (§一.3): new Gemini sessions default to Task mode, matching
+  // the config default (src/config.js) and the spec; --gemini-mode chat
+  // is the opt-out. The mode is forwarded for Gemini turns only — a
+  // task value on a non-Gemini turn would fail in runCdpTurn
+  // (resolveGeminiMode rejects task for non-Gemini providers).
+  // Round 15: fan-out forwards the mode too (it used to stay Chat),
+  // so --gemini-mode task is accepted for fan-out runs now.
+  let geminiMode = "task";
+  if (options["gemini-mode"] !== undefined) {
+    geminiMode = normalizeGeminiMode(options["gemini-mode"]);
+    if (geminiMode === null) {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid --gemini-mode: ${options["gemini-mode"]}. Must be chat or task.`);
+    }
+    // Only an explicitly requested task mode on a non-Gemini provider
+    // is rejected here: the Task default must not break non-Gemini
+    // runs (those turns simply never carry a geminiMode). Fan-out
+    // forwards the mode to its Gemini turns (round 15).
+    if (geminiMode === "task" && options.provider !== undefined && String(options.provider).toLowerCase() !== "gemini") {
+      throw new WfaError("INVALID_ARGUMENT", "--gemini-mode task only applies to --provider gemini.");
+    }
+  }
+
+  // Item 9: --code-task is per-provider (the verification instructions
+  // differ by provider), like --download-dir — not for fan-out runs.
+  if (options["code-task"] && (options.providers !== undefined || options["retry-provider"] !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "--code-task is not supported for fan-out runs yet.");
+  }
+
+  // F4: directory for provider-produced downloads; forwarded in the
+  // broker turn payload, single-provider runs only for now.
+  let downloadDir = null;
+  if (options["download-dir"] !== undefined) {
+    const raw = String(options["download-dir"]).trim();
+    if (!raw) {
+      throw new WfaError("INVALID_ARGUMENT", "Option --download-dir must be a non-empty path.");
+    }
+    if (options.providers !== undefined || options["retry-provider"] !== undefined) {
+      throw new WfaError("INVALID_ARGUMENT", "--download-dir is not supported for fan-out runs yet.");
+    }
+    downloadDir = path.resolve(raw);
   }
 
   let hardTimeoutMs = 900000;
@@ -601,13 +1327,164 @@ async function handleAsk(argv, deps) {
     requestId = deps.requestId || randomUUID();
   }
 
+  // F2 — fan-out and single-provider retry branch off here; they share the
+  // prompt, files, mode and timeout parsing above. The single-provider
+  // --provider requirement moves below, so --providers/--retry-provider do
+  // not have to name a single provider.
+  if (options["retry-provider"] !== undefined) {
+    return await handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdout, stderr });
+  }
+  if (options.providers !== undefined) {
+    return await handleFanout({
+      options, prompt, attachedFiles, mode, geminiMode, hardTimeoutMs, stallTimeoutMs, settleMs,
+      minIntervalMs, conversationId, requestId, home, deps, stdout, stderr,
+    });
+  }
+
+  if (!options.provider) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt, gemini, or claude.");
+  }
+  const provider = String(options.provider).toLowerCase();
+  if (provider !== "chatgpt" && provider !== "gemini" && provider !== "claude") {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
+  }
+
+  // Item 9 (§二.4) — --code-task: auto-package the working tree (round 15:
+  // a real git bundle by default, tracked-sources zip where a bundle cannot
+  // be read or when bundle creation fails) and attach it; the prompt gains
+  // verification instructions scoped to what this provider can run
+  // (item 11). The package is one attachment and the broker caps turns at
+  // 20 files, so refuse before creating a turn that would 400.
+  let codeTask = null;
+  if (options["code-task"]) {
+    if (attachedFiles.length >= 20) {
+      throw new WfaError("INVALID_ARGUMENT", "--code-task adds the repository archive, but --file already supplies 20 attachments (the broker limit). Drop at least one --file.");
+    }
+    const prepareFn = deps.prepareCodeTask || defaultPrepareCodeTask;
+    let archive;
+    try {
+      // Validate (and resolve the provider default) at the CLI boundary so
+      // a bogus --code-task-format fails before any packaging or turn, even
+      // when prepareCodeTask itself is injected (tests). The resolved value
+      // is deliberately NOT passed through: prepareCodeTask receives the raw
+      // option and resolves the default itself, so it can tell an explicit
+      // --code-task-format from the default (round 17: the ChatGPT text
+      // default applies to the default only, never to an explicit bundle).
+      resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
+      archive = await prepareFn({
+        workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+        prompt,
+        requestId,
+        provider,
+        geminiMode,
+        format: options["code-task-format"] ?? null,
+      });
+    } catch (error) {
+      if (error?.code === "BUNDLE_REPO_NOT_GIT") {
+        throw new WfaError("INVALID_ARGUMENT", "--code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.");
+      }
+      throw error;
+    }
+    const instructionsFn = deps.buildCodeTaskInstructions || defaultBuildCodeTaskInstructions;
+    const verificationFn = deps.codeTaskVerification || defaultCodeTaskVerification;
+    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName, format: archive.format, head: archive.head ?? null, branch: archive.branch ?? null, dirty: archive.dirty ?? false })}`;
+    attachedFiles = [...attachedFiles, archive.archiveFile];
+    codeTask = {
+      archiveFile: archive.archiveFile,
+      provider,
+      geminiMode,
+      verification: verificationFn(provider),
+      format: archive.format,
+      ...(archive.head ? { head: archive.head, branch: archive.branch ?? null } : {}),
+      ...(archive.fallback ? { fallback: archive.fallback } : {}),
+      ...(Array.isArray(archive.warnings) && archive.warnings.length ? { warnings: archive.warnings } : {}),
+      // R36/item 4a: the package stats (refs/commits for a bundle,
+      // files/bytes for text/zip) ride in the payload too — they are
+      // what the gated "[cdp] code-task: attached ..." stderr line
+      // used to carry, so nothing is lost by suppressing it in --json.
+      ...(archive.stats ? { stats: archive.stats } : {}),
+    };
+    const packageSummary = archive.format === "bundle"
+      ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
+      : archive.format === "text"
+        ? `${archive.stats.files} files, ${archive.stats?.textBytes ?? "?"} bytes`
+        : `${archive.stats.files} files`;
+    // R36/item 4a: the package info (and warnings) are already in the
+    // JSON payload (result.codeTask), so these lines are suppressed in
+    // --json mode and a merged capture stays valid JSON.
+    if (!options.json) {
+      stderr.write(`[cdp] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
+      for (const warning of archive.warnings ?? []) {
+        stderr.write(`[cdp] code-task: warning: ${warning}\n`);
+      }
+    }
+  }
+
   const startTime = Date.now();
+  // R36/item 6 (N1): pre-send persistence for an explicit --request-id.
+  // The task record lands on disk BEFORE any broker call, so a second
+  // run with the same id + payload replays the original turn instead of
+  // sending again, and the same id + a different payload fails closed
+  // here (REQUEST_ID_CONFLICT, no broker call, no send). The payload is
+  // the final one — the --code-task block above already rewrote the
+  // prompt and attached the archive. Auto-generated ids are single-use
+  // by construction and skip this entirely.
+  let taskSubmission = null;
+  if (options["request-id"] !== undefined) {
+    const prepareFn = deps.prepareTaskSubmission || defaultPrepareTaskSubmission;
+    try {
+      taskSubmission = await prepareFn({
+        home,
+        requestId,
+        payload: {
+          provider,
+          prompt,
+          conversationId,
+          mode,
+          settleMs,
+          stallTimeoutMs,
+          hardTimeoutMs,
+          ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+          ...(provider === "gemini" ? { geminiMode } : {}),
+          ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
+          ...(attachedFiles.length > 0 ? { files: attachedFiles } : {}),
+        },
+      });
+    } catch (error) {
+      // R36/item 6 (N1): the conflict is detected here, before any
+      // broker call — but the --json contract is the broker's 409 body
+      // ({error, status: 409, requestId, turnId}), not a bare stderr
+      // line. Render it the same way the broker-409 branch below does;
+      // human mode keeps the `wfa:` line via the runCdpCommand catch.
+      if (error?.code === "REQUEST_ID_CONFLICT" && options.json) {
+        let existing = null;
+        try {
+          existing = await (deps.readTaskRecord || defaultReadTaskRecord)(home, requestId);
+        } catch {}
+        await writeJson(stdout, {
+          error: "REQUEST_ID_CONFLICT",
+          status: 409,
+          requestId,
+          ...(existing?.turnId ? { turnId: existing.turnId } : {}),
+        });
+        return { code: 1, error };
+      }
+      throw error;
+    }
+  }
   const ensureFn = deps.ensureBroker || ensureBroker;
   const spawnFn = deps.spawnBroker || (() => spawnDetachedBroker({ home, mode, deps, stdout }));
   const record = await ensureFn({ home, spawnBroker: spawnFn });
 
   const createTurnFn = deps.createTurn || createTurn;
-  const turnRes = await createTurnFn(record, {
+  // R36/item 6 (N1): a replay with a known turnId never creates — and
+  // never sends — again. The synthesized 200 stands in for the broker's
+  // own replay response; the live state is read below by waitForTurn /
+  // waitForSubmission. A replay with turnId null (prepared but never
+  // submitted) falls through to a real create.
+  const turnRes = taskSubmission?.replay && taskSubmission.turnId
+    ? { status: 200, json: { id: taskSubmission.turnId, requestId, state: "queued" } }
+    : await createTurnFn(record, {
     provider,
     prompt,
     mode,
@@ -619,19 +1496,26 @@ async function handleAsk(argv, deps) {
     ...(attachedFiles.length > 0 ? { files: attachedFiles } : {}),
     ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
     ...(options["chrome-path"] ? { chromePath: options["chrome-path"] } : {}),
+    // F1: forwarded for the broker to pass to runCdpTurn (broker accepts
+    // geminiMode since the coordinator wiring; previously dropped).
+    // Item 10: always forwarded for Gemini (Task is the default);
+    // never for other providers.
+    ...(provider === "gemini" ? { geminiMode } : {}),
+    // F4: download directory for provider-produced attachments.
+    ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
   });
 
   const created = turnRes?.json;
   if (turnRes?.status !== undefined && ![200, 202].includes(turnRes.status)) {
     if (options.json) {
-      stdout.write(`${JSON.stringify({
+      await writeJson(stdout, {
         error: created?.error || created?.code || "BROKER_ERROR",
         status: turnRes.status,
         ...(created?.orphan ? { orphan: created.orphan } : {}),
         ...(created?.hint ? { hint: created.hint } : {}),
         ...(created?.requestId ? { requestId: created.requestId } : {}),
         ...(created?.turnId ? { turnId: created.turnId } : {}),
-      }, null, 2)}\n`);
+      });
     } else {
       const code = String(created?.error || created?.code || "BROKER_ERROR").toUpperCase();
       const hint = typeof created?.hint === "string" ? created.hint.trim() : "";
@@ -645,6 +1529,18 @@ async function handleAsk(argv, deps) {
   if (!turnId) {
     stderr.write("wfa: BROKER_ERROR: Failed to create turn\n");
     return { code: 1 };
+  }
+
+  // R36/item 6 (N1): record the turn id against the task. Best-effort:
+  // the broker's own request store is the backstop (it 200-replays a
+  // retry with the same id + payload), so a failed write here degrades
+  // to broker-side replay — it must not fail an ask whose turn already
+  // exists.
+  if (taskSubmission) {
+    try {
+      const completeFn = deps.completeTaskSubmission || defaultCompleteTaskSubmission;
+      await completeFn({ home, requestId, turnId, requestHash: taskSubmission.requestHash });
+    } catch {}
   }
 
   if (options["no-wait"]) {
@@ -663,6 +1559,14 @@ async function handleAsk(argv, deps) {
         });
       } catch (error) {
         const code = error?.code || "SUBMISSION_NOT_CONFIRMED";
+        // R34/W3: waitForSubmission normally attaches the diagnosis itself
+        // (src/broker/client.js); only diagnose here when the error arrived
+        // without one — e.g. a bare throw, or the defaulted code above.
+        // Any other code passes through unchanged.
+        if (code === "SUBMISSION_NOT_CONFIRMED" && error !== null && typeof error === "object" &&
+            error.submissionState === undefined) {
+          await attachSubmissionDiagnosis(error, { home, turnId, lastTurn: error.turn ?? null, deps });
+        }
         const message = error?.message || String(error);
         stderr.write(
           `wfa: ${code}: ${message}; inspect with wfa read --task-id ${turnId} before retrying\n`
@@ -676,6 +1580,10 @@ async function handleAsk(argv, deps) {
         "SUBMISSION_NOT_CONFIRMED",
         `Turn ${turnId} did not expose sendCommittedAt`
       );
+      // R34/W3: waitForSubmission returned a turn without the submission
+      // signal, so diagnose from that turn itself — a queued turn means
+      // nothing was submitted (safe to resend); anything else is not.
+      await attachSubmissionDiagnosis(error, { home, turnId, lastTurn: submittedTurn, deps });
       stderr.write(
         `wfa: ${error.code}: ${error.message}; inspect with wfa read --task-id ${turnId} before retrying\n`
       );
@@ -685,12 +1593,27 @@ async function handleAsk(argv, deps) {
     const handle = {
       id: turnId,
       requestId: created?.requestId ?? submittedTurn?.requestId ?? requestId,
+      // R36/item 6 (N1): a replayed handle is the ORIGINAL turn, not a
+      // second submission.
+      ...(taskSubmission?.replay && taskSubmission.turnId ? { replayed: true } : {}),
       state: submittedTurn?.state ?? created?.state ?? "queued",
       poll: `wfa read --task-id ${turnId}`,
       provider,
+      // Round 29, item 1: the submission handle dropped the turn's
+      // conversationUrl even though the engine already publishes it with
+      // the submission signal (engine onProgress carries conversationUrl
+      // in the same patch as sendCommittedAt; the broker merges it into
+      // the turn record, so waitForSubmission's turn already carries it).
+      // A named conversation yields its real session URL; a new
+      // conversation yields the adapter landing URL here (the /c/<id>
+      // URL only lands after completion). Null only when the turn
+      // genuinely carries none — never fabricate a URL.
+      conversationUrl: typeof submittedTurn?.conversationUrl === "string" && submittedTurn.conversationUrl
+        ? submittedTurn.conversationUrl
+        : null,
     };
     if (options.json) {
-      stdout.write(`${JSON.stringify(handle, null, 2)}\n`);
+      await writeJson(stdout, handle);
     } else {
       stdout.write(`Submitted ${handle.id} (${handle.state})\nPoll: ${handle.poll}\n`);
     }
@@ -705,9 +1628,13 @@ async function handleAsk(argv, deps) {
     const key = `${remainingMs}:${polledTurn.cooldownWaitAt ?? ""}`;
     if (key === lastCooldownKey) return;
     lastCooldownKey = key;
-    stderr.write(`[cdp] waiting ${(remainingMs / 1000).toFixed(1)}s for the provider interval\n`);
+    // R36/item 4a: a transient progress note, not in the JSON payload —
+    // suppressed in --json mode so a merged capture stays valid JSON.
+    if (!options.json) {
+      stderr.write(`[cdp] waiting ${(remainingMs / 1000).toFixed(1)}s for the provider interval\n`);
+    }
   };
-  const turn = await waitFn({
+  let turn = await waitFn({
     record,
     turnId,
     home,
@@ -715,6 +1642,78 @@ async function handleAsk(argv, deps) {
     onProgress,
     deps,
   });
+
+  // F8 — REPO_UNREADABLE sentinel: at most one automatic bundled fallback
+  // turn (same conversation, new request id, bundled input, never the
+  // original prompt). The fallback turn's result replaces the parent's; a
+  // planning/submission failure never loses the parent answer.
+  let repoFallback = null;
+  try {
+    const fallbackFn = deps.maybeRepoFallback || defaultMaybeRepoFallback;
+    const outcome = await fallbackFn({
+      turn,
+      provider,
+      prompt,
+      parentRequestId: requestId,
+      conversationId: turn.conversationId ?? conversationId,
+      workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+      mode,
+      settleMs,
+      stallTimeoutMs,
+      hardTimeoutMs,
+      ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+      record,
+      home,
+      createTurn: createTurnFn,
+      waitForTurn: waitFn,
+      onProgress,
+      deps,
+    });
+    if (outcome.attempted) {
+      repoFallback = {
+        action: "retry-with-bundle",
+        transport: outcome.decision.transport,
+        newRequestId: outcome.decision.newRequestId,
+        parentTurnId: turn.id ?? turnId,
+        ...(outcome.fallbackTurn
+          ? { fallbackTurnId: outcome.fallbackTurn.id ?? null, fallbackStatus: outcome.fallbackTurn.state ?? null }
+          : {}),
+        ...(outcome.error ? { error: outcome.error } : {}),
+      };
+      if (outcome.fallbackTurn) {
+        // R36/item 4a: the fallback outcome is already in the JSON
+        // payload (result.repoFallback) — suppress in --json mode.
+        if (!options.json) {
+          stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; submitted follow-up turn ${outcome.fallbackTurn.id ?? ""} (${outcome.decision.transport}, new request ${outcome.decision.newRequestId})\n`);
+        }
+        turn = outcome.fallbackTurn;
+      } else if (!options.json) {
+        stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; follow-up turn could not be submitted\n`);
+      }
+    } else if (outcome.detected) {
+      repoFallback = { action: "none", reason: outcome.decision.reason };
+      if (!options.json) {
+        stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; no fallback (${outcome.decision.reason})\n`);
+      }
+    }
+  } catch (error) {
+    // R36/item 4a: same suppression — a skipped fallback leaves the
+    // parent answer untouched, so there is nothing to lose from the
+    // payload; the line is human-mode only.
+    if (!options.json) {
+      stderr.write(`[cdp] repo fallback skipped: ${error?.code || error?.message || String(error)}\n`);
+    }
+  }
+
+  // R36/item 6 (N1): bind the completed turn's tab to the task record,
+  // so a later read can prove it is reading the same tab. Best-effort:
+  // the answer is in hand; a failed bind must not fail the ask.
+  if (taskSubmission && turn.targetId) {
+    try {
+      const bindFn = deps.bindTaskTarget || defaultBindTaskTarget;
+      await bindFn({ home, requestId, turnId: turn.id ?? turnId, targetId: turn.targetId, conversationUrl: turn.conversationUrl ?? null });
+    } catch {}
+  }
 
   const startedAtMs = Date.parse(turn.startedAt || turn.createdAt || "");
   const finishedAtMs = Date.parse(turn.finishedAt || "");
@@ -727,12 +1726,61 @@ async function handleAsk(argv, deps) {
     id: turn.id ?? turnId,
     provider: turn.provider ?? provider,
     conversationId: turn.conversationId ?? conversationId,
-    mode: turn.mode ?? mode,
+    // R37/item 4 (N2): surface the EFFECTIVE mode, not the requested
+    // one — a ChatGPT --mode headless ask runs as background, and the
+    // turn record now carries browser.{mode,modeRequested,
+    // modeDowngradeReason} (broker finish patch, server.js). When the
+    // broker record has no browser block (old turns), fall back to the
+    // requested mode exactly as before.
+    mode: turn.browser?.mode ?? turn.mode ?? mode,
+    ...(turn.browser?.modeRequested != null ? { modeRequested: turn.browser.modeRequested } : {}),
+    ...(turn.browser?.modeDowngradeReason != null ? { modeDowngradeReason: turn.browser.modeDowngradeReason } : {}),
+    ...(turn.browser != null ? { browser: turn.browser } : {}),
     status: turn.state,
+    // R36/item 6 (N1): a replayed result is the ORIGINAL turn, not a
+    // second submission.
+    ...(taskSubmission?.replay && taskSubmission.turnId ? { replayed: true } : {}),
     text: rawText,
     reason: turn.reason ?? null,
     evidence: turn.evidence ?? null,
+    ...(repoFallback ? { repoFallback } : {}),
+    ...(codeTask ? { codeTask } : {}),
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
+    // R45/item 3 (F4): the turn record carries downloads[] (engine ->
+    // broker turn record), but this reassembly dropped it, so --json
+    // never printed the field — the same drop pattern as the round-14
+    // geminiMode loss. Copy it the same conditional-spread way: only
+    // when the turn actually carries a non-empty array.
+    ...(Array.isArray(turn.downloads) && turn.downloads.length ? { downloads: turn.downloads } : {}),
+    // Round 27, item 2: the turn record carries the session URL
+    // (engine -> runner -> broker turn record), but this reassembly
+    // copied only sendCommittedAt/geminiMode, so --no-cleanup and
+    // --conversation-id results came back with conversationUrl null
+    // even though the URL was known — the same drop pattern as the
+    // round-14 geminiMode loss. Record it in every cleanup mode;
+    // null only when the turn genuinely carries none (ask never
+    // submitted). Never fabricate a URL.
+    conversationUrl: typeof turn.conversationUrl === "string" && turn.conversationUrl
+      ? turn.conversationUrl
+      : null,
+    // Round 14, item 3: the engine (round 13, item 4) records the Gemini
+    // mode on the turn as a string ("task"/"chat"), but this reassembly
+    // copied only evidence/sendCommittedAt, so the CLI JSON top level
+    // lost it. Copy it the same conditional-spread way as
+    // sendCommittedAt: only when the turn actually carries a valid
+    // mode — never emit null for turns that carry none (non-Gemini
+    // turns). Note turn.geminiMode is the mode string; the object form
+    // lives only inside evidence.geminiMode and is left untouched.
+    // Round 15, item 2: gate on the provider as well as the value.
+    // runCdpTurn returns geminiMode: resolvedGeminiMode unconditionally
+    // (src/engines/cdp-engine.js), and resolveGeminiMode only rejects
+    // "task" for non-Gemini providers, so a ChatGPT turn also carries
+    // geminiMode "chat" (its provider default — round 15 made the
+    // default provider-aware: Task for Gemini, Chat for others). The
+    // value-only check leaked it onto ChatGPT turns. The effective
+    // provider is the same turn.provider ?? provider used for the
+    // result's own provider key.
+    ...((turn.provider ?? provider) === "gemini" && (turn.geminiMode === "chat" || turn.geminiMode === "task") ? { geminiMode: turn.geminiMode } : {}),
     elapsedMs,
   };
 
@@ -752,8 +1800,62 @@ async function handleAsk(argv, deps) {
     } catch (error) {
       // staging 是优化，不能因为补丁格式不完整就丢掉本轮答案。
       const code = error?.code || error?.message || String(error);
-      stderr.write(`[cdp] stage skipped: ${code}\n`);
+      // R36/item 4a: the skip reason rides in the JSON payload
+      // (result.stageError), so the stderr line is suppressed in
+      // --json mode and a merged capture stays valid JSON.
+      result.stageError = code;
+      if (!options.json) {
+        stderr.write(`[cdp] stage skipped: ${code}\n`);
+      }
       stagedResult = null;
+    }
+  }
+
+  // Item 6 (§五.2) — auto-delete the one-off session, but ONLY now: the
+  // turn is persisted (waitForTurn returned it), the answer is staged
+  // above, and the result is about to be printed, so a live-verification
+  // run still has the conversation alive until its report is written.
+  // Named sessions (conversationId given) are always kept, non-completed
+  // turns are kept, --no-cleanup keeps, and a cleanup failure never fails
+  // the ask — the answer is already in hand.
+  if (
+    result.status === "completed" &&
+    conversationId === null &&
+    !options["no-cleanup"] &&
+    typeof turn.conversationUrl === "string" &&
+    turn.conversationUrl
+  ) {
+    const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+    let autoCleanup;
+    try {
+      autoCleanup = await deleteFn({
+        home,
+        provider,
+        conversationUrl: turn.conversationUrl,
+        ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+        ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+        ...(deps.driver ? { driver: deps.driver } : {}),
+        ...(deps.adapters ? { adapters: deps.adapters } : {}),
+      });
+    } catch (error) {
+      autoCleanup = {
+        status: "failed",
+        provider,
+        conversationUrl: turn.conversationUrl,
+        reason: error?.message || String(error),
+      };
+    }
+    result.cleanup = autoCleanup;
+    // Round 16, item 5: in --json mode the cleanup outcome is already in
+    // the JSON payload (result.cleanup); the stderr line is not emitted,
+    // or a capture that merges stdout and stderr is not valid JSON
+    // (round 15 ask2). Human mode keeps the line.
+    if (!options.json) {
+      if (autoCleanup.status === "deleted") {
+        stderr.write(`[cdp] cleanup: auto-deleted one-off conversation ${turn.conversationUrl}\n`);
+      } else if (autoCleanup.status === "failed") {
+        stderr.write(`[cdp] cleanup: auto-delete failed for ${turn.conversationUrl}: ${autoCleanup.reason || "unknown"}\n`);
+      }
     }
   }
 
@@ -770,7 +1872,7 @@ async function handleAsk(argv, deps) {
         textBytes,
         staged: stagedResult,
       };
-      stdout.write(`${JSON.stringify(jsonOutput, null, 2)}\n`);
+      await writeJson(stdout, jsonOutput);
     } else {
       const elapsedSec = (elapsedMs / 1000).toFixed(1);
       stdout.write(`[cdp] provider=${provider} status=${result.status} elapsed=${elapsedSec}s\n`);
@@ -783,7 +1885,7 @@ async function handleAsk(argv, deps) {
       }
     }
   } else if (options.json) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    await writeJson(stdout, result);
   } else {
     const elapsedSec = (elapsedMs / 1000).toFixed(1);
     stdout.write(`[cdp] provider=${provider} status=${result.status} elapsed=${elapsedSec}s\n`);
@@ -794,17 +1896,173 @@ async function handleAsk(argv, deps) {
     }
   }
 
-  if (result.evidence?.conversationWarning === "CONVERSATION_40_TURNS") {
+  // R36/item 4a: both warnings are already in the JSON payload (the
+  // 40-turn warning in result.evidence, the sent warning in
+  // result.sendCommittedAt) — suppressed in --json mode so a merged
+  // capture stays valid JSON.
+  if (!options.json && result.evidence?.conversationWarning === "CONVERSATION_40_TURNS") {
     const turns = Number.isSafeInteger(result.evidence.conversationTurns)
       ? result.evidence.conversationTurns
       : 40;
     stderr.write(`[cdp] warning: conversation reached ${turns} turns (CONVERSATION_40_TURNS); consider starting a new conversation\n`);
   }
-  if (result.status !== "completed" && result.sendCommittedAt != null) {
+  if (!options.json && result.status !== "completed" && result.sendCommittedAt != null) {
     stderr.write("[cdp] warning: prompt was already sent; do not resend\n");
   }
 
   return { code: result.status === "completed" ? 0 : 1, result };
+}
+
+// F3: extract FILE: blocks from a saved provider answer to disk, with
+// the integrity self-check from stage.js. A truncated answer is refused
+// and nothing is written. Never writes into a repository: the extractor
+// itself refuses an output dir inside repositoryRoot.
+async function handleExtract(argv, deps = {}) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const { options } = parseArgs(argv);
+  if (options.help) {
+    printCdpHelp(stdout);
+    return { code: 0 };
+  }
+  const input = options.input !== undefined ? String(options.input).trim() : "";
+  const outDir = options["out-dir"] !== undefined ? String(options["out-dir"]).trim() : "";
+  if (!input) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --input is required for wfa cdp extract.");
+  }
+  if (!outDir) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --out-dir is required for wfa cdp extract.");
+  }
+  const text = await readFile(path.resolve(input), "utf8");
+  const extractFn = deps.extractFileBlocksToDisk || defaultExtractFileBlocks;
+  const result = await extractFn(text, {
+    outputDir: path.resolve(outDir),
+    ...(options.workspace ? { repositoryRoot: path.resolve(String(options.workspace)) } : {}),
+  });
+  if (options.json) {
+    await writeJson(stdout, result);
+  } else {
+    stdout.write(`[cdp] extracted ${result.blockCount} blocks to ${result.outputDir}\n`);
+    for (const file of result.files || []) {
+      stdout.write(`  - ${file.path} (${file.bytes} bytes, sha256:${(file.sha256 || "").slice(0, 12)})\n`);
+    }
+    stdout.write(`[cdp] manifest: ${result.manifestPath}\n`);
+  }
+  return { code: 0, ...result };
+}
+
+// F7 — the ONLY cleanup trigger: an explicit user-invoked command. No
+// automatic post-run deletion is wired anywhere. Deletes only
+// conversations flagged createdByRun/createdRunId (see cdp-cleanup.js);
+// pre-existing conversations are never targets, and the run is idempotent.
+async function handleCleanup(argv, deps = {}) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const home = deps.home || getHomeDir();
+  const { positional, options } = parseArgs(argv);
+  if (options.help) {
+    printCdpHelp(stdout);
+    return { code: 0 };
+  }
+  if (positional.length) {
+    throw new WfaError("INVALID_ARGUMENT", "wfa cdp cleanup does not accept positional arguments.");
+  }
+  const provider = options.provider === undefined ? undefined : String(options.provider).toLowerCase();
+  if (provider !== undefined && !["chatgpt", "gemini", "claude"].includes(provider)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
+  }
+  const conversationId = options["conversation-id"] === undefined
+    ? undefined
+    : String(options["conversation-id"]).trim();
+  if (conversationId !== undefined && !conversationId) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --conversation-id must be a non-empty string.");
+  }
+  const runId = options["run-id"] === undefined ? undefined : String(options["run-id"]).trim();
+  if (runId !== undefined && !runId) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --run-id must be a non-empty string.");
+  }
+  // R31 defect A: --url names exactly one conversation to delete. It is
+  // a narrowing flag like --conversation-id / --run-id, so it contradicts
+  // them and --all the same way.
+  const url = options.url === undefined ? undefined : String(options.url).trim();
+  if (url !== undefined && !url) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --url must be a non-empty string.");
+  }
+  // D11: --all is the explicit bulk scope (the default when nothing
+  // narrows it); it contradicts the narrowing flags.
+  if (options.all !== undefined && (conversationId !== undefined || runId !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --all cannot be combined with --conversation-id or --run-id.");
+  }
+  if (url !== undefined && (conversationId !== undefined || runId !== undefined || options.all !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --url cannot be combined with --conversation-id, --run-id, or --all.");
+  }
+  // R45/item 12: --force only escapes the known-deleted record skip on
+  // the --url path; it means nothing elsewhere, so it is rejected there
+  // instead of silently ignored.
+  if (options.force !== undefined && url === undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --force only applies with --url.");
+  }
+
+  const cleanupFn = deps.runCdpCleanup || defaultRunCdpCleanup;
+  const result = await cleanupFn({
+    home,
+    ...(provider !== undefined ? { provider } : {}),
+    ...(conversationId !== undefined ? { conversationId } : {}),
+    ...(runId !== undefined ? { runId } : {}),
+    ...(url !== undefined ? { url } : {}),
+    dryRun: Boolean(options["dry-run"]),
+    force: Boolean(options.force),
+    keepUnfinished: Boolean(options["keep-unfinished"]),
+    keepNamed: Boolean(options["keep-named"]),
+    ...(options["chrome-path"] ? { chromePath: String(options["chrome-path"]) } : {}),
+    ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+    ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+    ...(deps.driver ? { driver: deps.driver } : {}),
+    ...(deps.adapters ? { adapters: deps.adapters } : {}),
+    ...(deps.conversationStore ? { conversationStore: deps.conversationStore } : {}),
+    ...(deps.turnStore ? { turnStore: deps.turnStore } : {}),
+    ...(deps.sleep ? { sleep: deps.sleep } : {}),
+    ...(deps.random ? { random: deps.random } : {}),
+  });
+
+  if (options.json) {
+    await writeJson(stdout, result);
+  } else if (result.dryRun) {
+    if (!result.wouldDelete.length) {
+      stdout.write("[cdp] cleanup (dry run): nothing created by this tool to delete\n");
+    } else {
+      stdout.write(`[cdp] cleanup (dry run): would delete ${result.wouldDelete.length} conversation(s) created by this tool:\n`);
+      for (const url of result.wouldDelete) stdout.write(`  - ${url}\n`);
+      stdout.write("[cdp] pre-existing conversations are never deleted; re-run without --dry-run to delete these\n");
+    }
+  } else if (!result.deleted.length && !result.failed.length) {
+    // R31 defect B — gone sessions are reported on stdout (never the
+    // stderr failure lines); "nothing to delete" still holds for this
+    // run, since nothing was actually deleted.
+    for (const gone of result.gone || []) {
+      stdout.write(`[cdp] cleanup: already gone ${gone.conversationUrl} (conversation_gone)\n`);
+    }
+    if (result.skipped?.length) {
+      for (const kept of result.skipped) {
+        stdout.write(`[cdp] cleanup: kept ${kept.conversationUrl} (${kept.reason})\n`);
+      }
+    }
+    stdout.write("[cdp] cleanup: nothing created by this tool to delete\n");
+  } else {
+    for (const url of result.deleted) stdout.write(`[cdp] cleanup: deleted ${url}\n`);
+    for (const gone of result.gone || []) {
+      stdout.write(`[cdp] cleanup: already gone ${gone.conversationUrl} (conversation_gone)\n`);
+    }
+    for (const failure of result.failed) {
+      stderr.write(`[cdp] cleanup: failed to delete ${failure.conversationUrl}: ${failure.reason}\n`);
+    }
+    for (const kept of result.skipped || []) {
+      stdout.write(`[cdp] cleanup: kept ${kept.conversationUrl} (${kept.reason})\n`);
+    }
+    stdout.write(`[cdp] cleanup: deleted ${result.deleted.length}, failed ${result.failed.length}, kept ${result.skipped?.length || 0}, gone ${result.gone?.length || 0}\n`);
+  }
+
+  return { code: result.status === "partial" ? 1 : 0, result };
 }
 
 export async function runCdpCommand(argv = [], deps = {}) {
@@ -817,8 +2075,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "status", "login"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login>\n`);
+  if (!subcmd || !["ask", "read", "status", "login", "extract", "cleanup"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login|extract|cleanup>\n`);
     return { code: 2 };
   }
 
@@ -836,6 +2094,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
       return await loginFn(argv.slice(1), deps);
     }
     if (subcmd === "read") return await handleRead(argv.slice(1), deps);
+    if (subcmd === "extract") return await handleExtract(argv.slice(1), deps);
+    if (subcmd === "cleanup") return await handleCleanup(argv.slice(1), deps);
     return await handleAsk(argv.slice(1), deps);
   } catch (error) {
     if (error instanceof WfaError) {

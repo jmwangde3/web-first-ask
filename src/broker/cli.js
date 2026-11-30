@@ -19,8 +19,36 @@ import {
 import { TURN_STATES } from "./turns.js";
 import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
+import { loadConfig } from "../config.js";
+import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "../engines/cdp-engine.js";
+import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
+import { expandAttachmentInputs } from "../attachments.js";
 
-const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id"]);
+const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "code-task-format", "download-dir", "file"]);
+
+// Side finding (2026-11-26 branch acceptance): `wfa broker status --json
+// | head -4` crashed with EPIPE because stdout.write to a closed pipe has
+// no error handler. A stream guarded once never gets a second listener.
+const pipeGuardedStreams = new WeakSet();
+
+// Install a closed-pipe guard on the CLI output streams. A consumer that
+// closes early (e.g. `| head`) is not a failure: exit 0 instead of
+// crashing with an uncaught EPIPE. Any other stream error keeps the old
+// behaviour (it surfaces as an uncaught exception). `exit` is injectable
+// so tests can observe the decision without killing the test process.
+export function installPipeGuard({ stdout = process.stdout, stderr = process.stderr, exit = (code) => process.exit(code) } = {}) {
+  for (const stream of [stdout, stderr]) {
+    if (!stream || typeof stream.on !== "function" || pipeGuardedStreams.has(stream)) continue;
+    pipeGuardedStreams.add(stream);
+    stream.on("error", (err) => {
+      if (err?.code === "EPIPE") {
+        exit(0);
+        return;
+      }
+      throw err;
+    });
+  }
+}
 
 function parseArgs(argv) {
   const positional = [];
@@ -45,7 +73,14 @@ function parseArgs(argv) {
     } else {
       value = true;
     }
-    options[name] = value;
+    // --file is repeatable, like `wfa cdp ask --file`: accumulate, don't overwrite.
+    if (name === "file") {
+      if (!options.file) options.file = [value];
+      else if (Array.isArray(options.file)) options.file.push(value);
+      else options.file = [options.file, value];
+    } else {
+      options[name] = value;
+    }
   }
   return { positional, options };
 }
@@ -60,20 +95,47 @@ Commands:
   wfa broker clear-orphan <turnId> [--json]
   wfa broker stop [--json]
   wfa broker wait <id> [--timeout <s>] [--json]
-  wfa broker ask --provider <chatgpt|gemini> (--prompt <text> | --prompt-file <path> | stdin)
+  wfa broker ask --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
+                 [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...] [--no-cleanup] [--code-task]
 
 Options:
   --mode <mode>           Runner browser mode: background (default), visible, or headless
+  --gemini-mode <mode>    Gemini page mode: task (default) or chat; task only applies to --provider gemini
+  --download-dir <dir>    Directory for provider-produced downloads, captured after a completed turn
+  --file <path>           File to attach to the turn (repeatable; same expansion as wfa cdp ask --file: relative paths resolve against the cwd, directories and globs expand; the broker turn carries at most 20 files, all absolute)
   --detach                Run broker in the background
   --json                  Output machine-readable JSON
   --state <state>         Filter turns by state
   --timeout <s>           Timeout in seconds (default: 600 for wait/ask)
-  --provider <provider>   Provider: chatgpt or gemini
+  --provider <provider>   Provider: chatgpt, gemini, or claude
   --prompt <text>         Prompt text to submit
   --prompt-file <path>    Path to prompt file
   --request-id <id>       Optional idempotency key (auto-generated UUID if omitted)
   --wait                  Wait for turn completion
+  --no-cleanup            Item 6 (§五.2): keep the one-off conversation instead of
+                          auto-deleting it after a completed --wait turn.
+                          Broker asks name no conversation, so every broker
+                          turn is one-off; without --wait there is nothing
+                          to delete yet (the result is not in hand).
+  --code-task             Item 9 (§二.4): package the working tree as a
+                          repository archive, attach it, and instruct the
+                          provider to verify per its sandbox ability
+                          (item 11). Round 17: a single concatenated text
+                          file by default for ChatGPT (the web uploader
+                          rejects .bundle and .zip at attach,
+                          live-verified 2026-11-28), a real git bundle
+                          for Gemini Task, tracked-sources zip for
+                          Gemini Chat and Claude; see --code-task-format.
+                          Requires a Git working tree.
+  --code-task-format <bundle|zip|text>
+                          Round 17: which package --code-task ships.
+                          Default text for ChatGPT, bundle for Gemini
+                          Task, zip for Gemini Chat and Claude; an
+                          explicit value wins. If bundle/text creation
+                          fails (no git, no commits, oversize) the zip
+                          is used instead and the fallback is reported,
+                          never silent.
   --help, -h              Show this help message
 `);
 }
@@ -187,7 +249,21 @@ async function handleStart(argv, deps) {
   }
 
   const makeRunner = deps.createCdpRunner || createCdpRunner;
-  const runner = makeRunner({ home, mode: runnerMode, deps });
+  // F6 (coordinator wiring): load the user config once so the runner
+  // (and runCdpTurn via deps.config) sees pace/cooldown/stagger ranges.
+  // A config load failure must not stop the broker: defaults apply.
+  let brokerConfig = deps.config ?? null;
+  if (!brokerConfig) {
+    try {
+      brokerConfig = await (deps.loadConfig || loadConfig)(home);
+    } catch {
+      brokerConfig = null;
+    }
+  }
+  const runner = makeRunner({
+    home, mode: runnerMode,
+    deps: brokerConfig ? { ...deps, config: brokerConfig } : deps,
+  });
 
   const startFn = deps.startBroker || startBroker;
   let serverInstance;
@@ -280,7 +356,7 @@ async function handleStatus(argv, deps) {
         stdout.write(`chrome: pid=${body.chrome.pid ?? ""} port=${body.chrome.port ?? ""}\n`);
       }
       if (body.providers) {
-        stdout.write(`running: chatgpt=${body.providers.chatgpt ?? 0} gemini=${body.providers.gemini ?? 0}\n`);
+        stdout.write(`running: chatgpt=${body.providers.chatgpt ?? 0} gemini=${body.providers.gemini ?? 0} claude=${body.providers.claude ?? 0}\n`);
       }
     }
     return { code: 0 };
@@ -332,8 +408,7 @@ async function handleTurns(argv, deps) {
         const elapsed = turn.startedAt
           ? `${Math.round((Date.now() - new Date(turn.startedAt).getTime()) / 1000)}s`
           : "-";
-        const preview = (turn.promptPreview || "").slice(0, 60);
-        stdout.write(`${turn.id}  ${turn.state}  ${turn.provider}  ${elapsed}  ${turn.reason || "-"}  ${preview}\n`);
+        stdout.write(`${turn.id}  ${turn.state}  ${turn.provider}  ${elapsed}  ${turn.reason || "-"}\n`);
       }
       stdout.write(`orphaned turns: ${orphans.length}\n`);
       for (const orphan of orphans) {
@@ -428,6 +503,24 @@ async function resolvePrompt(options, positional = [], deps = {}) {
   return "";
 }
 
+// Round 36, item 4a — --json output must be exactly one JSON document
+// on stdout (same rule as src/engines/cdp-cli.js writeJson, round 16):
+// build the complete string first, write it in one call, and wait for
+// the flush before returning, so a later stderr line cannot land in the
+// middle of it in a merged capture. Injected test streams append
+// synchronously, so they resolve immediately; only the real
+// process.stdout awaits the write callback.
+async function writeJson(stdout, value) {
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  if (stdout !== process.stdout) {
+    stdout.write(text);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 async function waitForTurn({
   record,
   turnId,
@@ -437,6 +530,20 @@ async function waitForTurn({
   stdout = process.stdout,
   stderr = process.stderr,
   deps = {},
+  // Round 17, item 4: extra fields merged into the printed JSON (the
+  // caller-owned result detail the raw turn record does not carry — e.g.
+  // the --code-task package info). handleWait passes none, so its output
+  // is unchanged; handleBrokerAsk passes { codeTask } so an attach
+  // failure (or any terminal state) still reports the degrade in the
+  // JSON the user actually sees, instead of only in the returned object
+  // and stderr.
+  extra = null,
+  // Round 36, item 4a: print the result document here (default, the
+  // handleWait shape). handleBrokerAsk --wait --json passes false: it
+  // prints ONE final document itself after the auto-cleanup, so the
+  // turn JSON plus the cleanup outcome land in a single document and
+  // no stderr line can follow the JSON in a merged capture.
+  print = true,
 }) {
   const waitFn = deps.waitForTurn || clientWaitForTurn;
   let turn;
@@ -450,6 +557,14 @@ async function waitForTurn({
     });
   } catch (err) {
     if (err?.code === "TIMEOUT") {
+      // Round 36, item 4a: in --json mode the timeout is a JSON
+      // document, not a bare stderr line — a merged capture with only
+      // the line in it is not valid JSON. With print:false the caller
+      // prints the final document (handleBrokerAsk --wait --json).
+      if (json) {
+        if (print) await writeJson(stdout, { error: "TIMEOUT", turnId, timeoutSec });
+        return { code: 1, turnId, timedOut: true };
+      }
       stderr.write(`wfa: TIMEOUT: Turn ${turnId} did not finish within ${timeoutSec}s\n`);
       return { code: 1 };
     }
@@ -459,7 +574,7 @@ async function waitForTurn({
   const state = turn.state;
   if (state === "completed") {
     if (json) {
-      stdout.write(`${JSON.stringify(turn, null, 2)}\n`);
+      if (print) await writeJson(stdout, { ...turn, ...(extra ?? {}) });
     } else {
       const text = turn.text || "";
       stdout.write(`${text}${text.endsWith("\n") ? "" : "\n"}`);
@@ -468,7 +583,7 @@ async function waitForTurn({
   }
 
   if (json) {
-    stdout.write(`${JSON.stringify(turn, null, 2)}\n`);
+    if (print) await writeJson(stdout, { ...turn, ...(extra ?? {}) });
   } else {
     const warning = turn.sendCommittedAt ? " (prompt was already sent; do not resend)" : "";
     stderr.write(`[broker] turn ${turnId} ended with state=${state} reason=${turn.reason || ""}${warning}\n`);
@@ -548,8 +663,8 @@ async function handleBrokerAsk(argv, deps) {
   }
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "";
-  if (!provider || !["chatgpt", "gemini"].includes(provider)) {
-    stderr.write("wfa: INVALID_ARGUMENT: Provider must be chatgpt or gemini\n");
+  if (!provider || !["chatgpt", "gemini", "claude"].includes(provider)) {
+    stderr.write("wfa: INVALID_ARGUMENT: Provider must be chatgpt, gemini, or claude\n");
     return { code: 2 };
   }
 
@@ -558,6 +673,56 @@ async function handleBrokerAsk(argv, deps) {
     mode = String(options.mode).toLowerCase();
     if (!["background", "visible", "headless"].includes(mode)) {
       stderr.write(`wfa: INVALID_ARGUMENT: Invalid mode: ${options.mode}\n`);
+      return { code: 2 };
+    }
+  }
+
+  // F1/F4: `wfa broker ask` used to have no such flags at all, so the values
+  // could never reach the broker even after the server allowlist fix.
+  // Validation mirrors `wfa cdp ask` (same messages): task only for gemini,
+  // download-dir a non-empty path resolved like the CDP path does.
+  // Item 10 (§一.3): new Gemini sessions default to Task mode;
+  // --gemini-mode chat is the opt-out.
+  let geminiMode = "task";
+  if (options["gemini-mode"] !== undefined) {
+    geminiMode = normalizeGeminiMode(options["gemini-mode"]);
+    if (geminiMode === null) {
+      stderr.write(`wfa: INVALID_ARGUMENT: Invalid --gemini-mode: ${options["gemini-mode"]}. Must be chat or task.\n`);
+      return { code: 2 };
+    }
+    // Only an explicitly requested task mode is rejected for a
+    // non-Gemini provider: the Task default must not break ChatGPT
+    // runs (those simply never forward the mode).
+    if (geminiMode === "task" && provider !== "gemini") {
+      stderr.write("wfa: INVALID_ARGUMENT: --gemini-mode task only applies to --provider gemini.\n");
+      return { code: 2 };
+    }
+  }
+
+  let downloadDir = null;
+  if (options["download-dir"] !== undefined) {
+    const raw = String(options["download-dir"]).trim();
+    if (!raw) {
+      stderr.write("wfa: INVALID_ARGUMENT: Option --download-dir must be a non-empty path.\n");
+      return { code: 2 };
+    }
+    downloadDir = path.resolve(raw);
+  }
+
+  // D3: `wfa broker ask --file` mirrors `wfa cdp ask --file` (repeatable,
+  // same expansion: relative paths resolve against the cwd, directories and
+  // globs expand). The expanded list is absolute, so `createTurn`'s own
+  // validation (absolute paths, at most 20) applies server-side and a
+  // violation surfaces as the existing 400 INVALID_ARGUMENT / 409
+  // REQUEST_ID_CONFLICT broker error, not a new CLI error.
+  let files = [];
+  if (options.file !== undefined) {
+    const rawFiles = Array.isArray(options.file) ? options.file : [options.file];
+    try {
+      const expanded = await expandAttachmentInputs({ files: rawFiles, cwd: process.cwd() });
+      files = expanded.files || [];
+    } catch (err) {
+      stderr.write(`wfa: ${err?.code || "INVALID_ARGUMENT"}: ${err?.message || String(err)}\n`);
       return { code: 2 };
     }
   }
@@ -584,6 +749,69 @@ async function handleBrokerAsk(argv, deps) {
   if (!prompt) {
     stderr.write("wfa: INVALID_ARGUMENT: Prompt is required\n");
     return { code: 2 };
+  }
+
+  // Item 9 (§二.4) — --code-task, same shape as `wfa cdp ask`: package the
+  // working tree (round 15: a real git bundle by default, tracked-sources
+  // zip where a bundle cannot be read or when bundle creation fails) and
+  // attach it, and append verification instructions scoped to what this
+  // provider can run (item 11). The package is one attachment; the broker
+  // caps turns at 20 files.
+  let codeTask = null;
+  if (options["code-task"]) {
+    if (files.length >= 20) {
+      stderr.write("wfa: INVALID_ARGUMENT: --code-task adds the repository archive, but --file already supplies 20 attachments (the broker limit). Drop at least one --file.\n");
+      return { code: 2 };
+    }
+    const prepareFn = deps.prepareCodeTask || defaultPrepareCodeTask;
+    let archive;
+    try {
+      // Validate (and resolve the provider default) at the CLI boundary so
+      // a bogus --code-task-format fails before any packaging or turn, even
+      // when prepareCodeTask itself is injected (tests). The resolved value
+      // is deliberately NOT passed through: prepareCodeTask receives the raw
+      // option and resolves the default itself, so it can tell an explicit
+      // --code-task-format from the default (round 17: the ChatGPT text
+      // default applies to the default only, never to an explicit bundle).
+      resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
+      archive = await prepareFn({ workspace: process.cwd(), prompt, requestId, provider, geminiMode, format: options["code-task-format"] ?? null });
+    } catch (error) {
+      if (error?.code === "BUNDLE_REPO_NOT_GIT") {
+        stderr.write("wfa: INVALID_ARGUMENT: --code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.\n");
+        return { code: 2 };
+      }
+      stderr.write(`wfa: ${error?.code || "INVALID_ARGUMENT"}: ${error?.message || String(error)}\n`);
+      return { code: 2 };
+    }
+    const instructionsFn = deps.buildCodeTaskInstructions || defaultBuildCodeTaskInstructions;
+    const verificationFn = deps.codeTaskVerification || defaultCodeTaskVerification;
+    prompt = `${prompt}\n\n${instructionsFn({ provider, geminiMode, archiveName: archive.archiveName, format: archive.format, head: archive.head ?? null, branch: archive.branch ?? null, dirty: archive.dirty ?? false })}`;
+    files = [...files, archive.archiveFile];
+    codeTask = {
+      archiveFile: archive.archiveFile,
+      provider,
+      geminiMode,
+      verification: verificationFn(provider),
+      format: archive.format,
+      ...(archive.head ? { head: archive.head, branch: archive.branch ?? null } : {}),
+      ...(archive.fallback ? { fallback: archive.fallback } : {}),
+      ...(Array.isArray(archive.warnings) && archive.warnings.length ? { warnings: archive.warnings } : {}),
+    };
+    const packageSummary = archive.format === "bundle"
+      ? `${archive.branch ?? "?"} at ${(archive.head ?? "").slice(0, 12)} (${archive.stats?.refs ?? "?"} refs, ${archive.stats?.commits ?? "?"} commits)`
+      : archive.format === "text"
+        ? `${archive.stats.files} files, ${archive.stats?.textBytes ?? "?"} bytes`
+        : `${archive.stats.files} files`;
+    // Round 36, item 4a: the package info (and warnings) are already in
+    // the JSON payload (waitForTurn's extra / the final document), so
+    // these lines are suppressed in --json mode and a merged capture
+    // stays valid JSON.
+    if (!options.json) {
+      stderr.write(`[broker] code-task: attached ${archive.archiveFile} (${packageSummary}); verification: ${codeTask.verification}\n`);
+      for (const warning of archive.warnings ?? []) {
+        stderr.write(`[broker] code-task: warning: ${warning}\n`);
+      }
+    }
   }
 
   let timeoutSec = 600;
@@ -616,6 +844,15 @@ async function handleBrokerAsk(argv, deps) {
       prompt,
       requestId,
       ...(mode ? { mode } : {}),
+      // F1/F4: forwarded (only when set) so the broker turn carries them
+      // to runCdpTurn; same shape as `wfa cdp ask`. Item 10: geminiMode
+      // is always forwarded for Gemini (Task is the default); never for
+      // other providers (task would fail in runCdpTurn's resolveGeminiMode).
+      ...(provider === "gemini" ? { geminiMode } : {}),
+      ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
+      // D3: attachments, forwarded only when given; the broker validates
+      // them (absolute, at most 20) and the 400/409 path below surfaces it.
+      ...(files.length ? { files } : {}),
     });
   } catch (err) {
     stderr.write(`wfa: ${err?.code || "BROKER_UNREACHABLE"}: ${err?.message || String(err)}\n`);
@@ -655,10 +892,10 @@ async function handleBrokerAsk(argv, deps) {
     } else {
       stdout.write(`turn ${turnId}\n`);
     }
-    return { code: 0, turn: created };
+    return { code: 0, turn: created, ...(codeTask ? { codeTask } : {}) };
   }
 
-  return await waitForTurn({
+  const waited = await waitForTurn({
     record,
     turnId,
     home,
@@ -667,7 +904,72 @@ async function handleBrokerAsk(argv, deps) {
     stdout,
     stderr,
     deps,
+    // Round 17, item 4: the printed JSON is the turn record; without
+    // this the --code-task degrade (warnings/fallback/format) never
+    // reaches it — live verification 2026-11-28 saw exactly that loss
+    // on an ATTACH_UPLOAD_FAILED turn (degrade only in stderr).
+    // Round 36, item 4a: in --json mode the final document is printed
+    // once below, after the auto-cleanup — not here.
+    print: !options.json,
+    ...(codeTask ? { extra: { codeTask } } : {}),
   });
+
+  // Item 6 (§五.2) — same rule as `wfa cdp ask`, on the broker path: the
+  // turn is persisted and its result is in hand (waitForTurn returned it),
+  // so a completed one-off turn's conversation can go now. Broker asks
+  // name no conversation, so every broker turn is one-off. Without --wait
+  // this point is never reached. A cleanup failure never fails the ask.
+  let cleanup = null;
+  if (
+    waited?.turn?.state === "completed" &&
+    !options["no-cleanup"] &&
+    typeof waited.turn.conversationUrl === "string" &&
+    waited.turn.conversationUrl
+  ) {
+    const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+    try {
+      cleanup = await deleteFn({
+        home,
+        provider,
+        conversationUrl: waited.turn.conversationUrl,
+        ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
+        ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
+        ...(deps.driver ? { driver: deps.driver } : {}),
+        ...(deps.adapters ? { adapters: deps.adapters } : {}),
+      });
+    } catch (error) {
+      cleanup = {
+        status: "failed",
+        provider,
+        conversationUrl: waited.turn.conversationUrl,
+        reason: error?.message || String(error),
+      };
+    }
+    // Round 36, item 4a: the cleanup outcome is in the final JSON
+    // document in --json mode — suppress the stderr line so a merged
+    // capture stays valid JSON.
+    if (!options.json) {
+      if (cleanup.status === "deleted") {
+        stderr.write(`[broker] cleanup: auto-deleted one-off conversation ${waited.turn.conversationUrl}\n`);
+      } else if (cleanup.status === "failed") {
+        stderr.write(`[broker] cleanup: auto-delete failed for ${waited.turn.conversationUrl}: ${cleanup.reason || "unknown"}\n`);
+      }
+    }
+  }
+
+  // Round 36, item 4a: --json mode prints exactly one document: the
+  // turn, the --code-task package info, and the cleanup outcome. In
+  // human mode nothing is printed here (waitForTurn already printed
+  // the turn text, and the cleanup lines went to stderr above).
+  if (options.json) {
+    if (waited.turn) {
+      await writeJson(stdout, { ...waited.turn, ...(codeTask ? { codeTask } : {}), ...(cleanup ? { cleanup } : {}) });
+    } else {
+      await writeJson(stdout, { error: "TIMEOUT", turnId, timeoutSec, ...(codeTask ? { codeTask } : {}) });
+    }
+  }
+
+  return { ...waited, ...(codeTask ? { codeTask } : {}), ...(cleanup ? { cleanup } : {}) };
 }
 
 async function handleClearOrphan(argv, deps) {
@@ -702,6 +1004,10 @@ async function handleClearOrphan(argv, deps) {
 export async function runBrokerCommand(argv = [], deps = {}) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
+
+  // EPIPE guard (see installPipeGuard): piping to `head` must exit
+  // cleanly instead of crashing the command.
+  installPipeGuard({ stdout, stderr, ...(deps.pipeGuardExit ? { exit: deps.pipeGuardExit } : {}) });
 
   if (argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
     printBrokerHelp(stdout);

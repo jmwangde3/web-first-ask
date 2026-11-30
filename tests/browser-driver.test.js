@@ -231,7 +231,14 @@ test("openTab and submitTurn: standard CDP protocol execution", async () => {
     },
   };
 
-  const tab = await openTab(mockCdp, "https://chatgpt.com/");
+  // Inject a non-Tokyo host timezone so the Asia/Tokyo override path is
+  // exercised regardless of the machine running the suite: without it
+  // the host timezone comes from Intl (the OS timezone), and on a host
+  // already set to Asia/Tokyo attachTab skips the override by design
+  // (F13, requirements §三.4), which made the assertion below fail.
+  const tab = await openTab(mockCdp, "https://chatgpt.com/", { hostTimezone: "America/New_York" });
+  assert.equal(tab.hostTimezone, "America/New_York");
+  assert.equal(tab.timezoneOverridden, true);
   assert.equal(tab.targetId, "target-123");
   assert.equal(tab.sessionId, "session-456");
 
@@ -1366,6 +1373,11 @@ test("submitTurn: polls sendSelector and clicks enabled button", async () => {
           clickTriggered = true;
           return { result: { value: { clicked: true } } };
         }
+        if (params.expression.includes("userTurns")) {
+          // Post-click ACK read: the page clears the editor and renders
+          // the user turn once the click lands.
+          return { result: { value: JSON.stringify({ userTurns: clickTriggered ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: clickTriggered }) } };
+        }
         return { result: { value: { exists: true, visible: true, disabled: false } } };
       }
       return {};
@@ -1596,6 +1608,9 @@ test("T3: submitTurn handles hidden vs visible buttons and rejects SEND_BUTTON_A
           clickCount++;
           return { result: { value: { clicked: true } } };
         }
+        if (params.expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: clickCount > 0 ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: clickCount > 0 }) } };
+        }
         return { result: { value: { exists: true, visible: true, disabled: false } } };
       }
       return {};
@@ -1711,6 +1726,9 @@ test("ChatGPT adapter: sendSelector matches single submit button in composer for
           clickTriggered = true;
           return { result: { value: { clicked: true } } };
         }
+        if (params.expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: clickTriggered ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: clickTriggered }) } };
+        }
         assert.ok(params.expression.includes(JSON.stringify(chatgptAdapter.sendSelector)));
         return { result: { value: { exists: true, visible: true, disabled: false, enabledCount: 1 } } };
       }
@@ -1728,6 +1746,9 @@ test("Gemini adapter: sendSelector targets the aria-labelled send button", async
   // 真机核实（2026-11-24）：改版后发送按钮为 aria-label="Send message"，旧的 gem-icon-button 已失效。
   assert.ok(geminiAdapter.sendSelector.includes('button[aria-label="Send message"]'));
   assert.ok(geminiAdapter.sendSelector.includes('button[aria-label="发送消息"]'));
+  // F12 (2026-11-27, live zh-CN UI): the current Chinese send button is
+  // aria-label="发送"; "发送消息" is gone but kept for older UIs.
+  assert.ok(geminiAdapter.sendSelector.includes('button[aria-label="发送"]'));
   assert.equal(geminiAdapter.sendSelector.includes("gem-icon-button"), false);
 
   let clickTriggered = false;
@@ -1737,6 +1758,9 @@ test("Gemini adapter: sendSelector targets the aria-labelled send button", async
         if (params.expression.includes("btn.click()")) {
           clickTriggered = true;
           return { result: { value: { clicked: true } } };
+        }
+        if (params.expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: clickTriggered ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: clickTriggered }) } };
         }
         assert.ok(params.expression.includes(JSON.stringify(geminiAdapter.sendSelector)));
         return { result: { value: { exists: true, visible: true, disabled: false, enabledCount: 1 } } };
@@ -1749,6 +1773,486 @@ test("Gemini adapter: sendSelector targets the aria-labelled send button", async
   assert.equal(res.method, "click");
   assert.equal(clickTriggered, true);
   assert.ok(typeof res.submittedAt === "number");
+});
+
+test("F1 Task mode: a no-op send-button click falls back to Enter and the user turn appears", async () => {
+  // Live 2026-11-26 (REPORT-5b3e91ee.md): Task mode applied (aria-pressed
+  // + "Describe a task"), the send button existed and was enabled, yet the
+  // editor still held the prompt and user-query stayed 0 after the click —
+  // pre-fix submitTurn still returned success. The fake reproduces that:
+  // .click() on the matched button is a no-op, Enter in the editor submits.
+  let clicks = 0;
+  let keyEvents = 0;
+  let userTurns = 0;
+  let editorEmpty = false;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        if (params.type === "keyDown" && params.key === "Enter") {
+          userTurns = 1;
+          editorEmpty = true;
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  const res = await submitTurn(mockCdp, "session-1", geminiAdapter, {
+    sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+    submitAckTimeoutMs: 300, submitAckPollIntervalMs: 50,
+  });
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "one Enter keyDown + keyUp fallback");
+  assert.equal(userTurns, 1, "a user turn appears after send");
+  assert.equal(editorEmpty, true);
+  assert.equal(res.method, "enter-fallback");
+  assert.ok(typeof res.submittedAt === "number");
+});
+
+test("F1 Task mode: click no-op and Enter no-op fails closed with SEND_UNCONFIRMED, no second submit", async () => {
+  // Neither submit mechanism lands the prompt: the turn must fail closed
+  // (never a second click, never a second Enter) instead of reporting success.
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      submitAckTimeoutMs: 300, submitAckPollIntervalMs: 50,
+    }),
+    (err) => err.code === "SEND_UNCONFIRMED"
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+});
+
+test("D3 send failure: SEND_UNCONFIRMED after the Enter fallback carries submitAttempts [click, enter-fallback]", async () => {
+  // Live 2026-11-26 (REPORT-568eea8e.md): D3 failed 3/3 with
+  // send_unconfirmed and the terminal evidence hardcoded method "click",
+  // so the report could not tell whether the Enter fallback ran at all.
+  // The error thrown after the fallback must name both attempts, so the
+  // next live report distinguishes "click only" from "click + Enter".
+  // Same fake as the test above: click dispatches but is a no-op, Enter
+  // is a no-op, nothing ever ACKs.
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      submitAckTimeoutMs: 300, submitAckPollIntervalMs: 50,
+    }),
+    (err) => err.code === "SEND_UNCONFIRMED" &&
+      Array.isArray(err.submitAttempts) &&
+      err.submitAttempts.length === 2 &&
+      err.submitAttempts[0] === "click" &&
+      err.submitAttempts[1] === "enter-fallback"
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+});
+
+test("D3 ACK false negative: a click whose submission registers after 5 s is confirmed, no Enter fallback", async () => {
+  // Live 2026-11-26 (REPORT-7ca35df0.md / REPORT-fc684681.md): both
+  // b1e1e4a rounds ended send_unconfirmed at ~23–24 s with the prompt
+  // actually delivered — the submission registered more than 10 s after
+  // the click, past the old 5 s + 5 s ACK windows. The fake clock makes
+  // the late registration observable without a real 12 s wait: the read
+  // state shows no ACK until fake t=12000 ms, then userTurns=1 with the
+  // editor empty. The fix (30 s bound) confirms on the click; pre-fix
+  // code gives up at 5 s, fires Enter, and throws SEND_UNCONFIRMED.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const ackAt = 12000;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched; lands late
+        }
+        if (expression.includes("userTurns")) {
+          const acked = fakeNow >= ackAt;
+          return { result: { value: JSON.stringify({ userTurns: acked ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: acked }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  const res = await submitTurn(mockCdp, "session-1", geminiAdapter, {
+    sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+    now: () => fakeNow,
+    sleep: async (ms) => { fakeNow += ms; },
+  });
+  assert.equal(res.method, "click", "late-registered click confirms without fallback");
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 0, "no Enter fallback once the click ACKs");
+  assert.ok(typeof res.submittedAt === "number");
+});
+
+test("D3 ACK false negative: a visible stop button alone confirms the submission", async () => {
+  // Same live shape (REPORT-fc684681.md round 2): generation had started
+  // (stopVisible=true) while the ACK windows were still running. The
+  // stop button only appears while a generation is in flight, and turns
+  // in one conversation run strictly serially, so it is proof this
+  // prompt landed — even when the user-turn render has not reached the
+  // read yet (userTurns stays 0, editor not empty here). The fake clock
+  // flips stopVisible at t=8000 ms, past the old 5 s bound.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const ackAt = 8000;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } };
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: fakeNow >= ackAt, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  const res = await submitTurn(mockCdp, "session-1", geminiAdapter, {
+    sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+    now: () => fakeNow,
+    sleep: async (ms) => { fakeNow += ms; },
+  });
+  assert.equal(res.method, "click", "stopVisible alone is submission proof");
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 0, "no Enter fallback once generation started");
+  assert.ok(typeof res.submittedAt === "number");
+});
+
+test("D3 ACK false negative: a genuinely unsent prompt still fails closed under the longer bound", async () => {
+  // Guard for the new default: the state never ACKs (no user turn,
+  // editor holds the prompt, no generation), so the longer wait must
+  // still end SEND_UNCONFIRMED with submitAttempts [click,
+  // enter-fallback], exactly one click and one Enter — never a second
+  // submit. The fake clock proves the default bound was actually
+  // exercised (30 s + 30 s of fake time), not a short explicit bound.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      now: () => fakeNow,
+      sleep: async (ms) => { fakeNow += ms; },
+    }),
+    (err) => err.code === "SEND_UNCONFIRMED" &&
+      Array.isArray(err.submitAttempts) &&
+      err.submitAttempts.length === 2 &&
+      err.submitAttempts[0] === "click" &&
+      err.submitAttempts[1] === "enter-fallback"
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+  assert.ok(fakeNow >= 60000, `default ACK bound must be exercised: fake clock at ${fakeNow} ms, expected >= 60000 ms (30 s click wait + 30 s Enter wait)`);
+});
+
+test("R12 item 3: ACK diagnostics are recorded per poll, bounded to 60, decision unchanged", async () => {
+  // The 4f6577c FAIL (D3-VERIFY-2026-11-27-muse-4f6577c.md §3.3) left the
+  // ACK false-negative root cause unestablished because the wait
+  // discarded every read. Each poll must now be sampled onto the error,
+  // capped so the stored set cannot grow unboundedly (a 30 s wait at
+  // 200 ms is ~150 polls; here 3000 ms at 20 ms is 150 polls per wait,
+  // two waits + the guard re-check = 301 samples, capped to 60), while
+  // the decision itself stays SEND_UNCONFIRMED with exactly one click
+  // and one Enter.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  let caught = null;
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      submitAckTimeoutMs: 3000, submitAckPollIntervalMs: 20,
+      now: () => fakeNow,
+      sleep: async (ms) => { fakeNow += ms; },
+    }),
+    (err) => { caught = err; return err.code === "SEND_UNCONFIRMED"; }
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+  assert.deepEqual(caught.submitAttempts, ["click", "enter-fallback"]);
+  assert.ok(Array.isArray(caught.ackSamples), "samples attached to the error");
+  assert.equal(caught.ackSamples.length, 60, "samples capped at 60 despite 301 polls");
+  assert.equal(caught.ackSamples[0].t, 0, "pinned head keeps the first poll after the click");
+  assert.equal(caught.ackSamples[59].t, 5980, "tail keeps the last poll before the timeout");
+  for (let i = 1; i < caught.ackSamples.length; i++) {
+    assert.ok(caught.ackSamples[i].t >= caught.ackSamples[i - 1].t, "samples stay in poll order");
+  }
+  for (const sample of caught.ackSamples) {
+    assert.equal(sample.userTurns, 0);
+    assert.equal(sample.editorEmpty, false);
+    assert.equal(sample.stopVisible, false);
+    assert.equal(sample.readOk, true, "every read succeeded; nothing was ACKed");
+    assert.equal(sample.conversationUrl, null, "read state carries no conversation URL today");
+    assert.equal(sample.url, null, "read state carries no tab URL today");
+  }
+});
+
+test("R12 item 4: click lands after the ACK wait — guard re-check sees it, Enter is NOT fired", async () => {
+  // Live 2026-11-27 (verification report §4.2): the click had landed
+  // (userTurns=1) but the ACK poll missed it, and Enter was still
+  // dispatched at 30 s — a double-submit risk. The fake clock lands the
+  // submission exactly at the first wait's deadline (t=1000 ms), so
+  // every poll inside the wait sees "unsent" and only the guard
+  // re-check sees the landing. Pre-fix code fires Enter here and
+  // returns method "enter-fallback"; fixed code returns success on the
+  // click with zero Enter dispatches.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const ackAt = 1000;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched; lands at the deadline
+        }
+        if (expression.includes("userTurns")) {
+          const acked = fakeNow >= ackAt;
+          return { result: { value: JSON.stringify({ userTurns: acked ? 1 : 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: acked }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  const res = await submitTurn(mockCdp, "session-1", geminiAdapter, {
+    sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+    submitAckTimeoutMs: 1000, submitAckPollIntervalMs: 50,
+    now: () => fakeNow,
+    sleep: async (ms) => { fakeNow += ms; },
+  });
+  assert.equal(res.method, "click", "the click landed; the ACK poll just missed it");
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 0, "no Enter fallback once the guard re-check sees the landing");
+  assert.ok(typeof res.submittedAt === "number");
+  assert.ok(Array.isArray(res.ackSamples), "samples attached to the success return");
+  const last = res.ackSamples[res.ackSamples.length - 1];
+  assert.equal(last.userTurns, 1, "the guard re-check sample records the landing");
+  assert.equal(last.editorEmpty, true);
+});
+
+test("R12 item 4: a genuinely unsent prompt still gets exactly one Enter and fails closed", async () => {
+  // Guard for the item-4 change: when the re-check confirms the prompt
+  // is still unsent (editor holds it, no new user turn, no generation),
+  // the single Enter fallback must still fire and the turn must fail
+  // closed — never a second submit, never a success claim. Short bounds
+  // (300 ms at 50 ms) give 6 polls per wait plus the re-check sample.
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  let caught = null;
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      submitAckTimeoutMs: 300, submitAckPollIntervalMs: 50,
+      now: () => fakeNow,
+      sleep: async (ms) => { fakeNow += ms; },
+    }),
+    (err) => { caught = err; return err.code === "SEND_UNCONFIRMED"; }
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "exactly one Enter keyDown + keyUp fallback");
+  assert.deepEqual(caught.submitAttempts, ["click", "enter-fallback"]);
+  assert.ok(Array.isArray(caught.ackSamples), "samples attached to the error");
+  assert.equal(caught.ackSamples.length, 13, "6 polls + guard re-check + 6 polls");
+  for (const sample of caught.ackSamples) {
+    assert.equal(sample.userTurns, 0);
+    assert.equal(sample.editorEmpty, false);
+    assert.equal(sample.stopVisible, false);
+    assert.equal(sample.readOk, true);
+  }
+});
+
+test("R12 item 4: guard re-check read fails — Enter still fires (user decision 2026-11-27), submitAttempts [click, enter-fallback]", async () => {
+  // Edge of the guard rule, decided by the user 2026-11-27: the
+  // re-check read itself throws, so the landing is unknown — but
+  // Enter still fires, because the prompt was typed once: if the
+  // click sent it the editor is empty and Enter is a no-op, and if
+  // the editor still holds it the click did not send it and Enter
+  // sends it once. The turn then fails closed with submitAttempts
+  // ["click", "enter-fallback"] (the second ACK wait also sees no
+  // landing), and the samples show the failed reads so the next live
+  // report can tell this apart from "click + Enter, both no-op".
+  let fakeNow = 0;
+  let clicks = 0;
+  let keyEvents = 0;
+  const mockCdp = {
+    send: async (method, params) => {
+      if (method === "Input.dispatchKeyEvent") {
+        keyEvents++;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("btn.click()")) {
+          clicks++;
+          return { result: { value: { clicked: true } } }; // dispatched, no-op
+        }
+        if (expression.includes("userTurns")) {
+          if (fakeNow >= 300) throw new Error("CDP read failed");
+          return { result: { value: JSON.stringify({ userTurns: 0, answerTurns: 0, answerText: "", stopVisible: false, editorEmpty: false }) } };
+        }
+        return { result: { value: { exists: true, visible: true, disabled: false } } };
+      }
+      return {};
+    },
+  };
+  let caught = null;
+  await assert.rejects(
+    submitTurn(mockCdp, "session-1", geminiAdapter, {
+      sendButtonTimeoutMs: 500, pollIntervalMs: 50,
+      submitAckTimeoutMs: 300, submitAckPollIntervalMs: 50,
+      now: () => fakeNow,
+      sleep: async (ms) => { fakeNow += ms; },
+    }),
+    (err) => { caught = err; return err.code === "SEND_UNCONFIRMED"; }
+  );
+  assert.equal(clicks, 1, "exactly one click attempt");
+  assert.equal(keyEvents, 2, "one Enter keyDown + keyUp fallback");
+  assert.deepEqual(caught.submitAttempts, ["click", "enter-fallback"]);
+  assert.ok(Array.isArray(caught.ackSamples), "samples attached to the error");
+  assert.equal(caught.ackSamples.length, 13, "6 polls + the failed guard re-check + 6 polls of the second ACK wait");
+  const last = caught.ackSamples[caught.ackSamples.length - 1];
+  assert.equal(last.readOk, false, "the failed reads are recorded");
+  assert.equal(last.userTurns, null);
 });
 
 test("isPromptTextMatch: collapses ProseMirror multi-newline expansion while preserving exact line content", () => {

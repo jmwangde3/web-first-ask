@@ -26,6 +26,7 @@ test("1. two concurrent run() calls with different providers trigger exactly one
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       runCdpTurn: mockRunTurn,
       fetch: mockFetch,
@@ -65,6 +66,7 @@ test("2. a failed probe re-runs recovery, and a successful probe reuses the cach
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: mockFetch,
       runCdpTurn: mockRunTurn,
@@ -105,6 +107,7 @@ test("3. RECOVERY_REQUIRED -> needs_human, runCdpTurn never called, no retry", a
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       runCdpTurn: mockRunTurn,
     },
@@ -137,6 +140,7 @@ test("4. run before cancel returns cancelled and the injected runCdpTurn sees an
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: async () => ({ ok: true }),
       runCdpTurn: mockRunTurn,
@@ -165,6 +169,7 @@ test("5. cancel(unknownId) is a no-op; chrome getter tracks ADOPT and SAFE_START
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: mockFetch,
       runCdpTurn: mockRunTurn,
@@ -201,6 +206,7 @@ test("6. per-turn mode overrides the runner default; invalid default throws INVA
   const runner = createCdpRunner({
     mode: "background",
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: async () => ({ ok: true }),
       runCdpTurn: mockRunTurn,
@@ -226,6 +232,7 @@ test("7. a thrown runCdpTurn becomes failed with the error code and does not rej
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: async () => ({ ok: true }),
       runCdpTurn: mockRunTurn,
@@ -421,6 +428,7 @@ test("runCdpTurn: returns needs_human / login_required and skips typing when log
     provider: "chatgpt",
     prompt: "Hello",
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({ action: "SAFE_START", chrome: { pid: 1234, port: 9222 } }),
       connectCdp: async () => ({
         send: async () => ({}),
@@ -449,6 +457,7 @@ test("recovery cache keyed by mode: run with mode A, then mode B (triggers 2 rec
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: async () => ({ ok: true, status: 200 }),
       runCdpTurn: async () => ({ status: "completed", text: "done" }),
@@ -479,6 +488,7 @@ test("runner.chrome becomes null when recovery has no Chrome", async () => {
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: async () => (hasChrome ? { ok: true } : { ok: false }),
       runCdpTurn: async () => ({ status: "completed" }),
@@ -514,6 +524,7 @@ test("cancel after submit carries sendCommittedAt: engine outcome and runner.run
     provider: "chatgpt",
     prompt: "Hello",
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({ action: "SAFE_START", chrome: { pid: 1234, port: 9222 } }),
       connectCdp: async () => ({
         send: async () => ({}),
@@ -530,6 +541,7 @@ test("cancel after submit carries sendCommittedAt: engine outcome and runner.run
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({ action: "SAFE_START", chrome: { pid: 1234, port: 9222 } }),
       fetch: async () => ({ ok: true }),
       runCdpTurn: async () => engineRes,
@@ -557,6 +569,7 @@ test("dedupedRecover does not trust port without live PID: dead PID triggers re-
 
   const runner = createCdpRunner({
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: mockRecover,
       fetch: async () => ({ ok: true, status: 200 }),
       runCdpTurn: async () => ({ status: "completed", text: "ok" }),

@@ -43,7 +43,7 @@ test("createTurn defaults and publicView do not expose the full prompt", () => {
   assert.ok(turn.id);
   const publicTurn = publicView(turn);
   assert.equal(Object.hasOwn(publicTurn, "prompt"), false);
-  assert.equal(Array.from(publicTurn.promptPreview).length, 120);
+  assert.equal(Object.hasOwn(publicTurn, "promptPreview"), false);
   assert.equal(JSON.stringify(publicTurn).includes(prompt), false);
   assert.equal(isSendCommitted(turn), false);
   assert.equal(isSendCommitted({ sendCommittedAt: "now" }), true);
@@ -399,12 +399,15 @@ test("isInstanceAlive retries once after single fetch timeout and returns true",
       return;
     }
     if (hits === 1) {
+      // R21: first attempt budget is now 1000 ms, so the delay must
+      // exceed it to still exercise the retry path (was 450 ms against
+      // the old 300 ms budget).
       setTimeout(() => {
         if (!res.writableEnded) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ instanceId: "retry-inst", pid: process.pid }));
         }
-      }, 450);
+      }, 1200);
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });
@@ -711,6 +714,9 @@ test("waitForTurn BROKER_UNREACHABLE reports committed / safeToResend=false when
     conversationUrl: "https://chatgpt.com/c/live-probe-1",
     targetId: "tab-live-1",
   });
+  const storedTurn = await readFile(path.join(home, "turns", "records", `${turnId}.json`), "utf8");
+  assert.equal(storedTurn.includes("committed prompt"), false, "task ledger must not persist prompt content");
+  assert.equal(storedTurn.includes("promptPreview"), false, "task ledger must not persist a prompt preview");
 
   let nowMs = 0;
   await assert.rejects(
@@ -816,7 +822,7 @@ test("requestId replay returns 200 instead of 409 when turn is in orphan state; 
 
   const { createHash } = await import("node:crypto");
   const requestHash = createHash("sha256")
-    .update(JSON.stringify(["chatgpt", promptSha256, null, "background", null, null, null, null]))
+    .update(JSON.stringify(["chatgpt", promptSha256, null, "background", null, null, null, null, null, null]))
     .digest("hex");
   await recordRequest(home, {
     requestId,
@@ -830,7 +836,7 @@ test("requestId replay returns 200 instead of 409 when turn is in orphan state; 
   const missingRequestId = "req-orphan-missing-turn-1";
   const missingPromptSha = hashPrompt(missingPrompt);
   const missingRequestHash = createHash("sha256")
-    .update(JSON.stringify(["chatgpt", missingPromptSha, null, "background", null, null, null, null]))
+    .update(JSON.stringify(["chatgpt", missingPromptSha, null, "background", null, null, null, null, null, null]))
     .digest("hex");
   await recordCommit(home, {
     turnId: missingTurnId,

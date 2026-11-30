@@ -355,6 +355,7 @@ test("8. onSendIntent throwing -> result is needs_human / journal_unwritable and
     provider: "chatgpt",
     prompt: "Hello",
     deps: {
+      withSendSlot: async (_provider, submit) => submit(),
       recoverBrowser: async () => ({ action: "SAFE_START", chrome: { pid: process.pid, port: 9222 } }),
       connectCdp: async () => ({
         send: async () => ({}),

@@ -1,15 +1,15 @@
 # Backlog — open defects and planned work
 
-> **Verification results live on their own branches.** `main` stays the shared defect catalogue.
-> Live results are recorded on the branch that produced them — `muse` (D1–D9 / F1–F9 fix round)
-> and `neon` (Batch 1 + Batch 2 patch bundle) — so the three branches never overwrite each other.
+> **Main implementation baseline:** the supplied `main` snapshot at `db77c09` is the working base for this patch.
+> The `neon` and `muse` snapshots were inspected as references only; this implementation makes its own
+> decisions and records unresolved live-browser verification separately from mocked regression coverage.
 
 This is the **wfa-side** list: defects in the native CDP engine (`wfa cdp`), the broker (`wfa broker`) and the
 provider adapters. Upstream ask-bridge defects (U1–U19) live in [`known-issues.md`](known-issues.md).
 
-State of `main` when this list was updated: `b633e0c` (2026-11-30; Node.js >= 22.15, zero runtime dependencies).
-This branch holds the shared defect catalogue and planned work only; per-branch implementation status and live
-verification results live in each branch's own `docs/backlog.md` (`neon`, `muse`).
+Base of this patch: `db77c09032f2ec2cf27946a03b28a6580b264bea` (2026-11-30; Node.js >= 22.15, zero runtime dependencies).
+The implementation status below describes the resulting main-branch patch. Mocked tests are not represented as
+live provider or Windows acceptance evidence.
 
 ## Verified provider sandbox capabilities (2026-11-26)
 
@@ -22,8 +22,8 @@ verification results live in each branch's own `docs/backlog.md` (`neon`, `muse`
 **Default code-task rule:** for any task that modifies code, pass a repository bundle (`git bundle` or `.git` zip,
 e.g. `wfa cdp ask --code-task`) and explicitly instruct the provider to run `git apply --check` and full `npm test`.
 
-Everything below was reproduced on a real Chrome with logged-in ChatGPT and Gemini accounts unless marked
-otherwise. Items marked *(unverified)* were reported but not re-confirmed with a controlled experiment.
+The defect descriptions below retain their original reproduction notes. The current patch's automated coverage is
+mocked; live checks that cannot be performed in this sandbox are explicitly marked unverified in the status section.
 
 ## How to validate a fix
 
@@ -444,6 +444,43 @@ and add randomized inter-batch long pauses for bulk operations.
 - Adding a second browser automation engine.
 - Auto-resending an uncertain prompt.
 - Writing provider-generated code directly into a user's repository without an explicit apply step.
+
+## Main patch implementation status (2026-11-30)
+
+| Item | Main patch status | Remaining acceptance gap |
+|---|---|---|
+| D1 | Implemented; broker stays alive while non-terminal turns exist | Live long-running provider turn not rerun here |
+| D2 | Implemented; task read reuses the bound target and bounded reopen/settle flow | Live provider reload/read not rerun here |
+| D3 | Implemented fail-closed attachment pre/post-submit verification | Live attachment chip/upload confirmation remains required |
+| D4 | Implemented split settle/stall timing and provider completion gates | Live Gemini short-answer and action-bar disappearance checks remain required |
+| D5 | Implemented 420 s liveness boundary plus bounded continued wait; positive pending count never completes | Real long-pause measurement remains required; 420 s is a classification boundary, not proof of a safe maximum |
+| D6 | Added composer-state capture for diagnostics; no completion inference is based on it | Original live failure is not reproduced in this sandbox |
+| D7 | Implemented challenge detection and best-effort tab parking | Live challenge page not exercised here |
+| D8 | Implemented one-time target activation before read | Windows OS foreground impact remains unverified |
+| D9 | Closed as not reproducible from the existing controlled evidence | Reopen only with a new reproducible trace |
+| D10 | Removed `--restore-last-session` from native Chrome launch | Live profile persistence/reload should be rechecked on Windows |
+| D11 | Implemented scoped bulk cleanup with one reusable provider tab and bounded pacing | Live deletion run not performed here |
+| D12 | Off-origin recovery is opt-in and suppressed during sign-in/2FA forms | Live login/2FA sequence not performed here |
+| D13 | Added exclusive claim publication and bounded transient filesystem retries for locks/state | Windows-specific behavior is fault-injected, not live-tested on Windows in this sandbox |
+| D14 | Implemented multiline/whitespace/linkification normalization; diagnostics store lengths/offsets only | Live ChatGPT/Gemini editor variants should be rechecked |
+| D15 | Missing/outdated ask-bridge is a doctor warning, not a native-path blocker | No separate legacy binary installation is required for native CDP |
+| D16 | Implemented bounded sidebar scrolling and URL/account-path normalization for cleanup | Live large-history cleanup not performed here |
+| F1 | Gemini Task mode is the default for new Gemini conversations | Live mode switch still needs a fresh browser run |
+| F2 | Implemented independent provider fan-out and retry of definite pre-submit failures | Live parallel fan-out not performed here |
+| F3 | Implemented integrity-checked `FILE:` extraction; truncated blocks are refused | No live provider-generated patch was extracted here |
+| F4 | Implemented provider download capture with size/hash checks | Live ChatGPT/Gemini download flow remains unverified |
+| F5 | Registered Claude login/ask/read adapter and conversation URL handling | Reference evidence includes live send, exact-marker read and cleanup checks (2026-11-29/30); full login/attachment/download matrix was not rerun in this patch |
+| F6 | Implemented randomized 1–2 s action and 4–6 s batch pacing plus new-session staggering | Timing is mocked; live rate-limit behavior not claimed |
+| F7 | Implemented WFA-created-only automatic/manual cleanup with retention controls | Live cleanup remains unverified |
+| F8 | Implemented one bounded repository-bundle fallback after `REPO_UNREADABLE` | Live provider GitHub read failure/fallback not performed here |
+| F9 | Reduced Skill to the operating contract and safe recovery rules | No additional acceptance gap |
+| F10 | Deferred/opt-in; not part of the default path | Keystroke timing and curved mouse trajectories remain deferred |
+| F11 | Implemented default-on bounded debug logging with safe summaries and repro-only Skill rule | Real-world log rotation under Windows load remains unverified |
+| F12 | Added bilingual ChatGPT/Gemini selectors and regression coverage | Live Chinese/English UI checks remain required |
+| F13 | Implemented timezone-aware launch, isolated-world probes, trusted randomized clicks and density limiting | Live automation-detection and Windows focus effects remain unverified |
+
+The automated suite verifies code paths with mocked CDP DOMs, simulated filesystem failures and deterministic clocks. It does
+not replace the live acceptance gaps listed above. In particular, the Claude adapter must not be called production-verified.
 
 ## Related documents
 

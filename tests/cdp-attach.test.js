@@ -8,10 +8,15 @@ import { attachFiles } from "../src/browser/driver.js";
 test("adapter upload contract exposes valid selectors and buildUploadJs", () => {
   // ChatGPT contract verification
   assert.equal(chatgptAdapter.fileInputSelector, 'input[type="file"][aria-label="附加文件"]');
-  assert.equal(chatgptAdapter.buildUploadJs(), null);
+  const chatgptJs = chatgptAdapter.buildUploadJs();
+  assert.equal(typeof chatgptJs, "string");
+  assert.ok(chatgptJs.includes("Add files"));
+  assert.ok(chatgptJs.includes("附加文件"));
+  assert.ok(chatgptJs.includes("file_input_still_disabled"));
 
   // Gemini contract verification
-  assert.equal(geminiAdapter.uploadTriggerSelector, 'button[aria-label="Upload & tools"]');
+  assert.match(geminiAdapter.uploadTriggerSelector, /button\[aria-label="Upload & tools"\]/);
+  assert.match(geminiAdapter.uploadTriggerSelector, /button\[aria-label="上传和工具"\]/);
   assert.equal(geminiAdapter.uploadMenuItemSelector, '[role="menuitem"][aria-label^="Upload files"]');
   assert.equal(geminiAdapter.fileInputSelector, 'input[type="file"].hidden-file-input[accept^=".txt"]');
   const geminiJs = geminiAdapter.buildUploadJs();

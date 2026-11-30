@@ -60,15 +60,44 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
-    // ChatGPT stores its session in a non-persistent cookie (oai-asli). Chrome only keeps
-    // such cookies across restarts when started with this switch; without it the profile
-    // looks logged out after any exit, including a crash.
-    "--restore-last-session",
+    // D10 (2026-11-26): `--restore-last-session` was removed. It was kept on the
+    // claim that ChatGPT login depends on the non-persistent `oai-asli` cookie, which
+    // only survives a restart with this switch. Verified live 2026-11-26: a manually
+    // launched Chrome WITHOUT the switch, with the startup setting NOT "Continue where
+    // you left off" and NO `oai-asli` cookie in the profile, still shows chatgpt.com
+    // logged in — `oai-asli` is not the login carrier. Restoring every historical tab
+    // on launch (one launch restored 19 tabs, 9 Gemini) can trigger Google `/sorry`.
     "--no-default-browser-check",
-    "--disable-background-networking",
+    // R14 item 1 (2026-11-27, round 14, P1): the four anti-throttling
+    // switches below are REQUIRED, not optional. F13 (round 13) removed
+    // them on the premise that background-tab liveness is already handled
+    // by Target.activateTarget (D8) and that matching a normal browser's
+    // throttling behaviour is the point. Round-13 live verification
+    // (REPORT-a48b0b53.md) refuted that premise: a tab in the background
+    // stayed throttled and the submit never executed within the 60 s
+    // window (3x `send_unconfirmed`, `userTurns` stuck at 0, editor still
+    // holding the text), while the same tab activated to the foreground
+    // completed in 35.8 s. Activation is not visibility — the default
+    // `background` mode parks the window off-screen (-2000,-2000), so the
+    // tab is occluded and backgrounded, and no tab activation inside that
+    // window makes Chrome treat it as visible. Without these switches
+    // the default mode is intermittently unusable, so do NOT remove them
+    // again without live evidence that background submits still execute.
+    // Each switch covers a distinct throttling vector, so all four stay:
+    // - --disable-renderer-backgrounding: the background tab's renderer
+    //   process is not deprioritised/suspended, so its JS keeps running.
+    // - --disable-background-timer-throttling: timers in the background
+    //   tab fire on schedule (the submit flow and ACK polling depend on
+    //   timers); throttled timers are what swallowed the submit.
+    // - --disable-backgrounding-occluded-windows: the background-mode
+    //   window is off-screen, i.e. occluded by definition — without this
+    //   Chrome backgrounds the whole window and the tab with it.
+    // - --disable-background-networking: prevents Chrome's background
+    //   networking throttles from delaying the provider submit/stream path.
+    "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
+    "--disable-background-networking",
     // Cloudflare fingerprints the automation switch itself: both headless and a
     // plain headful launch land on the interstitial. Keep it in every mode.
     "--disable-blink-features=AutomationControlled",
@@ -81,6 +110,12 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
   if (mode === "headless") args.push("--headless=new");
+  // D8: background/headful windows start off-screen so a read-time tab
+  // activation (Target.activateTarget in src/browser/driver.js) does not
+  // have a visible window to steal. Whether Chrome also raises/focuses
+  // the window when a tab is activated is UNVERIFIED on Windows — no
+  // Page.bringToFront is used anywhere, and no focus behaviour may be
+  // claimed until that is checked live. See backlog D8.
   if (mode === "background" || mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");
   return args;

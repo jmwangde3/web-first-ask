@@ -91,7 +91,7 @@ export async function stageCdpResponse({
   const preparedByPath = new Map();
   for (const block of blocks) {
     const safe = assertSafeRelativePath(block.filePath, workspaceRoot);
-    const key = process.platform === "win32" ? safe.normalized.toLowerCase() : safe.normalized;
+    const key = safe.normalized.toLowerCase();
     let item = preparedByPath.get(key);
     if (!item) {
       await assertNoSymlinkComponents(workspaceRoot, safe.target);

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { getHomeDir } from "../paths.js";
 
+import { retryTransientFs } from "../util.js";
 export const RESULT_SCHEMA = 1;
 export const RESULT_KIND = "wfa-turn-result";
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -33,11 +33,6 @@ function isValidResultRecord(record) {
   );
 }
 
-function buildPromptPreview(turn) {
-  if (typeof turn?.promptPreview === "string") return turn.promptPreview;
-  if (typeof turn?.prompt === "string") return Array.from(turn.prompt).slice(0, 120).join("");
-  return "";
-}
 
 export async function recordResult(home, turn) {
   const turnId = turn?.id ?? turn?.turnId;
@@ -47,7 +42,7 @@ export async function recordResult(home, turn) {
   }
 
   const dir = getResultsDir(home);
-  await mkdir(dir, { recursive: true });
+  await retryTransientFs(() => mkdir(dir, { recursive: true }));
   const target = path.join(dir, `${turnId}.json`);
   const temporary = `${target}.tmp-${process.pid}-${randomUUID()}`;
   const record = {
@@ -63,27 +58,28 @@ export async function recordResult(home, turn) {
     text: turn.text ?? null,
     reason: turn.reason ?? null,
     evidence: turn.evidence ?? null,
+    // F1/F4: same round-trip as the turn record — a completed turn restored
+    // after a broker restart still reports the mode it ran in and where its
+    // downloads were captured.
+    geminiMode: turn.geminiMode ?? null,
+    downloadDir: turn.downloadDir ?? null,
     sendCommittedAt: turn.sendCommittedAt ?? null,
     createdAt: turn.createdAt ?? null,
     startedAt: turn.startedAt ?? null,
     finishedAt: turn.finishedAt ?? null,
-    promptPreview: buildPromptPreview(turn),
     downloads: turn.downloads ?? null,
+    // R37/item 4 (N2): same round-trip as the turn record — a completed
+    // turn restored after a broker restart still reports the effective
+    // mode + downgrade reason.
+    browser: turn.browser ?? null,
   };
 
-  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await retryTransientFs(() => writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 }));
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await rename(temporary, target);
-        return record;
-      } catch (err) {
-        if (attempt || !["EPERM", "EBUSY"].includes(err?.code)) throw err;
-        await sleep(50);
-      }
-    }
+    await retryTransientFs(() => rename(temporary, target));
+    return record;
   } finally {
-    await rm(temporary, { force: true }).catch(() => {});
+    await retryTransientFs(() => rm(temporary, { force: true })).catch(() => {});
   }
 }
 
@@ -94,20 +90,23 @@ export async function readResult(home, turnId) {
     return null;
   }
   const target = path.join(getResultsDir(home), `${turnId}.json`);
+  let content;
   try {
-    const content = await readFile(target, "utf8");
-    const record = JSON.parse(content);
-    return isValidResultRecord(record) ? record : null;
-  } catch {
-    return null;
+    content = await retryTransientFs(() => readFile(target, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
   }
+  let record;
+  try { record = JSON.parse(content); } catch { return null; }
+  return isValidResultRecord(record) ? record : null;
 }
 
 export async function readResults(home) {
   const dir = getResultsDir(home);
   let files;
   try {
-    files = await readdir(dir);
+    files = await retryTransientFs(() => readdir(dir));
   } catch (err) {
     if (err?.code === "ENOENT") return [];
     throw err;
@@ -115,14 +114,18 @@ export async function readResults(home) {
   const results = [];
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
+    let content;
     try {
-      const content = await readFile(path.join(dir, file), "utf8");
+      content = await retryTransientFs(() => readFile(path.join(dir, file), "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    try {
       const record = JSON.parse(content);
-      if (isValidResultRecord(record)) {
-        results.push(record);
-      }
+      if (isValidResultRecord(record)) results.push(record);
     } catch {
-      // Skip corrupted or truncated result files.
+      // Skip corrupted or truncated result files, not access errors.
     }
   }
   results.sort((a, b) => {
@@ -155,7 +158,7 @@ export async function pruneResults(home, {
       const expired = Number.isFinite(ts) && (now - ts > maxAgeMs);
       const overLimit = i >= maxCount;
       if (expired || overLimit) {
-        await rm(path.join(dir, `${item.turnId}.json`), { force: true }).catch(() => {});
+        await retryTransientFs(() => rm(path.join(dir, `${item.turnId}.json`), { force: true })).catch(() => {});
         removed++;
       }
     }

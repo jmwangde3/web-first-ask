@@ -7,6 +7,31 @@ import { WfaError } from "./errors.js";
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const uuid = () => randomUUID();
 
+const TRANSIENT_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+// Windows scanners and short-lived readers can hold an atomic-replacement
+// target briefly. Retry only the documented transient sharing/permission
+// codes, with a small fixed attempt budget; all other errors surface at once.
+export async function retryTransientFs(operation, {
+  maxAttempts = 8,
+  baseDelayMs = 10,
+  maxDelayMs = 160,
+  sleep: sleepFn = sleep,
+} = {}) {
+  if (typeof operation !== "function") throw new TypeError("operation must be a function");
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (!TRANSIENT_FS_CODES.has(error?.code) || attempt + 1 >= maxAttempts) throw error;
+      await sleepFn(Math.min(maxDelayMs, baseDelayMs * (2 ** attempt)));
+    }
+  }
+  throw lastError;
+}
+
 export function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -20,7 +45,7 @@ export async function hashFile(filePath) {
 export async function readJson(filePath, fallback) {
   let body;
   try {
-    body = await readFile(filePath, "utf8");
+    body = await retryTransientFs(() => readFile(filePath, "utf8"));
   } catch (error) {
     if (error?.code === "ENOENT") return structuredClone(fallback);
     throw error;
@@ -43,10 +68,10 @@ export async function readJson(filePath, fallback) {
 }
 
 export async function writeJsonAtomic(filePath, value) {
-  await mkdir(path.dirname(filePath), { recursive: true });
+  await retryTransientFs(() => mkdir(path.dirname(filePath), { recursive: true }));
   const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
   const body = `${JSON.stringify(value, null, 2)}\n`;
-  await writeFile(tempPath, body, { encoding: "utf8", mode: 0o600 });
+  await retryTransientFs(() => writeFile(tempPath, body, { encoding: "utf8", mode: 0o600 }));
   try {
     await chmod(tempPath, 0o600);
   } catch {
@@ -55,7 +80,7 @@ export async function writeJsonAtomic(filePath, value) {
   // Preserve the previous completed version before replacing the ledger.
   // A missing source or failed backup must not prevent the primary write.
   await copyFile(filePath, `${filePath}.bak`).catch(() => {});
-  await rename(tempPath, filePath);
+  await retryTransientFs(() => rename(tempPath, filePath));
 }
 
 export function truncate(value, max = 2000) {

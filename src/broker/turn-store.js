@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { getHomeDir } from "../paths.js";
 import { TURN_STATES } from "./turns.js";
 
+import { retryTransientFs } from "../util.js";
 export const TURN_SCHEMA = 1;
 export const TURN_KIND = "wfa-turn";
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -21,13 +21,6 @@ function assertValidTurnId(turnId) {
   }
 }
 
-function buildPromptPreview(turn) {
-  if (typeof turn?.promptPreview === "string") return turn.promptPreview;
-  if (typeof turn?.prompt === "string") {
-    return Array.from(turn.prompt).slice(0, 120).join("");
-  }
-  return "";
-}
 
 function isValidTurnRecord(record) {
   return Boolean(
@@ -37,7 +30,7 @@ function isValidTurnRecord(record) {
     record.kind === TURN_KIND &&
     typeof record.turnId === "string" &&
     record.turnId.trim() &&
-    ["chatgpt", "gemini"].includes(record.provider) &&
+    ["chatgpt", "gemini", "claude"].includes(record.provider) &&
     TURN_STATES.includes(record.state) &&
     typeof record.createdAt === "string" &&
     Number.isFinite(Date.parse(record.createdAt)) &&
@@ -50,13 +43,13 @@ export async function recordTurn(home, turn) {
   const turnId = turn?.id ?? turn?.turnId;
   assertValidTurnId(turnId);
 
-  if (!turn || !["chatgpt", "gemini"].includes(turn.provider) ||
+  if (!turn || !["chatgpt", "gemini", "claude"].includes(turn.provider) ||
       !TURN_STATES.includes(turn.state)) {
     throw new Error("INVALID_TURN_RECORD");
   }
 
   const dir = getTurnRecordsDir(home);
-  await mkdir(dir, { recursive: true });
+  await retryTransientFs(() => mkdir(dir, { recursive: true }));
 
   const target = path.join(dir, `${turnId}.json`);
   const temporary = `${target}.tmp-${process.pid}-${randomUUID()}`;
@@ -74,14 +67,21 @@ export async function recordTurn(home, turn) {
     targetId: turn.targetId ?? null,
     reason: turn.reason ?? null,
     evidence: turn.evidence ?? null,
+    // F1/F4: persisted so a broker restart restores a queued turn with its
+    // mode/download target intact instead of silently dropping them.
+    geminiMode: turn.geminiMode ?? null,
+    downloadDir: turn.downloadDir ?? null,
     sendCommittedAt: turn.sendCommittedAt ?? null,
     createdAt: turn.createdAt ?? new Date().toISOString(),
     startedAt: turn.startedAt ?? null,
     finishedAt: turn.finishedAt ?? null,
     cooldownWaitMs: turn.cooldownWaitMs ?? null,
     cooldownWaitAt: turn.cooldownWaitAt ?? null,
-    promptPreview: buildPromptPreview(turn),
     downloads: turn.downloads ?? null,
+    // R37/item 4 (N2): persisted so a broker restart — and `wfa read
+    // --task-id`, which reads this record — still reports the effective
+    // mode + downgrade reason instead of only the requested mode.
+    browser: turn.browser ?? null,
     updatedAt: new Date().toISOString(),
   };
 
@@ -89,26 +89,17 @@ export async function recordTurn(home, turn) {
     throw new Error("INVALID_TURN_RECORD");
   }
 
-  await writeFile(
+  await retryTransientFs(() => writeFile(
     temporary,
     `${JSON.stringify(record, null, 2)}\n`,
     { encoding: "utf8", mode: 0o600 }
-  );
+  ));
 
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        await rename(temporary, target);
-        return record;
-      } catch (error) {
-        if (attempt || !["EPERM", "EBUSY"].includes(error?.code)) {
-          throw error;
-        }
-        await sleep(50);
-      }
-    }
+    await retryTransientFs(() => rename(temporary, target));
+    return record;
   } finally {
-    await rm(temporary, { force: true }).catch(() => {});
+    await retryTransientFs(() => rm(temporary, { force: true })).catch(() => {});
   }
 }
 
@@ -121,13 +112,16 @@ export async function readTurn(home, turnId) {
 
   const target = path.join(getTurnRecordsDir(home), `${turnId}.json`);
 
+  let content;
   try {
-    const content = await readFile(target, "utf8");
-    const record = JSON.parse(content);
-    return isValidTurnRecord(record) ? record : null;
-  } catch {
-    return null;
+    content = await retryTransientFs(() => readFile(target, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
   }
+  let record;
+  try { record = JSON.parse(content); } catch { return null; }
+  return isValidTurnRecord(record) ? record : null;
 }
 
 export async function readTurns(home) {
@@ -135,7 +129,7 @@ export async function readTurns(home) {
   let files;
 
   try {
-    files = await readdir(dir);
+    files = await retryTransientFs(() => readdir(dir));
   } catch (error) {
     if (error?.code === "ENOENT") return [];
     throw error;
@@ -146,15 +140,18 @@ export async function readTurns(home) {
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
 
+    let content;
     try {
-      const content = await readFile(path.join(dir, file), "utf8");
+      content = await retryTransientFs(() => readFile(path.join(dir, file), "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    try {
       const record = JSON.parse(content);
-
-      if (isValidTurnRecord(record)) {
-        records.push(record);
-      }
+      if (isValidTurnRecord(record)) records.push(record);
     } catch {
-      // Ignore corrupted or truncated turn records.
+      // Ignore corrupted or truncated turn records, not access errors.
     }
   }
 
@@ -192,7 +189,7 @@ export async function pruneTurns(home, {
       const overLimit = i >= maxCount;
 
       if (expired || overLimit) {
-        await rm(path.join(dir, `${record.turnId}.json`), { force: true })
+        await retryTransientFs(() => rm(path.join(dir, `${record.turnId}.json`), { force: true }))
           .catch(() => {});
         removed += 1;
       }

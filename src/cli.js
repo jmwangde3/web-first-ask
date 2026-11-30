@@ -19,6 +19,10 @@ import { expandAttachmentInputs } from "./attachments.js";
 import { readTaskResult, stageTaskFiles, applyStagedFiles } from "./stage.js";
 import { runCdpCommand } from "./engines/cdp-cli.js";
 import { runBrokerCommand } from "./broker/cli.js";
+import {
+  appendDebugEntry, debugLogPath, failureEntry, isDebugLogDisabled,
+  readDebugEntries, recordRepro, stripDebugLogOptOut,
+} from "./debug-log.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VALUE_FLAGS = new Set([
@@ -26,7 +30,7 @@ const VALUE_FLAGS = new Set([
   "file", "image", "timeout", "request-id", "concurrency", "reasoning",
   "reasoning-map", "model", "model-map", "context", "limit",
   "mode", "brief-file", "followup", "dir", "exclude", "poll-ms",
-  "repo-url", "stall-timeout", "target", "gemini-mode",
+  "repo-url", "stall-timeout", "target", "gemini-mode", "task-id", "step",
 ]);
 const REPEAT_FLAGS = new Set(["file", "image", "dir", "exclude"]);
 
@@ -180,17 +184,22 @@ function help() {
 Commands:
   wfa send        Submit a provider request and return a non-blocking handle
   wfa read        Read a conversation or poll a submitted turn
-  wfa cdp ask     Ask a provider via native CDP (--provider chatgpt|gemini)
+  wfa cdp ask     Ask one provider or fan out with --providers
   wfa cdp read    Read a conversation or poll a submitted turn
   wfa cdp login   Log in to a provider through native CDP
   wfa cdp status  Show native CDP / browser status
+  wfa cdp extract Extract verified FILE: blocks from an answer
+  wfa cdp cleanup Delete only WFA-created conversations [--dry-run]
   wfa broker      Turn queue: start | stop | status | turns | wait
+  wfa debug show  Show recent recorded failures and repro steps [--limit N] [--json]
+  wfa debug repro --task-id <id> --step "..."  Record how to reproduce a failure
   wfa doctor      Check Node.js and Chrome environment
   wfa install-skill [--target codex|workbuddy|path]  Install web-first Skill
   wfa --version   Show version
 
 Common options (cdp ask):
-  --provider chatgpt|gemini
+  --provider chatgpt|gemini|claude
+  --providers chatgpt,gemini[,claude]  Fan-out to selected providers
   --prompt <text> | --prompt-file <path> | stdin
   --conversation-id <id>   Resume the same provider conversation
   --file <path|glob|dir>   Repeatable attachment (native CDP upload)
@@ -199,8 +208,14 @@ Common options (cdp ask):
   --mode background|visible|headless
   --json                   Machine-readable output
 
-Legacy commands (ask/code/compare/collect/apply/resolve/result/list/wait/
-attach/stage/upstream) have been removed. Use wfa cdp ask + native staging.
+Legacy task commands (ask/code/compare/collect/apply/resolve/result/list/wait/
+attach/stage/upstream) have been removed. wfa login remains only as a
+legacy ask-bridge compatibility command; native sessions use wfa cdp login.
+
+Debug logging is ON by default: failed commands are recorded to the debug
+log under WFA_HOME (never prompt or response contents, only the command,
+error code and a short excerpt). Opt out with --no-debug-log (anywhere in
+the command) or WFA_DEBUG_LOG=0.
 `);
 }
 
@@ -268,9 +283,54 @@ async function doctor(config) {
   // terminal while Chrome is being repaired reads as a hang.
   process.stderr.write("Checking Chrome startup repair and the ask-bridge binary...\n");
   const chrome = await prepareChromeStartup({ apply: true });
-  const result = await checkAskBridge(config);
+  // R34/W7 + R35/W7: ask-bridge is legacy-only (`wfa ask`); a missing or
+  // outdated binary must not fail the whole doctor run — `wfa cdp` /
+  // `wfa broker` never use it. Missing and outdated are downgraded
+  // equally (user decision 2026-11-29: downgrade, do NOT remove the
+  // check): "not installed passes, installed-but-old fails" would be
+  // backwards. NODE_VERSION still throws above and in checkAskBridge —
+  // Node is a hard prerequisite for the whole tool, not a legacy
+  // component — and is never caught here. An outdated binary never
+  // prints "Batch command: available".
+  let result = null;
+  let askBridgeWarning = null;
+  let askBridgeOutdated = false;
+  let askBridgeOutdatedVersion = null;
+  try {
+    result = await checkAskBridge(config);
+  } catch (error) {
+    if (error?.code === "ASK_BRIDGE_NOT_FOUND") {
+      askBridgeWarning = error.message;
+    } else if (error?.code === "ASK_BRIDGE_BACKEND_UNAVAILABLE" ||
+        error?.code === "ASK_BRIDGE_BATCH_UNAVAILABLE") {
+      askBridgeWarning = error.message;
+      askBridgeOutdated = true;
+      // R35/W7: checkAskBridge attaches the probed version to the
+      // outdated errors; without it (e.g. a hand-built error) fall back
+      // to a version-less line rather than printing no version at all.
+      askBridgeOutdatedVersion = typeof error?.version === "string" && error.version
+        ? error.version
+        : null;
+    } else throw error;
+  }
   process.stdout.write(`Node.js: ${process.versions.node} OK\n`);
-  process.stdout.write(`ask-bridge: ${result.version}\nBatch command: available\nData directory: ${getHomeDir()}\n`);
+  if (result) {
+    process.stdout.write(`ask-bridge: ${result.version}\nBatch command: available\n`);
+  } else if (askBridgeOutdatedVersion) {
+    process.stdout.write(`ask-bridge: ${askBridgeOutdatedVersion} (outdated legacy binary; ignored by wfa cdp)\n`);
+  } else if (askBridgeOutdated) {
+    process.stdout.write("ask-bridge: installed but outdated (legacy binary; ignored by wfa cdp)\n");
+  } else {
+    process.stdout.write("ask-bridge: not installed (optional; not required by wfa cdp)\n");
+  }
+  process.stdout.write(`Data directory: ${getHomeDir()}\n`);
+  if (askBridgeWarning) {
+    // R34/W7: warn, do not fail — only legacy `wfa ask` needs ask-bridge.
+    const reason = askBridgeOutdated
+      ? "ask-bridge is outdated, so legacy `wfa ask` is unavailable."
+      : "ask-bridge is not installed, so legacy `wfa ask` is unavailable.";
+    process.stdout.write(`Warning: ${reason} ${askBridgeWarning}\n`);
+  }
   const probe = await probeStoreWrites(getHomeDir());
   const show = (ms) => (ms === null ? "n/a" : `${ms} ms`);
   const slow = (probe.overwriteMs ?? 0) > 2000 || (probe.renameMs ?? 0) > 2000;
@@ -283,7 +343,128 @@ async function doctor(config) {
   printChromeStatus(chrome);
 }
 
+function debugHelp() {
+  process.stdout.write(`wfa debug — inspect the default-ON debug issue log
+
+Commands:
+  wfa debug show [--limit N] [--json]   Show recent recorded failures and repro steps
+  wfa debug repro --task-id <id> --step "..."   Record how to reproduce a failure
+
+Failures are recorded automatically unless disabled with --no-debug-log
+(anywhere in the command) or WFA_DEBUG_LOG=0. The log never contains
+prompt or response contents, only the command, error code and a short
+excerpt. Location: ${debugLogPath()}
+`);
+}
+
+async function runDebugCommand(positional, options, { debugDisabled }) {
+  const [sub] = positional;
+  if (!sub || sub === "help" || options.help) { debugHelp(); return 0; }
+  const home = getHomeDir();
+  if (sub === "show") {
+    const limit = options.limit === undefined ? 20 : Number(options.limit);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new WfaError("ARGUMENT_ERROR", `Invalid --limit "${options.limit}". Expected a positive integer.`);
+    }
+    const entries = (await readDebugEntries({ home })).slice(-limit);
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify(entries, null, 2)}\n`);
+      return 0;
+    }
+    if (!entries.length) {
+      process.stdout.write(`No debug entries recorded yet. Log: ${debugLogPath(home)}\n`);
+      return 0;
+    }
+    for (const entry of entries) {
+      if (entry.kind === "repro") {
+        process.stdout.write(`${entry.ts} [repro] task ${entry.taskId}: ${entry.step}\n`);
+      } else {
+        process.stdout.write(`${entry.ts} [failure] ${entry.command ?? ""}${entry.taskId ? ` task ${entry.taskId}` : ""} — ${entry.errorCode ?? ""}${entry.excerpt ? `: ${entry.excerpt}` : ""}\n`);
+      }
+    }
+    return 0;
+  }
+  if (sub === "repro") {
+    const taskId = options["task-id"];
+    const step = options.step;
+    if (!taskId || !String(step ?? "").trim()) {
+      throw new WfaError("ARGUMENT_ERROR", "Usage: wfa debug repro --task-id <id> --step \"...\"");
+    }
+    if (debugDisabled || isDebugLogDisabled({ env: process.env })) {
+      process.stdout.write("Debug logging is disabled (--no-debug-log or WFA_DEBUG_LOG=0); repro step not recorded.\n");
+      return 1;
+    }
+    const recorded = await recordRepro({ taskId, step }, { home });
+    if (!recorded) throw new WfaError("DEBUG_LOG_WRITE_FAILED", `Could not append to ${debugLogPath(home)}.`);
+    process.stdout.write(`Recorded repro step for task ${taskId} in ${debugLogPath(home)}\n`);
+    return 0;
+  }
+  throw new WfaError("ARGUMENT_ERROR", `Unknown debug subcommand "${sub}". Use: wfa debug show | wfa debug repro --task-id <id> --step "..."`);
+}
+
+// Pull a stable code + excerpt out of whatever a delegated subcommand
+// reports as its failure. Only string fields are used: an arbitrary object
+// must never be serialized into the log, where it could smuggle prompt or
+// response content.
+const SAFE_ERROR_EXCERPTS = Object.freeze({
+  LEGACY_COMMAND_REMOVED: "Legacy command is disabled; use the native CDP command.",
+  PROMPT_NOT_TYPED: "Composer read-back verification failed.",
+  ATTACH_UPLOAD_FAILED: "Attachment upload verification failed.",
+  SUBMITTED_WITH_UNVERIFIED_ATTACHMENT: "Post-submit attachment verification failed.",
+  SEND_UNCONFIRMED: "Provider submission could not be confirmed.",
+  MESSAGE_SELECTOR_UNRESOLVED: "Provider response extraction could not be confirmed.",
+  HUMAN_VERIFICATION_REQUIRED: "Provider page requires human verification.",
+});
+
+// Never copy arbitrary exception messages into the debug log: some error
+// paths include prompt fragments, attachment names, URLs or response text.
+// A small static summary is safe; the exact failure code remains available.
+function errorDetail(error) {
+  const code = error instanceof Error
+    ? (error.code ?? "ERROR")
+    : (error && typeof error === "object"
+      ? (error.code ?? (typeof error.error === "string" && error.error ? error.error : "ERROR"))
+      : "ERROR");
+  const taskId = error && typeof error === "object"
+    ? (error.taskId ?? error.turnId ?? error.id ?? null)
+    : null;
+  return {
+    code,
+    excerpt: SAFE_ERROR_EXCERPTS[code] ?? "",
+    taskId: typeof taskId === "string" ? taskId : null,
+  };
+}
+
+// Thin wrapper around dispatch: records failed commands in the default-ON
+// debug log, then preserves the original contract (exit code, or throw).
 export async function main(argv = process.argv.slice(2), deps = {}) {
+  const debugDisabled = isDebugLogDisabled({ argv });
+  const cleanArgv = stripDebugLogOptOut(argv);
+  const ctx = { debugDisabled, failure: null };
+  try {
+    const code = await dispatch(cleanArgv, deps, ctx);
+    // A delegated subcommand that failed with an error object (e.g. a cdp
+    // submission failure) reports code 1 without throwing; record it the
+    // same way as a thrown error. A bare non-zero exit (e.g. `wait`
+    // timing out) is an expected outcome, not a failure, so it is not logged.
+    if (code !== 0 && ctx.failure) {
+      const detail = errorDetail(ctx.failure);
+      await appendDebugEntry(failureEntry({
+        argv: cleanArgv, errorCode: detail.code, excerpt: detail.excerpt, taskId: detail.taskId,
+      }), { disabled: debugDisabled });
+    }
+    return code;
+  } catch (error) {
+    // Best-effort: recording a failure must never mask the original error.
+    const detail = errorDetail(error);
+    await appendDebugEntry(failureEntry({
+      argv: cleanArgv, errorCode: detail.code, excerpt: detail.excerpt,
+    }), { disabled: debugDisabled });
+    throw error;
+  }
+}
+
+async function dispatch(argv, deps, ctx) {
   const [command, ...rest] = argv;
   if (!command || command === "--help" || command === "help") { help(); return; }
   if (command === "--version" || command === "-V" || command === "version") {
@@ -293,19 +474,23 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   }
   if (command === "cdp") {
     const res = await runCdpCommand(rest, deps);
+    if (res?.error) ctx.failure = res.error;
     return res?.code ?? 0;
   }
   if (command === "send") {
     const args = rest.includes("--no-wait") ? rest : [...rest, "--no-wait"];
     const res = await runCdpCommand(["ask", ...args], deps);
+    if (res?.error) ctx.failure = res.error;
     return res?.code ?? 0;
   }
   if (command === "read") {
     const res = await runCdpCommand(["read", ...rest], deps);
+    if (res?.error) ctx.failure = res.error;
     return res?.code ?? 0;
   }
   if (command === "broker") {
     const res = await runBrokerCommand(rest, deps);
+    if (res?.error) ctx.failure = res.error;
     return res?.code ?? 0;
   }
   const { positional, options } = parseArgs(rest);
@@ -332,6 +517,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       ? ' Use "wfa cdp ask --provider <provider>" instead.'
       : ' Native CDP responses are staged automatically; use "wfa cdp" / "wfa broker".';
     throw new WfaError("LEGACY_COMMAND_REMOVED", `Legacy command "wfa ${command}" was removed.${hint}`);
+  }
+  if (command === "debug") {
+    return runDebugCommand(positional, options, { debugDisabled: ctx.debugDisabled });
   }
   const home = getHomeDir();
   const store = new Store(home);

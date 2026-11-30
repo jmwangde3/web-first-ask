@@ -1,4 +1,10 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+
+// Neon hotfix alignment (D3): a broker turn carries at most 20 attachment
+// paths, all absolute — a relative path is meaningless to the broker
+// runner, which resolves files against its own cwd.
+const MAX_TURN_FILES = 20;
 
 export const TURN_STATES = Object.freeze([
   "queued", "running", "completed", "needs_human", "takeover", "stalled", "failed",
@@ -33,10 +39,20 @@ export function createTurn({
   hardTimeoutMs = null,
   minIntervalMs = null,
   chromePath = null,
+  // F1/F5 (coordinator wiring): Gemini page mode (chat|task) and the
+  // provider-download directory. The CLI used to forward geminiMode, but
+  // createTurn dropped unknown fields, so F1 never reached runCdpTurn
+  // through the broker; claude was rejected outright.
+  geminiMode = null,
+  downloadDir = null,
+  // F8: attachment paths for the turn (absolute file paths; the runner
+  // already forwards turn.files to runCdpTurn, but the server allowlist
+  // used to drop them, so a broker-routed turn never carried attachments).
+  files = [],
   createdAt = new Date().toISOString(),
 } = {}) {
   if (typeof id !== "string" || !id.trim() ||
-      !["chatgpt", "gemini"].includes(provider) ||
+      !["chatgpt", "gemini", "claude"].includes(provider) ||
       typeof prompt !== "string" || !prompt.trim() ||
       (conversationId !== null && (typeof conversationId !== "string" || !conversationId.trim())) ||
       typeof mode !== "string" || !mode.trim() ||
@@ -46,12 +62,17 @@ export function createTurn({
       (hardTimeoutMs !== null && (!Number.isFinite(hardTimeoutMs) || hardTimeoutMs <= 0)) ||
       (minIntervalMs !== null && (!Number.isSafeInteger(minIntervalMs) || minIntervalMs < 0)) ||
       (chromePath !== null && (typeof chromePath !== "string" || !chromePath.trim())) ||
+      (geminiMode !== null && geminiMode !== "chat" && geminiMode !== "task") ||
+      (downloadDir !== null && (typeof downloadDir !== "string" || !downloadDir.trim())) ||
+      (!Array.isArray(files) || files.length > MAX_TURN_FILES ||
+        files.some((f) => typeof f !== "string" || !f.trim() || !path.isAbsolute(f))) ||
       typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))) {
     throw invalid("Invalid turn arguments");
   }
   return {
     id, provider, prompt, conversationId, mode, requestId,
     settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs, chromePath,
+    geminiMode, downloadDir, files: [...files],
     createdAt,
     state: "queued", startedAt: null, finishedAt: null,
     cooldownWaitMs: null, cooldownWaitAt: null,
@@ -80,9 +101,6 @@ export function isSendCommitted(turn) {
 }
 
 export function publicView(turn) {
-  const { prompt, ...rest } = turn;
-  const promptPreview = typeof prompt === "string"
-    ? Array.from(prompt).slice(0, 120).join("")
-    : (typeof turn.promptPreview === "string" ? turn.promptPreview : "");
-  return { ...rest, promptPreview };
+  const { prompt: _prompt, promptPreview: _legacyPreview, ...rest } = turn;
+  return rest;
 }

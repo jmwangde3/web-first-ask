@@ -1,8 +1,10 @@
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+// fs is imported as a namespace (same as src/broker/turn-lock.js) so the
+// rename can be mocked at the fs.promises layer in tests.
+import { promises as fs } from "node:fs";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { retryTransientFs } from "../util.js";
 
 function validLock(value) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.schema !== 1) return false;
@@ -25,11 +27,10 @@ function validLock(value) {
 export async function readLock(lockPath) {
   let body;
   try {
-    body = await readFile(lockPath, "utf8");
+    body = await retryTransientFs(() => fs.readFile(lockPath, "utf8"));
   } catch (error) {
-    return error?.code === "ENOENT"
-      ? { status: "missing", lock: null }
-      : { status: "corrupt", lock: null, error: error?.code ?? String(error) };
+    if (error?.code === "ENOENT") return { status: "missing", lock: null };
+    throw error;
   }
   try {
     const lock = JSON.parse(body);
@@ -42,28 +43,20 @@ export async function readLock(lockPath) {
 
 export async function writeLockAtomic(lockPath, lock) {
   if (!validLock(lock)) throw new Error("INVALID_LOCK_SCHEMA");
-  await mkdir(path.dirname(lockPath), { recursive: true });
+  await retryTransientFs(() => fs.mkdir(path.dirname(lockPath), { recursive: true }));
   const temporary = `${lockPath}.tmp-${process.pid}-${randomUUID()}`;
-  await writeFile(temporary, `${JSON.stringify(lock, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await retryTransientFs(() => fs.writeFile(temporary, `${JSON.stringify(lock, null, 2)}\n`, { encoding: "utf8", mode: 0o600 }));
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        await rename(temporary, lockPath);
-        return;
-      } catch (error) {
-        if (attempt || !["EPERM", "EBUSY"].includes(error?.code)) throw error;
-        await sleep(50);
-      }
-    }
+    await retryTransientFs(() => fs.rename(temporary, lockPath));
   } finally {
-    await rm(temporary, { force: true }).catch(() => {});
+    await retryTransientFs(() => fs.rm(temporary, { force: true })).catch(() => {});
   }
 }
 
 export async function archiveLock(lockPath) {
   const archived = `${lockPath}.archive-${Date.now()}-${randomUUID()}`;
   try {
-    await rename(lockPath, archived);
+    await retryTransientFs(() => fs.rename(lockPath, archived));
     return archived;
   } catch (error) {
     if (error?.code === "ENOENT") return null;

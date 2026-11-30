@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { retryTransientFs } from "../util.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { clearBrokerRecord, getBrokerPaths, isInstanceAlive, readBrokerRecord } from "./lifecycle.js";
@@ -11,8 +12,9 @@ import { connectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
 import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
+import * as claudeAdapter from "../browser/adapters/claude.js";
 
-const ADAPTERS = Object.freeze({ chatgpt: chatgptAdapter, gemini: geminiAdapter });
+const ADAPTERS = Object.freeze({ chatgpt: chatgptAdapter, gemini: geminiAdapter, claude: claudeAdapter });
 
 function coded(code, cause) {
   const error = new Error(code, cause ? { cause } : undefined);
@@ -59,10 +61,10 @@ function isStartLockStale(entry, now = Date.now()) {
 async function readStartLockStatus(lockPath) {
   let raw;
   try {
-    raw = await fs.readFile(lockPath, "utf8");
+    raw = await retryTransientFs(() => fs.readFile(lockPath, "utf8"));
   } catch (error) {
     if (error?.code === "ENOENT") return { status: "missing", entry: null };
-    return { status: "corrupt", entry: null };
+    throw error;
   }
   try {
     const parsed = JSON.parse(raw);
@@ -77,16 +79,19 @@ async function readStartLockStatus(lockPath) {
 async function acquireStartLock(home) {
   const { home: dir } = getBrokerPaths(home);
   const lockPath = path.join(dir, "broker-start.lock");
-  await fs.mkdir(dir, { recursive: true });
+  await retryTransientFs(() => fs.mkdir(dir, { recursive: true }));
   const lockId = randomUUID();
   const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), lockId }) + "\n";
 
   for (let attempt = 0; attempt < 4; attempt++) {
     let handle;
     try {
-      handle = await fs.open(lockPath, "wx", 0o600);
-      await handle.writeFile(payload, "utf8");
-      await handle.sync();
+      handle = await retryTransientFs(() => fs.open(lockPath, "wx", 0o600));
+      await retryTransientFs(async () => {
+        await handle.truncate(0);
+        await handle.writeFile(payload, "utf8");
+      });
+      await retryTransientFs(() => handle.sync());
       await handle.close();
       handle = null;
       let released = false;
@@ -95,9 +100,9 @@ async function acquireStartLock(home) {
           if (released) return;
           released = true;
           try {
-            const stored = JSON.parse(await fs.readFile(lockPath, "utf8"));
+            const stored = JSON.parse(await retryTransientFs(() => fs.readFile(lockPath, "utf8")));
             if (stored.lockId === lockId) {
-              await fs.rm(lockPath, { force: true }).catch(() => {});
+              await retryTransientFs(() => fs.rm(lockPath, { force: true })).catch(() => {});
             }
           } catch (error) {
             if (error?.code !== "ENOENT") throw error;
@@ -107,7 +112,7 @@ async function acquireStartLock(home) {
     } catch (error) {
       if (handle) {
         await handle.close().catch(() => {});
-        if (error?.code !== "EEXIST") await fs.rm(lockPath, { force: true }).catch(() => {});
+        if (error?.code !== "EEXIST") await retryTransientFs(() => fs.rm(lockPath, { force: true })).catch(() => {});
       }
       if (error?.code !== "EEXIST") throw error;
 
@@ -146,7 +151,7 @@ async function acquireStartLock(home) {
           if (await discoverBroker(home)) return null;
           const archived = `${lockPath}.archive-${Date.now()}-${randomUUID()}`;
           try {
-            await fs.rename(lockPath, archived);
+            await retryTransientFs(() => fs.rename(lockPath, archived));
           } catch (archiveErr) {
             if (archiveErr?.code !== "ENOENT") throw archiveErr;
           }
@@ -165,7 +170,7 @@ async function acquireStartLock(home) {
             latest.createdAt !== old.createdAt || latest.lockId !== old.lockId) {
           return null;
         }
-        await fs.rm(lockPath, { force: true }).catch(() => {});
+        await retryTransientFs(() => fs.rm(lockPath, { force: true })).catch(() => {});
       } else if (latestState.status === "corrupt") {
         if (attempt < 3) continue;
         return null;
@@ -187,7 +192,7 @@ function normalizeUrlForMatch(value, provider) {
   const host = parsed.hostname.toLowerCase();
   const actualProvider = (host === "chatgpt.com" || host === "www.chatgpt.com")
     ? "chatgpt"
-    : (host === "gemini.google.com" ? "gemini" : null);
+    : (host === "gemini.google.com" ? "gemini" : (host === "claude.ai" ? "claude" : null));
   if (!actualProvider || (provider && actualProvider !== provider)) return null;
   const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
   return `${host}${pathname}${parsed.hash}`;
@@ -239,7 +244,9 @@ async function probeLivePage({ home, provider, conversationUrl, targetId, deps =
     const target = findMatchingLiveTarget(targets, targetId, conversationUrl, normalizedProvider);
     if (!target) return null;
     const attached = await attachTabFn(cdp, target.targetId, { timeoutMs: LIVE_PAGE_PROBE_TIMEOUT_MS });
-    const pageState = await readStateFn(cdp, attached.sessionId, adapter);
+    // D8: hand the targetId to the read so the tab is activated before it
+    // is sampled; a throttled background tab must not hang the probe.
+    const pageState = await readStateFn(cdp, attached.sessionId, adapter, { targetId: target.targetId });
     return {
       targetId: target.targetId,
       url: target.url || conversationUrl || null,
@@ -313,12 +320,102 @@ export async function diagnoseBrokerUnreachable({ home, turnId, lastTurn = null,
   return { submissionState, safeToResend, livePage };
 }
 
-export async function discoverBroker(home) {
-  const record = await readBrokerRecord(home);
-  return record && await isInstanceAlive(record) ? record : null;
+// R34/W6: attach the submission diagnosis to a BROKER_TIMEOUT, using the
+// same fields and message shape as the BROKER_UNREACHABLE attachment in
+// waitForSubmission/waitForTurn (submissionState / safeToResend / livePage,
+// plus turnId). Only called when the caller knows the turn; without a turnId
+// the timeout error is left untouched. Diagnosis is best-effort: a failure
+// here must never mask the original timeout.
+async function attachBrokerTimeoutDiagnosis(error, { home, turnId, deps = {} } = {}) {
+  let diag;
+  try {
+    diag = await diagnoseBrokerUnreachable({ home, turnId, deps });
+  } catch {
+    return error;
+  }
+  error.turnId = turnId;
+  error.submissionState = diag.submissionState;
+  error.safeToResend = diag.safeToResend;
+  error.livePage = diag.livePage;
+  error.message = `BROKER_TIMEOUT: broker did not respond for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  return error;
 }
 
-export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000 } = {}) {
+// R35/W6: the single final-exit diagnosis shared by waitForSubmission
+// and waitForTurn. The poll loops never pass a turnId into getTurn
+// (request() would diagnose on every transient timeout); the diagnosis
+// runs exactly once, at the final throw. Reuse: an error that already
+// carries a diagnosis (safeToResend is a boolean) is never diagnosed
+// again — the caller copies its fields instead. Best-effort: a
+// diagnosis failure returns null and the original error keeps its bare
+// shape, never masked.
+async function reuseOrDiagnose(error, { home, turnId, lastTurn = null, deps = {} } = {}) {
+  if (typeof error?.safeToResend === "boolean" && typeof error?.submissionState === "string") {
+    return { submissionState: error.submissionState, safeToResend: error.safeToResend, livePage: error.livePage ?? null, reused: true };
+  }
+  try {
+    const diag = await diagnoseBrokerUnreachable({ home, turnId, lastTurn, deps });
+    return { ...diag, reused: false };
+  } catch {
+    return null;
+  }
+}
+
+// R34/W3: attach the submission diagnosis to a SUBMISSION_NOT_CONFIRMED
+// error, using the same fields and message shape as the BROKER_UNREACHABLE
+// attachment in waitForSubmission/waitForTurn and W6's BROKER_TIMEOUT
+// attach above (submissionState / safeToResend / livePage, plus the
+// turnId the caller already set). Only called when the caller knows the
+// turn; without a turnId the error is left untouched. Diagnosis is
+// best-effort: a failure here must never mask the original error.
+async function attachSubmissionNotConfirmedDiagnosis(error, { home, turnId, lastTurn = null, deps = {} } = {}) {
+  let diag;
+  try {
+    diag = await diagnoseBrokerUnreachable({ home, turnId, lastTurn, deps });
+  } catch {
+    return error;
+  }
+  error.submissionState = diag.submissionState;
+  error.safeToResend = diag.safeToResend;
+  error.livePage = diag.livePage;
+  error.message = `${error.message} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  return error;
+}
+
+// R45/item 8: a dead-PID broker.json used to linger until the next broker
+// start — discover-only callers (broker status/stop, cdp read, the poll
+// loops) all returned null without removing it. Clean it up here so every
+// caller benefits. Only a dead PID permits the unlink: a live PID whose
+// /status probe fails (starting up, loaded, wrong token) keeps its record.
+// The unlink is best-effort and guarded by instanceId (clearBrokerRecord
+// re-reads first, so a record a new broker just wrote is never removed),
+// and a failure here must never fail the discover.
+export async function discoverBroker(home) {
+  const record = await readBrokerRecord(home);
+  if (!record) return null;
+  if (await isInstanceAlive(record)) return record;
+  if (!pidAlive(record.pid)) {
+    await clearBrokerRecord(home, record.instanceId).catch(() => {});
+  }
+  return null;
+}
+
+export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000, turnId = null, deps = {} } = {}) {
+  try {
+    return await ensureBrokerRecord({ home, spawnBroker, timeoutMs });
+  } catch (error) {
+    // R34/W6: when the caller knows the turn, a broker-start timeout gets
+    // the same submission diagnosis as BROKER_UNREACHABLE; without a turnId
+    // the error is unchanged. This runs after the inner finally released
+    // the start lock, so diagnosis never holds it.
+    if (error?.code === "BROKER_TIMEOUT" && turnId) {
+      await attachBrokerTimeoutDiagnosis(error, { home, turnId, deps });
+    }
+    throw error;
+  }
+}
+
+async function ensureBrokerRecord({ home, spawnBroker, timeoutMs = 30000 } = {}) {
   if (typeof spawnBroker !== "function" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw coded("INVALID_ARGUMENT");
   }
@@ -372,7 +469,7 @@ export async function ensureBroker({ home, spawnBroker, timeoutMs = 30000 } = {}
   throw coded("BROKER_TIMEOUT");
 }
 
-export async function request(record, method, route, body) {
+export async function request(record, method, route, body, options = {}) {
   if (!record || record.host !== "127.0.0.1" || !Number.isInteger(record.port) ||
       record.port < 1 || record.port > 65535 || typeof record.token !== "string" ||
       typeof route !== "string" || !route.startsWith("/") || route.startsWith("//")) {
@@ -390,7 +487,15 @@ export async function request(record, method, route, body) {
     return { status: response.status, json };
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
-      throw coded("BROKER_TIMEOUT", error);
+      const timeoutError = coded("BROKER_TIMEOUT", error);
+      // R34/W6: when the caller knows the turn, attach the submission
+      // diagnosis (same fields as the BROKER_UNREACHABLE attachment);
+      // without a turnId the error shape is unchanged.
+      const { home, turnId, deps } = options || {};
+      if (turnId) {
+        await attachBrokerTimeoutDiagnosis(timeoutError, { home, turnId, deps });
+      }
+      throw timeoutError;
     }
     throw coded("BROKER_UNREACHABLE", error);
   }
@@ -398,7 +503,12 @@ export async function request(record, method, route, body) {
 
 export const getStatus = record => request(record, "GET", "/status");
 export const createTurn = (record, payload) => request(record, "POST", "/turns", payload);
-export const getTurn = (record, id) => request(record, "GET", `/turns/${encodeURIComponent(id)}`);
+// R35/W6: optional 3rd parameter forwards { home, turnId, deps } to
+// request() so a BROKER_TIMEOUT from this single call can carry the
+// submission diagnosis. Callers inside a poll loop must NOT pass it —
+// request() would diagnose on every transient timeout. Only the
+// single, non-polling getTurn in read --task-id passes it.
+export const getTurn = (record, id, options) => request(record, "GET", `/turns/${encodeURIComponent(id)}`, undefined, options);
 export const cancelTurn = (record, id) => request(record, "POST", `/turns/${encodeURIComponent(id)}/cancel`);
 
 /**
@@ -470,6 +580,16 @@ export async function waitForSubmission({
               `Turn ${turnId} ended with state=${turn.state} before sendCommittedAt was recorded`;
             error.turnId = turnId;
             error.turn = turn;
+            // R34/W3: the turn ended before the submission was confirmed,
+            // so the caller needs the diagnosis on the error itself to tell
+            // whether a retry is safe (committed / uncertain → do not
+            // resend; not_submitted → safe) without a separate read.
+            await attachSubmissionNotConfirmedDiagnosis(error, {
+              home: effectiveHome,
+              turnId,
+              lastTurn: turn,
+              deps,
+            });
             throw error;
           }
         }
@@ -503,19 +623,31 @@ export async function waitForSubmission({
   error.turnId = turnId;
   if (lastTurn) error.turn = lastTurn;
 
-  if (isUnreachable) {
-    const diag = await diagnoseBrokerUnreachable({
-      home: effectiveHome,
-      turnId,
-      lastTurn,
-      deps,
-    });
+  // R35/W6: diagnose exactly once at this final exit. The UNREACHABLE
+  // branch already did; the SUBMISSION_TIMEOUT branch never did — a
+  // BROKER_TIMEOUT as the last connection error (or a broker that kept
+  // answering while the signal never arrived) left the caller with no
+  // submissionState / safeToResend at all. A diagnosis the last
+  // connection error already carries is reused, never re-run.
+  const diag = await reuseOrDiagnose(lastConnError, {
+    home: effectiveHome,
+    turnId,
+    lastTurn,
+    deps,
+  });
+  if (diag) {
     error.submissionState = diag.submissionState;
     error.safeToResend = diag.safeToResend;
     error.livePage = diag.livePage;
-    error.message = `BROKER_UNREACHABLE: broker connection was lost while confirming submission for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+  }
+  if (isUnreachable) {
+    error.message = diag
+      ? `BROKER_UNREACHABLE: broker connection was lost while confirming submission for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+      : `BROKER_UNREACHABLE: broker connection was lost while confirming submission for turn ${turnId}`;
   } else {
-    error.message = `SUBMISSION_TIMEOUT: turn ${turnId} did not expose sendCommittedAt within ${timeoutMs}ms`;
+    error.message = diag
+      ? `SUBMISSION_TIMEOUT: turn ${turnId} did not expose sendCommittedAt within ${timeoutMs}ms (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+      : `SUBMISSION_TIMEOUT: turn ${turnId} did not expose sendCommittedAt within ${timeoutMs}ms`;
   }
 
   throw error;
@@ -604,19 +736,34 @@ export async function waitForTurn({
   }
 
   if (lastConnError) {
-    const diag = await diagnoseBrokerUnreachable({
+    // R35/W6: preserve the last connection error's code — the old code
+    // recoded a BROKER_TIMEOUT as BROKER_UNREACHABLE, losing the
+    // distinction between "the broker answered too slowly" and "the
+    // broker is gone". Diagnose exactly once at this final exit (reuse
+    // a diagnosis the last error already carries); the poll loop above
+    // never diagnoses.
+    const code = lastConnError.code === "BROKER_TIMEOUT" ? "BROKER_TIMEOUT" : "BROKER_UNREACHABLE";
+    const diag = await reuseOrDiagnose(lastConnError, {
       home: effectiveHome,
       turnId,
       lastTurn,
       deps,
     });
-    const err = coded("BROKER_UNREACHABLE", lastConnError);
+    const err = coded(code, lastConnError);
     err.turnId = turnId;
     if (lastTurn) err.turn = lastTurn;
-    err.submissionState = diag.submissionState;
-    err.safeToResend = diag.safeToResend;
-    err.livePage = diag.livePage;
-    err.message = `BROKER_UNREACHABLE: lost connection while waiting for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`;
+    if (diag) {
+      err.submissionState = diag.submissionState;
+      err.safeToResend = diag.safeToResend;
+      err.livePage = diag.livePage;
+    }
+    err.message = code === "BROKER_TIMEOUT"
+      ? (diag
+        ? `BROKER_TIMEOUT: broker did not respond for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+        : `BROKER_TIMEOUT: broker did not respond for turn ${turnId}`)
+      : (diag
+        ? `BROKER_UNREACHABLE: lost connection while waiting for turn ${turnId} (submissionState=${diag.submissionState}, safeToResend=${diag.safeToResend})`
+        : `BROKER_UNREACHABLE: lost connection while waiting for turn ${turnId}`);
     throw err;
   }
   throw coded("TIMEOUT");

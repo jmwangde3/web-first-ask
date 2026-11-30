@@ -19,7 +19,11 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function computeRequestHash(turn, promptSha256) {
+// R36/item 6 (N1): exported so the CLI-side fingerprint in
+// src/task-protocol.js (hashTaskPayload) is pinned against it by test —
+// the two must agree, or a CLI-side replay/conflict decision would
+// disagree with the broker's 200/409.
+export function computeRequestHash(turn, promptSha256) {
   return createHash("sha256")
     .update(JSON.stringify([
       turn.provider ?? null,
@@ -30,6 +34,17 @@ function computeRequestHash(turn, promptSha256) {
       turn.stallTimeoutMs ?? null,
       turn.hardTimeoutMs ?? null,
       turn.minIntervalMs ?? null,
+      // F1/F4: mode-affecting fields are part of the fingerprint, like
+      // mode/settleMs above. A retry of the same requestId with a different
+      // geminiMode or downloadDir is a different request (409), not a
+      // silent idempotent replay of the old turn.
+      turn.geminiMode ?? null,
+      turn.downloadDir ?? null,
+      // Neon hotfix alignment (D3): files are request-affecting too — a
+      // retry with different attachments must 409, not replay the old turn.
+      // Only non-empty file lists join the fingerprint, so a no-files turn
+      // hashes exactly as before (stored request records keep replaying).
+      ...(Array.isArray(turn.files) && turn.files.length > 0 ? [turn.files] : []),
     ]))
     .digest("hex");
 }
@@ -48,6 +63,8 @@ function restoreTurnFromResult(record, fallbackCreatedAt) {
     hardTimeoutMs: null,
     minIntervalMs: null,
     chromePath: null,
+    geminiMode: record.geminiMode ?? null,
+    downloadDir: record.downloadDir ?? null,
     createdAt: record.createdAt ?? record.finishedAt ?? fallbackCreatedAt,
     state: record.state,
     startedAt: record.startedAt ?? null,
@@ -58,8 +75,10 @@ function restoreTurnFromResult(record, fallbackCreatedAt) {
     text: record.text ?? null,
     reason: record.reason ?? null,
     evidence: record.evidence ?? null,
-    promptPreview: record.promptPreview ?? "",
     downloads: record.downloads ?? null,
+    // R37/item 4 (N2): the effective mode + downgrade reason survive a
+    // broker restart instead of falling back to the requested mode.
+    browser: record.browser ?? null,
   };
 }
 
@@ -77,8 +96,9 @@ function restoreTurnFromStore(record, fallbackCreatedAt) {
     hardTimeoutMs: null,
     minIntervalMs: null,
     chromePath: null,
+    geminiMode: record.geminiMode ?? null,
+    downloadDir: record.downloadDir ?? null,
     prompt: "",
-    promptPreview: record.promptPreview ?? "",
     createdAt: record.createdAt ?? fallbackCreatedAt,
     state: record.state,
     startedAt: record.startedAt ?? null,
@@ -90,6 +110,9 @@ function restoreTurnFromStore(record, fallbackCreatedAt) {
     reason: record.reason ?? null,
     evidence: record.evidence ?? null,
     downloads: record.downloads ?? null,
+    // R37/item 4 (N2): the effective mode + downgrade reason survive a
+    // broker restart instead of falling back to the requested mode.
+    browser: record.browser ?? null,
   };
 }
 
@@ -110,11 +133,21 @@ async function parseBody(req) {
   }
 }
 
+// R34/W8: a running turn restored from disk never re-enters the scheduler,
+// so one whose record has not been updated for longer than this is dead,
+// not in flight — startBroker sweeps it to stalled (see the restore loop
+// below). One hour: long enough to cover a slow provider turn plus a
+// broker restart, short enough that the 49 long-stuck running records in
+// the 2026-11-28 user report do not sit for days.
+export const RECOVERED_RUNNING_STALE_MS = 60 * 60 * 1000;
+
 export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 60000,
+  idleGraceMs = 5000,
   maxPerProvider = DEFAULT_MAX_PER_PROVIDER, maxTotal = DEFAULT_MAX_TOTAL,
   onIdle = async () => {}, log = () => {}, deps = {} } = {}) {
   if (!["off", "tray"].includes(mode) || !runner || typeof runner.run !== "function" ||
       !Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 1 ||
+      !Number.isFinite(idleGraceMs) || idleGraceMs < 0 ||
       typeof onIdle !== "function" || typeof log !== "function") {
     throw coded("INVALID_ARGUMENT", "Invalid broker options");
   }
@@ -140,13 +173,34 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let closing = false;
   let idleSince = Date.now();
   let idleTriggered = false;
+  // D1: wall-clock time the most recent turn reached a terminal state, or
+  // null when no turn owned by this broker has terminalized yet. Idle-out
+  // must wait idleGraceMs past this point, never kill the broker the moment
+  // the last turn finishes.
+  let lastTerminalAt = null;
   let boundPort = null;
   let resolveClosed;
   const closed = new Promise((resolve) => { resolveClosed = resolve; });
 
+  // D1: the scheduler alone cannot tell whether the broker still owns work.
+  // A turn that left the scheduler is still owned while it is non-terminal:
+  // needs_human / takeover wait for a human or a takeover, and a queued or
+  // running turn restored from disk never re-enters the scheduler. Only a
+  // terminal turn (completed / failed / stalled) releases the broker.
+  function hasNonTerminalTurn() {
+    for (const turn of turns.values()) {
+      if (!TERMINAL_STATES.includes(turn.state)) return true;
+    }
+    return false;
+  }
+
   function hasWork() {
     const state = snapshot(scheduler);
-    return state.runningTotal > 0 || state.queued.length > 0;
+    return state.runningTotal > 0 || state.queued.length > 0 || hasNonTerminalTurn();
+  }
+
+  function idleGraceElapsed() {
+    return lastTerminalAt === null || Date.now() - lastTerminalAt >= idleGraceMs;
   }
 
   function trackIdle() {
@@ -179,6 +233,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   function finish(id, state, patch = {}) {
     const current = turns.get(id);
     if (current?.state !== "running") return;
+    if (TERMINAL_STATES.includes(state)) lastTerminalAt = Date.now();
     turns.set(id, transition(current, state, {
       cooldownWaitMs: null,
       cooldownWaitAt: null,
@@ -228,6 +283,18 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
             ? { targetId: result.targetId }
             : (turns.get(turn.id)?.targetId != null ? { targetId: turns.get(turn.id).targetId } : {})),
           ...(result?.sendCommittedAt != null ? { sendCommittedAt: result.sendCommittedAt } : {}),
+          // F4/F1 (coordinator wiring): the runner result used to lose
+          // downloads and geminiMode here, so turn records stayed null
+          // even when the engine captured them.
+          ...(result?.downloads != null ? { downloads: result.downloads } : {}),
+          ...(result?.geminiMode != null ? { geminiMode: result.geminiMode } : {}),
+          // R37/item 4 (N2): the engine result's browser block carries
+          // the effective mode + downgrade reason; dropping it here is
+          // why `wfa cdp ask --mode headless` still reported
+          // mode=headless with no modeRequested/modeDowngradeReason.
+          // The broker ask --wait --json path prints the turn record
+          // itself, so it picks this up with no further change.
+          ...(result?.browser != null ? { browser: result.browser } : {}),
         });
         const current = turns.get(turn.id);
         if (current && current.state === "failed" && current.sendCommittedAt == null &&
@@ -238,13 +305,18 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         finish(turn.id, "failed", { reason: String(error?.code ?? "runner_error") });
         log("runner_failed", { turnId: turn.id, code: String(error?.code ?? "runner_error") });
       } finally {
-        // Release the scheduler slot as soon as the runner settles, before the
-        // async result persistence, so /status never reports a stale runningTotal.
+        // Release the scheduler slot as soon as the runner settles, so
+        // /status never reports a stale runningTotal — but keep this task in
+        // `active` (and its controller registered) until the persistence
+        // awaits below have landed. close() only waits for tasks still in
+        // `active`; deleting here first let close() resolve while persistence
+        // was still in flight, so a restarted broker restored the POST-time
+        // snapshot (queued) and the completed result was silently lost.
         release(scheduler, turn);
-        controllers.delete(turn.id);
-        active.delete(turn.id);
         await persistTurnSnapshot(turns.get(turn.id));
         await persistTurnResult(turns.get(turn.id));
+        controllers.delete(turn.id);
+        active.delete(turn.id);
         if (!closing) drain();
         trackIdle();
       }
@@ -283,7 +355,11 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       send(res, 200, {
         instanceId, pid: process.pid, port: boundPort, url: boundPort ? `http://127.0.0.1:${boundPort}` : null,
         startedAt, mode, chrome: runner.chrome ?? null,
-        providers: { chatgpt: state.runningByProvider.chatgpt ?? 0, gemini: state.runningByProvider.gemini ?? 0 },
+        providers: {
+          chatgpt: state.runningByProvider.chatgpt ?? 0,
+          gemini: state.runningByProvider.gemini ?? 0,
+          claude: state.runningByProvider.claude ?? 0,
+        },
         turns: [...turns.values()].map(publicView), scheduler: state,
         orphanedTurns,
       });
@@ -302,6 +378,16 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         ...(body.hardTimeoutMs !== undefined ? { hardTimeoutMs: body.hardTimeoutMs } : {}),
         ...(body.minIntervalMs !== undefined ? { minIntervalMs: body.minIntervalMs } : {}),
         ...(body.chromePath !== undefined ? { chromePath: body.chromePath } : {}),
+        // F1/F4: geminiMode and downloadDir used to be dropped here even
+        // though turns.js, runner.js and the engine all support them, so
+        // `--gemini-mode task` silently ran as Chat and `--download-dir`
+        // never reached the download capture. createTurn validates both
+        // (invalid values -> INVALID_ARGUMENT -> 400), never defaults them.
+        ...(body.geminiMode !== undefined ? { geminiMode: body.geminiMode } : {}),
+        ...(body.downloadDir !== undefined ? { downloadDir: body.downloadDir } : {}),
+        // F8: forward attachment paths so a broker-routed turn can carry
+        // files (the F8 zip fallback attaches the repo archive).
+        ...(Array.isArray(body.files) && body.files.length ? { files: body.files } : {}),
       });
       const promptSha256 = journal.hashPrompt(turn.prompt);
       let requestHash = null;
@@ -329,6 +415,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       const unresolved = await journal.findCommitted(home, {
         provider: turn.provider,
         promptSha256,
+        conversationId: turn.conversationId,
       }).catch(() => null);
       if (unresolved) {
         send(res, 409, {
@@ -392,6 +479,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         }
         const cancelled = transition(turn, "failed", { reason: "cancelled", finishedAt: new Date().toISOString() });
         turns.set(id, cancelled);
+        lastTerminalAt = Date.now();
         await persistTurnSnapshot(cancelled);
         if (turn.state === "running") {
           controllers.get(id)?.abort();
@@ -469,9 +557,110 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         })
       : [];
 
+    // R45/item 9: which restored turns already have submission evidence.
+    // A journal commit means the runner reached send intent for that turn
+    // (runner.js onSendIntent) — the prompt may be live on the provider
+    // page, so the turn is an orphan, not dead. When the journal cannot
+    // be read (or a test journal has no listOrphans) the evidence is
+    // unknown (null) and the new handling below is skipped, failing closed
+    // to the pre-R45 behaviour instead of terminalising a turn whose
+    // submission may be uncertain.
+    let committedTurnIds = null;
+    if (typeof journal.listOrphans === "function") {
+      try {
+        const orphans = await journal.listOrphans(home);
+        committedTurnIds = new Set(orphans.map((o) => o?.turnId).filter(Boolean));
+      } catch {
+        committedTurnIds = null;
+      }
+    }
+
     for (const record of persistedTurns) {
       if (!record?.turnId || !TURN_STATES.includes(record.state)) continue;
-      turns.set(record.turnId, restoreTurnFromStore(record, startedAt));
+      const restored = restoreTurnFromStore(record, startedAt);
+      turns.set(record.turnId, restored);
+      // Whether this turn's prompt was (possibly) submitted. Either signal
+      // suffices: the journal commit is written at send intent, and the
+      // snapshot's sendCommittedAt is set once the submit lands. A turn
+      // with neither never reached send intent, so nothing is live on the
+      // provider page and there is nothing to recover.
+      const submitted = committedTurnIds?.has(record.turnId) || restored.sendCommittedAt != null;
+      // R34/W8: sweep stale recovered running turns to stalled. running ->
+      // stalled is a legal edge in turns.js; the change is persisted via
+      // persistTurnSnapshot (recordTurn rewrites the record with a fresh
+      // updatedAt), so the next restart sees the terminal state. Only
+      // recovered running turns older than RECOVERED_RUNNING_STALE_MS are
+      // swept — other states and fresh running turns are untouched, and an
+      // unparseable updatedAt fails closed (kept running). pruneTurns is
+      // deliberately not touched: its 7-day / 500-record deletion still
+      // applies afterwards, now to a stalled record instead of a running one.
+      if (record.state === "running") {
+        const updatedAtMs = Date.parse(record.updatedAt ?? "");
+        if (Number.isFinite(updatedAtMs) &&
+            Date.now() - updatedAtMs > RECOVERED_RUNNING_STALE_MS) {
+          const stalled = transition(restored, "stalled", {
+            finishedAt: new Date().toISOString(),
+            reason: "recovered_running_stale",
+          });
+          turns.set(record.turnId, stalled);
+          log("turn_recovered_stale", { turnId: record.turnId });
+          await persistTurnSnapshot(stalled);
+        } else if (committedTurnIds !== null && Number.isFinite(updatedAtMs) && !submitted) {
+          // R45/item 9: a fresh recovered running turn has no live
+          // executor — runTurn is never called for restored turns — so
+          // reporting it `running` is only honest while its submission is
+          // uncertain. With no journal commit and no sendCommittedAt the
+          // runner never reached send intent: terminalise it as stalled
+          // instead of reporting it live until the next restart ages it
+          // past the 60-minute sweep. A committed turn (orphan) keeps
+          // `running` — POST replay must still answer 200 + running
+          // (broker.test.js orphan-replay pin) and `read --task-id` must
+          // still be able to re-read the live page. This never resends:
+          // stalling is terminal and no runner runs. An unparseable
+          // updatedAt keeps the R34 fail-closed behaviour (kept running).
+          const stalled = transition(restored, "stalled", {
+            finishedAt: new Date().toISOString(),
+            reason: "recovered_running_no_executor",
+          });
+          turns.set(record.turnId, stalled);
+          log("turn_recovered_no_executor", { turnId: record.turnId });
+          await persistTurnSnapshot(stalled);
+        }
+      } else if (record.state === "queued") {
+        // R45/item 9: a restored queued turn can never run — the turn
+        // store keeps no prompt content
+        // (restoreTurnFromStore sets prompt: ""), so there is nothing to
+        // submit — and it never re-enters the scheduler, so drain() will
+        // never pick it up. Leaving it queued reports it live forever and
+        // blocks idle shutdown (hasNonTerminalTurn). Terminalise it as
+        // failed (queued -> failed is a legal edge; queued -> stalled is
+        // not). Exception: a queued record with submission evidence
+        // (journal commit or sendCommittedAt — possible when the broker
+        // crashed after send intent but before the running state was
+        // persisted) is an orphan, not dead: report it running so POST
+        // replay still answers 200 + running and the live page can still
+        // be re-read, and so a retry with a new requestId cannot duplicate
+        // the send. When the evidence is unknown the turn is left queued,
+        // failing closed like the running case above.
+        if (committedTurnIds === null) {
+          // Evidence unknown: leave the turn queued (fail closed).
+        } else if (submitted) {
+          const orphan = transition(restored, "running", {
+            ...(restored.startedAt == null ? { startedAt: new Date().toISOString() } : {}),
+          });
+          turns.set(record.turnId, orphan);
+          log("turn_recovered_queued_orphan", { turnId: record.turnId });
+          await persistTurnSnapshot(orphan);
+        } else {
+          const failed = transition(restored, "failed", {
+            finishedAt: new Date().toISOString(),
+            reason: "recovered_queued_no_executor",
+          });
+          turns.set(record.turnId, failed);
+          log("turn_recovered_queued_failed", { turnId: record.turnId });
+          await persistTurnSnapshot(failed);
+        }
+      }
     }
 
     const persistedResults = await resultStore.readResults(home).catch((error) => {
@@ -523,13 +712,13 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     ]);
     idleTimer = setInterval(() => {
       if (mode === "off" && !closing && !idleTriggered && idleSince !== null &&
-          Date.now() - idleSince >= idleTimeoutMs) {
+          Date.now() - idleSince >= idleTimeoutMs && idleGraceElapsed()) {
         void (async () => {
-          if (!hasWork() && !closing) {
+          if (!hasWork() && !closing && idleGraceElapsed()) {
             idleTriggered = true;
             try {
               await onIdle();
-              if (!hasWork()) await close();
+              if (!hasWork() && idleGraceElapsed()) await close();
             } finally {
               if (!closing) idleTriggered = false;
             }

@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { getHomeDir } from "../paths.js";
 
+import { retryTransientFs } from "../util.js";
 export const REQUEST_SCHEMA = 1;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_COUNT = 500;
@@ -42,7 +42,7 @@ export async function recordRequest(home, { requestId, requestHash, turnId, crea
   }
 
   const dir = getRequestsDir(home);
-  await mkdir(dir, { recursive: true });
+  await retryTransientFs(() => mkdir(dir, { recursive: true }));
   const key = hashRequestId(requestId);
   const target = path.join(dir, `${key}.json`);
   const temporary = `${target}.tmp-${process.pid}-${randomUUID()}`;
@@ -54,40 +54,36 @@ export async function recordRequest(home, { requestId, requestHash, turnId, crea
     createdAt: createdAt ?? new Date().toISOString(),
   };
 
-  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await retryTransientFs(() => writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 }));
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await rename(temporary, target);
-        return record;
-      } catch (err) {
-        if (attempt || !["EPERM", "EBUSY"].includes(err?.code)) throw err;
-        await sleep(50);
-      }
-    }
+    await retryTransientFs(() => rename(temporary, target));
+    return record;
   } finally {
-    await rm(temporary, { force: true }).catch(() => {});
+    await retryTransientFs(() => rm(temporary, { force: true })).catch(() => {});
   }
 }
 
 export async function readRequest(home, requestId) {
   if (typeof requestId !== "string" || !requestId.trim()) return null;
   const target = path.join(getRequestsDir(home), `${hashRequestId(requestId)}.json`);
+  let content;
   try {
-    const content = await readFile(target, "utf8");
-    const record = JSON.parse(content);
-    if (!isValidRequestRecord(record) || record.requestId !== requestId) return null;
-    return record;
-  } catch {
-    return null;
+    content = await retryTransientFs(() => readFile(target, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
   }
+  let record;
+  try { record = JSON.parse(content); } catch { return null; }
+  if (!isValidRequestRecord(record) || record.requestId !== requestId) return null;
+  return record;
 }
 
 export async function readRequests(home) {
   const dir = getRequestsDir(home);
   let files;
   try {
-    files = await readdir(dir);
+    files = await retryTransientFs(() => readdir(dir));
   } catch (err) {
     if (err?.code === "ENOENT") return [];
     throw err;
@@ -95,14 +91,18 @@ export async function readRequests(home) {
   const records = [];
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
+    let content;
     try {
-      const content = await readFile(path.join(dir, file), "utf8");
+      content = await retryTransientFs(() => readFile(path.join(dir, file), "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    try {
       const record = JSON.parse(content);
-      if (isValidRequestRecord(record)) {
-        records.push(record);
-      }
+      if (isValidRequestRecord(record)) records.push(record);
     } catch {
-      // Skip corrupted or truncated request index files.
+      // Skip corrupted request index files, not access errors.
     }
   }
   return records;
@@ -129,7 +129,7 @@ export async function pruneRequests(home, {
       const expired = Number.isFinite(ts) && (now - ts > maxAgeMs);
       const overLimit = i >= maxCount;
       if (expired || overLimit) {
-        await rm(path.join(dir, `${hashRequestId(item.requestId)}.json`), { force: true }).catch(() => {});
+        await retryTransientFs(() => rm(path.join(dir, `${hashRequestId(item.requestId)}.json`), { force: true })).catch(() => {});
         removed++;
       }
     }

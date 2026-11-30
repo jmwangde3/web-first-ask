@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify, TextDecoder } from "node:util";
-import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import { WfaError } from "./errors.js";
@@ -124,11 +124,46 @@ export function buildZip(entries) {
   return Buffer.concat([...local, ...central, end]);
 }
 
-async function pruneArchives(directory, keep, now = Date.now()) {
+// Round 36, item 4b: a text bundle is recognisable by the header its
+// generator writes, not only by its minted filename. A bundle that was
+// renamed (or copied under another name) still starts with the same
+// one-line summary, so the content marker catches it; an unrelated .txt
+// never starts with that sentence, so it is never pruned. Only the
+// first bytes are read — a bundle can be megabytes, and the marker is
+// on the first line.
+const TEXT_BUNDLE_HEAD_MARKER = "This file concatenates ";
+const TEXT_BUNDLE_HEAD_BODY = " tracked source file(s) from this repository";
+
+async function isTextBundleByContent(filePath) {
+  let handle = null;
+  try {
+    handle = await open(filePath, "r");
+    const buffer = Buffer.alloc(256);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const head = buffer.subarray(0, bytesRead).toString("utf8");
+    return head.startsWith(TEXT_BUNDLE_HEAD_MARKER) && head.includes(TEXT_BUNDLE_HEAD_BODY);
+  } catch {
+    return false;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
+export async function pruneArchives(directory, keep, now = Date.now()) {
   const names = await readdir(directory).catch(() => []);
   const archives = [];
   for (const name of names) {
-    if (!name.endsWith(".zip")) continue;
+    const isArchive = name.endsWith(".zip") || name.endsWith(".bundle");
+    // Round 17: a text bundle is a code package too, but .txt is a
+    // common extension and .wfa holds other files (e.g. active-brief.md),
+    // so only prune names the text bundler itself mints:
+    // <slug>-<15 hex>.txt — or, since round 36, a .txt whose content
+    // carries the generator's header (a renamed bundle).
+    let isTextBundle = /^[A-Za-z0-9._-]{1,4}-[0-9a-f]{15}\.txt$/.test(name);
+    if (!isArchive && !isTextBundle && name.endsWith(".txt")) {
+      isTextBundle = await isTextBundleByContent(path.join(directory, name));
+    }
+    if (!isArchive && !isTextBundle) continue;
     const info = await lstat(path.join(directory, name)).catch(() => null);
     if (info?.isFile()) archives.push({ name, mtime: info.mtimeMs });
   }
@@ -137,12 +172,14 @@ async function pruneArchives(directory, keep, now = Date.now()) {
   for (const item of stale) await rm(path.join(directory, item.name), { force: true }).catch(() => {});
 }
 
-export async function archiveRepository({ cwd = process.cwd(), excludes = [], outDir, prompt = "",
-  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024, keepArchives = 5, requestId = null } = {}) {
-  const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
-  if (!selected.length) {
-    throw new WfaError("BUNDLE_REPO_EMPTY", "--bundle-repo=zip found no eligible tracked files. Select paths with --file or adjust --exclude.");
-  }
+// Shared by the zip archive and the round-17 text bundle: read the
+// selected tracked sources off disk (prompt-mentioned files first so a
+// size cap drops unrelated code), secret-scan the text entries, and
+// report what was skipped. Callers differ only in how they pack the
+// entries (zip vs one concatenated .txt), so selection, caps and scan
+// live here once.
+async function readSelectedSources({ root, selected, prompt = "",
+  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024 } = {}) {
   const taskText = String(prompt);
   // Put the files the request names first so a size cap drops unrelated code
   // rather than the sources the task is about.
@@ -154,6 +191,7 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
     else rest.push(relative);
   }
   const entries = [];
+  const skipped = [];
   const secretFindings = [];
   let scannedFiles = 0;
   let totalBytes = 0;
@@ -176,6 +214,21 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
     totalBytes += data.length;
     if (entries.length > MAX_ENTRIES) throw new WfaError("BUNDLE_REPO_TOO_LARGE", `--bundle-repo=zip selected more than ${MAX_ENTRIES} files. Narrow it with --file or --exclude.`);
   }
+  return { entries, skipped, secretFindings, scannedFiles, totalBytes };
+}
+
+export async function archiveRepository({ cwd = process.cwd(), excludes = [], outDir, prompt = "",
+  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024, keepArchives = 5, requestId = null } = {}) {
+  const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
+  if (!selected.length) {
+    throw new WfaError("BUNDLE_REPO_EMPTY", "--bundle-repo=zip found no eligible tracked files. Select paths with --file or adjust --exclude.");
+  }
+  const read = await readSelectedSources({ root, selected, prompt, maxFileBytes, maxTotalBytes });
+  skipped.push(...read.skipped);
+  const entries = read.entries;
+  const secretFindings = read.secretFindings;
+  const scannedFiles = read.scannedFiles;
+  const totalBytes = read.totalBytes;
   if (!entries.length) {
     throw new WfaError("BUNDLE_REPO_EMPTY", "--bundle-repo=zip found no readable tracked files. Select paths with --file or adjust --exclude.");
   }
@@ -210,6 +263,204 @@ export async function archiveRepository({ cwd = process.cwd(), excludes = [], ou
     },
     skipped,
   };
+}
+
+// Round 17, item 1 — a single concatenated text file for --code-task.
+//
+// ChatGPT's web uploader rejects both .bundle and .zip attachments at
+// attach (live verification 2026-11-28, REPORT-4f8f8db5.md: 2/2
+// ATTACH_UPLOAD_FAILED each), while the same input attaches .txt fine
+// (D3, 3/3). So ChatGPT now gets the tracked sources as one .txt: every
+// file under a `===== <path> =====` header, sorted by path, with a
+// one-line summary up front (file count, HEAD/branch). The provider
+// splits on the headers and writes the files out under their paths —
+// no clone, no unzip. Selection, caps and secret scanning are the same
+// readSelectedSources the zip uses; only the packing differs. Binary
+// entries cannot be concatenated as text, so they are skipped and named
+// instead of embedded (the zip keeps them). Over 5 MiB the bundle is
+// still produced whole, with a warning naming its size and file count —
+// never silently truncated. The 50 MiB attachment ceiling still applies.
+const TEXT_BUNDLE_WARN_BYTES = 5 * 1024 * 1024;
+
+export async function createTextBundle({ cwd = process.cwd(), excludes = [], outDir, prompt = "",
+  maxFileBytes = 1024 * 1024, maxTotalBytes = 64 * 1024 * 1024, keepArchives = 5, requestId = null } = {}) {
+  const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
+  if (!selected.length) {
+    throw new WfaError("BUNDLE_REPO_EMPTY", "--code-task=text found no eligible tracked files. Select paths with --file or adjust --exclude.");
+  }
+  const read = await readSelectedSources({ root, selected, prompt, maxFileBytes, maxTotalBytes });
+  skipped.push(...read.skipped);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const textEntries = [];
+  for (const entry of read.entries) {
+    let text = null;
+    try { text = decoder.decode(entry.data); } catch { text = null; }
+    if (text === null) {
+      skipped.push({ path: entry.name, reason: "binary file (not included in the text bundle)" });
+      continue;
+    }
+    textEntries.push({ name: entry.name, text });
+  }
+  if (!textEntries.length) {
+    throw new WfaError("BUNDLE_REPO_EMPTY", "--code-task=text found no readable text files. Select paths with --file or adjust --exclude.");
+  }
+  textEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const head = await git(root, "rev-parse", "HEAD").catch(() => null);
+  const branch = await git(root, "rev-parse", "--abbrev-ref", "HEAD").catch(() => "HEAD");
+  const status = await git(root, "status", "--porcelain", "--untracked-files=no").catch(() => "");
+  const dirty = status.trim().length > 0;
+  const headRef = head
+    ? `HEAD ${head.slice(0, 12)}${branch && branch !== "HEAD" ? ` (branch ${branch})` : ""}`
+    : "HEAD unknown";
+  const header = `This file concatenates ${textEntries.length} tracked source file(s) from this repository at ${headRef}${dirty ? "; the working tree had uncommitted changes when it was packed, so the contents may differ from that commit" : ""}. Each file starts with a header line of the form "===== <path> ====="; split the file on those header lines to recover the individual files.`;
+  const parts = [header, ""];
+  for (const entry of textEntries) {
+    parts.push(`===== ${entry.name} =====`);
+    parts.push(entry.text.endsWith("\n") ? entry.text : `${entry.text}\n`);
+  }
+  const text = parts.join("\n");
+  const textBytes = Buffer.byteLength(text, "utf8");
+  if (textBytes > MAX_ARCHIVE_BYTES) {
+    throw new WfaError("BUNDLE_REPO_TOO_LARGE", `--code-task text bundle is ${(textBytes / 1024 / 1024).toFixed(1)} MiB, over the 50 MiB attachment limit. Use --code-task-format zip instead.`);
+  }
+  const sourceBytes = textEntries.reduce((sum, entry) => sum + Buffer.byteLength(entry.text, "utf8"), 0);
+  const warnings = textBytes > TEXT_BUNDLE_WARN_BYTES
+    ? [`The text bundle is ${(textBytes / 1024 / 1024).toFixed(1)} MiB (${textEntries.length} files), over the 5 MiB guideline; it is still attached whole — if the provider cannot read it, narrow it with --exclude or --file.`]
+    : [];
+  const directory = outDir ?? path.join(process.cwd(), ".wfa");
+  await mkdir(directory, { recursive: true });
+  const slug = (path.basename(root).replace(/[^A-Za-z0-9._-]/g, "_") || "repo").slice(0, 4);
+  const file = path.join(directory, `${slug}-${sha256(`${sha256(text)}:${requestId ?? uuid()}`).slice(0, 15)}.txt`);
+  if (!(await lstat(file).catch(() => null))?.isFile()) await writeFile(file, text);
+  await pruneArchives(directory, keepArchives);
+  return {
+    file,
+    secretFindings: read.secretFindings,
+    scannedFiles: read.scannedFiles,
+    head,
+    branch,
+    dirty,
+    warnings,
+    stats: {
+      files: textEntries.length,
+      listed: selected.length,
+      sourceBytes,
+      textBytes,
+      skipped: skipped.length,
+    },
+    skipped,
+  };
+}
+
+// Round 15, item 4 — a real git bundle for --code-task.
+//
+// `git bundle create --all` packs the full committed history, so a provider
+// with git (ChatGPT, verified in docs/provider-capabilities.md) can build
+// its own clone from the file with `git clone <bundle> <dir>` — no network
+// and no GitHub access needed. Unlike the tracked-sources zip it holds
+// committed history only: uncommitted changes are NOT in the bundle, so a
+// dirty tree is reported as a warning instead of silently dropped. The
+// bundle is verified (`git bundle verify`) before it is returned, and a
+// partial file is removed on any failure. `runGit` is injectable so tests
+// can simulate a missing git binary (ENOENT) without touching the PATH.
+async function runBundleGit(runGit, cwd, ...args) {
+  try {
+    return await runGit(cwd, ...args);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      throw new WfaError("GIT_UNAVAILABLE", "git is not available in this environment, so no git bundle can be created.");
+    }
+    throw error;
+  }
+}
+
+export async function createGitBundle({ cwd = process.cwd(), outDir, requestId = null, runGit = git } = {}) {
+  let root;
+  try {
+    root = await runBundleGit(runGit, cwd, "rev-parse", "--show-toplevel");
+  } catch (error) {
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("BUNDLE_REPO_NOT_GIT", "--code-task requires a Git working tree. Use --file <path> instead.");
+  }
+  if (!root) {
+    throw new WfaError("BUNDLE_REPO_NOT_GIT", "--code-task requires a Git working tree. Use --file <path> instead.");
+  }
+  let head;
+  try {
+    head = await runBundleGit(runGit, root, "rev-parse", "HEAD");
+  } catch (error) {
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("GIT_BUNDLE_FAILED", `git bundle cannot be created: the repository has no commits yet (${error?.message || String(error)}).`);
+  }
+  const branch = await runBundleGit(runGit, root, "rev-parse", "--abbrev-ref", "HEAD").catch(() => "HEAD");
+  const refsList = await runBundleGit(runGit, root, "for-each-ref", "--format=%(objectname) %(refname)").catch(() => "");
+  const refs = refsList ? refsList.split("\n").filter(Boolean).length : 0;
+  const commits = Number.parseInt(await runBundleGit(runGit, root, "rev-list", "--count", "--all").catch(() => "0"), 10) || 0;
+  // Untracked files are not in the bundle either, but neither are they in
+  // the tracked-sources zip — only tracked modifications count as dirty
+  // here, matching what the provider would otherwise expect to see.
+  const status = await runBundleGit(runGit, root, "status", "--porcelain", "--untracked-files=no").catch(() => "");
+  const dirty = status.trim().length > 0;
+  const directory = outDir ?? path.join(process.cwd(), ".wfa");
+  await mkdir(directory, { recursive: true });
+  // The name is a function of the packed refs + request id, so a replay
+  // with the same request id reuses one path (like the zip's content hash)
+  // while a new commit or ref movement mints a new file.
+  const slug = (path.basename(root).replace(/[^A-Za-z0-9._-]/g, "_") || "repo").slice(0, 4);
+  const file = path.join(directory, `${slug}-${sha256(`${head}:${sha256(refsList)}:${requestId ?? uuid()}`).slice(0, 15)}.bundle`);
+  try {
+    await runBundleGit(runGit, root, "bundle", "create", file, "--all");
+  } catch (error) {
+    await rm(file, { force: true }).catch(() => {});
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("GIT_BUNDLE_FAILED", `git bundle create failed: ${error?.message || String(error)}`);
+  }
+  try {
+    await runBundleGit(runGit, root, "bundle", "verify", file);
+  } catch (error) {
+    await rm(file, { force: true }).catch(() => {});
+    if (error instanceof WfaError) throw error;
+    throw new WfaError("GIT_BUNDLE_FAILED", `git bundle verify failed for ${path.basename(file)}: ${error?.message || String(error)}`);
+  }
+  const info = await lstat(file).catch(() => null);
+  const bundleBytes = info?.size ?? 0;
+  if (bundleBytes > MAX_ARCHIVE_BYTES) {
+    await rm(file, { force: true }).catch(() => {});
+    throw new WfaError("BUNDLE_REPO_TOO_LARGE", `--code-task git bundle is ${(bundleBytes / 1024 / 1024).toFixed(1)} MiB, over the 50 MiB attachment limit. Use --code-task-format zip instead.`);
+  }
+  await pruneArchives(directory, 5);
+  const warnings = dirty
+    ? [`The working tree has uncommitted changes; they are NOT in the git bundle, which holds the committed history at ${head.slice(0, 12)} only.`]
+    : [];
+  return {
+    file,
+    head,
+    branch,
+    dirty,
+    warnings,
+    stats: { refs, commits, bundleBytes, head: head.slice(0, 12), branch },
+  };
+}
+
+// F8 — probe whether the attached-archive fallback transport is available,
+// without building the zip. A fallback retry must know this before it
+// decides: archiving a non-Git directory, or one with no eligible tracked
+// files, cannot carry the sources.
+export async function probeArchiveFallback({ cwd = process.cwd(), excludes = [] } = {}) {
+  try {
+    const { root, selected, skipped } = await collectTrackedSources({ cwd, excludes });
+    if (!selected.length) {
+      return { available: false, transport: "zip", root, files: 0,
+        reason: "No eligible tracked files to archive." };
+    }
+    return { available: true, transport: "zip", root, files: selected.length,
+      skipped: skipped.length, reason: null };
+  } catch (error) {
+    if (error instanceof WfaError) {
+      return { available: false, transport: "zip", files: 0, reason: error.message };
+    }
+    throw error;
+  }
 }
 
 export function repositoryArchiveBlock(archive, repository) {

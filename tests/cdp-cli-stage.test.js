@@ -174,7 +174,8 @@ test("runCdpCommand ask: staging failure falls back to full text with a warning"
     const parsed = JSON.parse(stdout.output);
     assert.equal(parsed.text, fileText, "staging failure must not lose the answer");
     assert.equal(parsed.staged, undefined);
-    assert.match(stderr.output, /stage skipped: INCOMPLETE_FILE_BLOCK/);
+    assert.equal(parsed.stageError, "INCOMPLETE_FILE_BLOCK");
+    assert.equal(stderr.output, "", "JSON output must not be polluted by a staging warning");
   } finally {
     await rm(home, { recursive: true, force: true });
   }

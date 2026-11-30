@@ -2,7 +2,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { getPaths } from "./paths.js";
-import { readJson, sleep, writeJsonAtomic } from "./util.js";
+import { readJson, retryTransientFs, sleep, writeJsonAtomic } from "./util.js";
 import { WfaError } from "./errors.js";
 
 const EMPTY_TASKS = { version: 1, tasks: {}, requestIndex: {} };
@@ -30,8 +30,14 @@ const RELEASE_GRACE_MS = 1500;
 let warnedSlowStore = false;
 
 async function lockOwner(lockPath) {
-  try { return JSON.parse(await readFile(lockPath, "utf8")); }
-  catch { return null; }
+  let raw;
+  try { raw = await retryTransientFs(() => readFile(lockPath, "utf8")); }
+  catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  try { return JSON.parse(raw); }
+  catch { return null; } // Empty/partial owner during atomic claim publication; mtime keeps it non-stale.
 }
 
 function pidAlive(pid) {
@@ -88,7 +94,7 @@ function lockUnwritable(lockPath, error) {
 
 async function ensureDirectory(directory) {
   try {
-    await mkdir(directory, { recursive: true });
+    await retryTransientFs(() => mkdir(directory, { recursive: true }));
   } catch (error) {
     // Windows surfaces a transient EPERM from mkdir(recursive) when another
     // process is creating the same directory or a filter driver is watching it.
@@ -134,15 +140,18 @@ export class Store {
 
     while (!handle) {
       try {
-        handle = await open(this.paths.lock, "wx", 0o600);
+        handle = await retryTransientFs(() => open(this.paths.lock, "wx", 0o600));
         try {
-          await handle.writeFile(JSON.stringify({
-            pid: process.pid, host: os.hostname(), createdAt: Date.now(), token,
-          }));
+          await retryTransientFs(async () => {
+            await handle.truncate(0);
+            await handle.writeFile(JSON.stringify({
+              pid: process.pid, host: os.hostname(), createdAt: Date.now(), token,
+            }));
+          });
         } catch (error) {
           await handle.close().catch(() => {});
           handle = null;
-          await unlink(this.paths.lock).catch(() => {});
+          await retryTransientFs(() => unlink(this.paths.lock)).catch(() => {});
           throw error;
         }
       } catch (error) {
@@ -150,7 +159,7 @@ export class Store {
         lastError = error;
         // Windows can return EPERM for an existing lock. Do not swallow an
         // unrelated permission failure when the lock path does not exist.
-        const info = await stat(this.paths.lock).catch(() => null);
+        const info = await retryTransientFs(() => stat(this.paths.lock)).catch((error) => error?.code === "ENOENT" ? null : Promise.reject(error));
         if (!info) {
           // A missing lock after a collision means the holder released it
           // between open() and stat(). That is the normal hand-off, not an
@@ -193,7 +202,7 @@ export class Store {
       await handle.close().catch(() => {});
       // Do not delete a newer owner's file if the lock was externally replaced.
       if ((await lockOwner(this.paths.lock))?.token === token) {
-        await within(unlink(this.paths.lock), RELEASE_GRACE_MS);
+        await within(retryTransientFs(() => unlink(this.paths.lock)), RELEASE_GRACE_MS);
       }
     }
   }
@@ -211,7 +220,7 @@ export class Store {
     if (!claimHandle) return false;
     try {
       const current = await lockOwner(this.paths.lock);
-      const currentInfo = await stat(this.paths.lock).catch(() => null);
+      const currentInfo = await retryTransientFs(() => stat(this.paths.lock)).catch((error) => error?.code === "ENOENT" ? null : Promise.reject(error));
       if (!currentInfo) return true;
       const localOwner = current?.host === os.hostname() && Number.isInteger(current.pid);
       if (localOwner && pidAlive(current.pid)) return false;
@@ -219,20 +228,20 @@ export class Store {
       if (!localOwner && Date.now() - currentInfo.mtimeMs <= UNKNOWN_OWNER_STALE_MS) return false;
       const stale = `${this.paths.lock}.stale-${current?.token ?? "unknown"}-${Date.now()}`;
       try {
-        await rename(this.paths.lock, stale);
+        await retryTransientFs(() => rename(this.paths.lock, stale));
       } catch {
         try {
-          await unlink(this.paths.lock);
+          await retryTransientFs(() => unlink(this.paths.lock));
         } catch {
           return false;
         }
         return true;
       }
-      await within(unlink(stale), RELEASE_GRACE_MS);
+      await within(retryTransientFs(() => unlink(stale)), RELEASE_GRACE_MS);
       return true;
     } finally {
       await claimHandle.close().catch(() => {});
-      await within(unlink(claim), RELEASE_GRACE_MS);
+      await within(retryTransientFs(() => unlink(claim)), RELEASE_GRACE_MS);
     }
   }
 
@@ -245,17 +254,17 @@ export class Store {
         // A reclaimer that died leaves the claim behind. It is only ever held
         // for milliseconds, so an old one is safe to drop -- and if it cannot
         // be dropped, reclaiming is impossible and the caller stays blocked.
-        const info = await stat(claim).catch(() => null);
+        const info = await retryTransientFs(() => stat(claim)).catch((error) => error?.code === "ENOENT" ? null : Promise.reject(error));
         if (!info) continue;
         if (Date.now() - info.mtimeMs < RECLAIM_CLAIM_STALE_MS) return null;
-        await within(unlink(claim), RELEASE_GRACE_MS);
+        await within(retryTransientFs(() => unlink(claim)), RELEASE_GRACE_MS);
       }
     }
     return null;
   }
 
   async unlock() {
-    const info = await stat(this.paths.lock).catch(() => null);
+    const info = await retryTransientFs(() => stat(this.paths.lock)).catch((error) => error?.code === "ENOENT" ? null : Promise.reject(error));
     if (!info) return { removed: false, owner: null, reason: "no lock file", path: this.paths.lock };
     const owner = await lockOwner(this.paths.lock);
     const localOwner = owner?.host === os.hostname() && Number.isInteger(owner.pid);
