@@ -21,6 +21,7 @@ import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
 import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "../engines/cdp-engine.js";
+import { checkCodeTaskPackageFreshness as defaultCheckCodeTaskPackageFreshness } from "../repository-archive.js";
 import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
 
@@ -136,6 +137,14 @@ Options:
                           fails (no git, no commits, oversize) the zip
                           is used instead and the fallback is reported,
                           never silent.
+  --code-task-allow-stale-baseline
+                          Round 49 (D14): attach the --code-task
+                          package even when it predates the local
+                          HEAD. By default a stale package is refused
+                          (CODE_TASK_STALE_BASELINE) before any turn
+                          is spent; pass this only when the old
+                          baseline is intentional. Without --code-task
+                          nothing is bundled or uploaded.
   --help, -h              Show this help message
 `);
 }
@@ -776,6 +785,19 @@ async function handleBrokerAsk(argv, deps) {
       // default applies to the default only, never to an explicit bundle).
       resolveCodeTaskFormat({ provider, geminiMode, format: options["code-task-format"] ?? null });
       archive = await prepareFn({ workspace: process.cwd(), prompt, requestId, provider, geminiMode, format: options["code-task-format"] ?? null });
+      // Round 49 (D14): same freshness gate as `wfa cdp ask` — the
+      // package is the provider's baseline, so a stale one is refused
+      // here, before the turn is created, unless the caller passes
+      // --code-task-allow-stale-baseline. Only the --code-task package
+      // is checked; a turn with no --code-task never triggers a
+      // re-bundle or an upload.
+      const checkFn = deps.checkCodeTaskPackageFreshness || defaultCheckCodeTaskPackageFreshness;
+      await checkFn({
+        packageFile: archive.archiveFile,
+        knownHead: archive.head ?? null,
+        cwd: process.cwd(),
+        allowStale: options["code-task-allow-stale-baseline"] === true,
+      });
     } catch (error) {
       if (error?.code === "BUNDLE_REPO_NOT_GIT") {
         stderr.write("wfa: INVALID_ARGUMENT: --code-task requires a Git working tree (the code is packaged as a repository archive). Use --file <path> instead.\n");

@@ -18,6 +18,7 @@ import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
 import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
+import { checkCodeTaskPackageFreshness as defaultCheckCodeTaskPackageFreshness } from "../repository-archive.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { prepareTaskSubmission as defaultPrepareTaskSubmission, completeTaskSubmission as defaultCompleteTaskSubmission, bindTaskTarget as defaultBindTaskTarget, readTaskRecord as defaultReadTaskRecord } from "../task-protocol.js";
 import { buildTrioComparison as defaultBuildTrioComparison, writeTrioComparison as defaultWriteTrioComparison } from "../trio.js";
@@ -243,6 +244,14 @@ Options:
                              fails (no git, no commits, oversize) the zip
                              is used instead and the fallback is reported,
                              never silent.
+  --code-task-allow-stale-baseline
+                             Round 49 (D14): attach the --code-task
+                             package even when it predates the local
+                             HEAD. By default a stale package is refused
+                             (CODE_TASK_STALE_BASELINE) before any turn
+                             is spent; pass this only when the old
+                             baseline is intentional. Without --code-task
+                             nothing is bundled or uploaded.
   --mode <mode>              background (default for ask, visible for login), visible, or headless
   --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
@@ -1485,6 +1494,19 @@ async function handleAsk(argv, deps, extra = {}) {
         provider,
         geminiMode,
         format: options["code-task-format"] ?? null,
+      });
+      // Round 49 (D14): the package IS the provider's baseline — a stale
+      // one makes the provider patch the old HEAD. Fail closed here,
+      // before any turn is created, unless the caller explicitly opts
+      // out with --code-task-allow-stale-baseline. This runs only on the
+      // --code-task package itself: a turn with no --code-task never
+      // triggers a re-bundle or an upload.
+      const checkFn = deps.checkCodeTaskPackageFreshness || defaultCheckCodeTaskPackageFreshness;
+      await checkFn({
+        packageFile: archive.archiveFile,
+        knownHead: archive.head ?? null,
+        cwd: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
+        allowStale: options["code-task-allow-stale-baseline"] === true,
       });
     } catch (error) {
       if (error?.code === "BUNDLE_REPO_NOT_GIT") {

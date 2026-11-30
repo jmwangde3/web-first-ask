@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify, TextDecoder } from "node:util";
 import { lstat, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { crc32, deflateRawSync } from "node:zlib";
+import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
 import { WfaError } from "./errors.js";
 import { scanSensitiveText } from "./bundle.js";
 import { sha256, uuid } from "./util.js";
@@ -440,6 +440,132 @@ export async function createGitBundle({ cwd = process.cwd(), outDir, requestId =
     warnings,
     stats: { refs, commits, bundleBytes, head: head.slice(0, 12), branch },
   };
+}
+
+// Round 49 (D14) — code-task package freshness.
+//
+// The attached package IS the provider's code baseline: ChatGPT's sandbox
+// cannot clone (no github.com resolution) and Gemini Chat cannot read
+// GitHub at all, so a GitHub URL + commit gives the provider nothing
+// usable. If the package predates the local HEAD, the provider patches
+// against the old HEAD and the patch conflicts. The check runs ONLY on a
+// package actually attached via --code-task: a follow-up turn with no
+// --code-task is pure discussion or confirmation and must NOT trigger a
+// re-bundle or an upload — the decision to attach a (fresh) package stays
+// with the caller, and no auto-attach / auto-refresh exists anywhere in
+// this path. When a HEAD cannot be determined on either side (plain
+// source zip / .txt package with no .git, or wfa run outside a git repo,
+// or no git binary), the turn proceeds exactly as before — no new
+// behaviour, no new failure. `runGit` is injectable so tests can simulate
+// a missing git binary (ENOENT) without touching the PATH.
+
+const SHA40_RE = /^[0-9a-f]{40}$/i;
+
+// Minimal ZIP reader: find one entry by name and return its raw bytes.
+// Only the plain end-of-central-directory form is supported (the writer
+// in this file never emits zip64, and neither does a small repo zip); an
+// unreadable entry is undeterminable, never an error.
+async function readZipEntry(filePath, wantedName) {
+  const data = await readFile(filePath).catch(() => null);
+  if (!data) return null;
+  let eocd = -1;
+  for (let i = data.length - 22; i >= Math.max(0, data.length - 65557); i -= 1) {
+    if (data.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd === -1) return null;
+  const count = data.readUInt16LE(eocd + 10);
+  let offset = data.readUInt32LE(eocd + 16);
+  for (let n = 0; n < count; n += 1) {
+    if (offset + 46 > data.length || data.readUInt32LE(offset) !== 0x02014b50) return null;
+    const method = data.readUInt16LE(offset + 10);
+    const compressedSize = data.readUInt32LE(offset + 20);
+    const nameLen = data.readUInt16LE(offset + 28);
+    const extraLen = data.readUInt16LE(offset + 30);
+    const commentLen = data.readUInt16LE(offset + 32);
+    const localOffset = data.readUInt32LE(offset + 42);
+    const name = data.subarray(offset + 46, offset + 46 + nameLen).toString("utf8");
+    if (name === wantedName) {
+      if (localOffset + 30 > data.length || data.readUInt32LE(localOffset) !== 0x04034b50) return null;
+      const start = localOffset + 30 + data.readUInt16LE(localOffset + 26) + data.readUInt16LE(localOffset + 28);
+      const payload = data.subarray(start, start + compressedSize);
+      if (method === 0) return Buffer.from(payload);
+      if (method === 8) {
+        try { return inflateRawSync(payload); } catch { return null; }
+      }
+      return null;
+    }
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return null;
+}
+
+async function bundleHead(filePath, runGit, cwd) {
+  const out = await runGit(cwd, "bundle", "list-heads", filePath);
+  for (const line of String(out).split("\n")) {
+    const [sha, ref] = line.trim().split(/\s+/);
+    if (ref === "HEAD" && SHA40_RE.test(sha ?? "")) return sha.toLowerCase();
+  }
+  return null;
+}
+
+async function zipGitHead(filePath) {
+  const headEntry = await readZipEntry(filePath, ".git/HEAD");
+  if (!headEntry) return null;
+  const headText = headEntry.toString("utf8").trim();
+  if (SHA40_RE.test(headText)) return headText.toLowerCase();
+  const refMatch = /^ref:\s*(\S+)$/.exec(headText);
+  if (!refMatch) return null;
+  const ref = refMatch[1];
+  const loose = await readZipEntry(filePath, `.git/${ref}`);
+  if (loose) {
+    const sha = loose.toString("utf8").trim();
+    if (SHA40_RE.test(sha)) return sha.toLowerCase();
+  }
+  const packed = await readZipEntry(filePath, ".git/packed-refs");
+  if (packed) {
+    for (const line of packed.toString("utf8").split("\n")) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const [sha, name] = line.trim().split(/\s+/);
+      if (name === ref && SHA40_RE.test(sha ?? "")) return sha.toLowerCase();
+    }
+  }
+  return null;
+}
+
+async function packageHeadFromFile(filePath, runGit, cwd) {
+  const lower = String(filePath).toLowerCase();
+  if (lower.endsWith(".bundle")) {
+    try { return await bundleHead(filePath, runGit, cwd); } catch { return null; }
+  }
+  if (lower.endsWith(".zip")) {
+    try { return await zipGitHead(filePath); } catch { return null; }
+  }
+  return null;
+}
+
+// Fail closed by default when the attached --code-task package is older
+// than the local HEAD. Returns { packageHead, localHead, stale, checked }:
+// checked is false when a HEAD could not be determined on either side and
+// the turn proceeds unchanged. The file-derived HEAD wins over knownHead
+// (what the provider will actually clone is the ground truth); knownHead
+// covers formats that carry no git ref in the file itself (the text
+// bundle). Throws CODE_TASK_STALE_BASELINE on mismatch unless allowStale.
+export async function checkCodeTaskPackageFreshness({ packageFile, knownHead = null, cwd = process.cwd(), allowStale = false, runGit = git } = {}) {
+  let packageHead = await packageHeadFromFile(packageFile, runGit, cwd);
+  if (!packageHead && typeof knownHead === "string" && SHA40_RE.test(knownHead.trim())) {
+    packageHead = knownHead.trim().toLowerCase();
+  }
+  let localHead = null;
+  try {
+    const out = await runGit(cwd, "rev-parse", "HEAD");
+    const sha = String(out).trim();
+    if (SHA40_RE.test(sha)) localHead = sha.toLowerCase();
+  } catch { localHead = null; }
+  if (!packageHead || !localHead) return { packageHead, localHead, stale: false, checked: false };
+  if (packageHead === localHead) return { packageHead, localHead, stale: false, checked: true };
+  if (allowStale) return { packageHead, localHead, stale: true, checked: true };
+  throw new WfaError("CODE_TASK_STALE_BASELINE",
+    `The attached code-task package ${path.basename(packageFile)} is at ${packageHead} but this repository is at ${localHead}. The provider would patch against a stale baseline and the patch may conflict. Attach a fresh package at ${localHead} or pass --code-task-allow-stale-baseline to proceed anyway.`);
 }
 
 // F8 — probe whether the attached-archive fallback transport is available,
