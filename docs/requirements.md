@@ -56,9 +56,13 @@
 
    *第 61 轮修正（D17，2026-12-01）：`--disable-blink-features=AutomationControlled` 已移除——固定调试端口下原生 `navigator.webdriver` 本来就是 `false`（RESONEO 2026-10 BotGuard 2×2：结果跟随原生 webdriver 值，flag 本身不构成区分；2026-12-01 Windows 真机验证：固定端口 23498、无 flag → webdriver false）。调试端口固定（默认 9222 起向上找空闲端口，冲突时换下一个固定端口，永不回落到端口 0——端口 0 本身就会让原生 webdriver 为 true）；端口 0 或非法端口启动即报错。不得以 stealth 插件、JS webdriver 补丁或改过驱动来补偿 flag 的移除。*
 
+   *第 63 轮修正（D18，2026-12-01）：Chrome 158 对显式非零调试端口不写 `DevToolsActivePort` 文件（第 62 轮真机验证：端口在监听，文件始终不出现，第 61 轮启动因此超时失败），启动不再只等这个文件——改为轮询 `http://127.0.0.1:<port>/json/version` 拿 `webSocketDebuggerUrl`（文件仍作为备用信号），探针成功后自行把该文件写一份（端口 + ws 路径），使 recovery、broker client、`findDevToolsPort` 等读文件方继续工作。固定端口设计不变，永不回落到端口 0。*
+
 2. **双模式与前台无干扰**：支持后台/无干扰模式（不得抢占前台焦点、不得干扰桌面工作或全屏游戏）与前台可见模式（便于调试或人工审阅/接管）。ChatGPT 永远是 headful-hidden（后台 = 有界面、最小化/移出屏幕、绝不抢占前台），不提供 ChatGPT headless——标准 headless 会被 Cloudflare 拦截；`--mode headless` 对 ChatGPT 自动降级为后台模式，并在结果里如实报告（`browser.modeRequested` / `modeDowngradeReason`）。Headless 只用于 Gemini。
 
-   *第 61 轮修正（D17，2026-12-01）：后台模式不再把窗口移到屏幕外。旧的 `--window-position=-2000,-2000` 本身就是一个指纹（`screenX/screenY === -2000`）；现在后台/headful 窗口以合法屏内坐标启动（x 60–140、y 40–100，带抖动），启动成功后仅在后台模式下一次性把窗口沉到底部（Windows `SetWindowPos` HWND_BOTTOM，并把焦点还给启动前的前台窗口；`Target.activateTarget` 不会把沉底窗口重新抬起，2026-12-01 Windows 真机已验证）。沉底失败只记日志、窗口保持可见继续跑，永不悄悄回落到 -2000。注意：沉底窗口的 `visibilityState` 仍为 `"hidden"`，这是预期现象，不是失败；本次修正只解决坐标指纹，不解决"隐藏标签页交互"本身。*
+   *第 61 轮修正（D17，2026-12-01）：后台模式不再把窗口移到屏幕外。旧的 `--window-position=-2000,-2000` 本身就是一个指纹（`screenX/screenY === -2000`）；现在后台/headful 窗口以合法屏内坐标启动（x 60–140、y 40–100），启动成功后仅在后台模式下一次性把窗口沉到底部（Windows `SetWindowPos` HWND_BOTTOM，并把焦点还给启动前的前台窗口；`Target.activateTarget` 不会把沉底窗口重新抬起，2026-12-01 Windows 真机已验证）。沉底失败只记日志、窗口保持可见继续跑，永不悄悄回落到 -2000。注意：沉底窗口的 `visibilityState` 仍为 `"hidden"`，这是预期现象，不是失败；本次修正只解决坐标指纹，不解决"隐藏标签页交互"本身。*
+
+   *第 63 轮修正（2026-12-01，用户决定 2026-12-01 02:44 JST）：窗口坐标一次定好、之后固定——由 profile 路径的 SHA-256 哈希确定（同一 profile、同一机器每次启动同一个坐标；不同 profile/机器坐标不同）。第 61 轮的每次启动重抖是反常的：真实用户的窗口坐标是稳定的，Chrome 会恢复上次位置，只有用户移动窗口时才变。沉底行为不变。*
 
 3. **单 Chrome、单 Profile、多标签复用**：不同 provider 共用同一个 Chrome 窗口与同一套 Profile，不同会话使用独立标签页；避免频繁开关 Chrome，确认拿到结果前不随意关闭，需要人工干预时保留窗口；人工登录与二次验证过程不得被自动跳转打断。
 

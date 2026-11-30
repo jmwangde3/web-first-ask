@@ -46,6 +46,37 @@ Fix round 59 (2026-12-01 — provider-restriction rule, F14):
 - Skill (`skills/web-first/SKILL.md`) and CLI help (`wfa cdp --help`,
   `wfa broker --help`) updated for the above.
 
+Fix round 63 (2026-12-01 — fixed-port cold start, D18; window position pick-once-keep-fixed; `pickDebugPort` test portability; F1 hotfix test):
+
+- Cold start with a fixed debug port works again: Chrome 158 does not write
+  `DevToolsActivePort` for an explicit non-zero `--remote-debugging-port`
+  (round-62 live verification: the port IS listening, the file never
+  appears), so `launchChrome` no longer waits on that file alone — it polls
+  `http://127.0.0.1:<port>/json/version` for `webSocketDebuggerUrl` as well
+  as the file, and when the probe wins it writes the file itself so recovery,
+  the broker client, and `findDevToolsPort` keep finding the browser. The
+  fixed-port design is unchanged (9222 upward, next free fixed port on
+  collision, never port 0 — port 0 itself makes native `navigator.webdriver`
+  true). The launch result carries `startupSignal` (`"cdp-probe"` |
+  `"port-file"`).
+- Window position is pick-once-keep-fixed (user decision 2026-12-01): derived
+  deterministically from the profile path's SHA-256 hash into the same
+  x 60–140 / y 40–100 range — the same profile keeps the same position on
+  every launch, different profiles/machines differ. Round 61's per-launch
+  jitter is gone (a real user's position is stable). The background-mode
+  one-time sink is unchanged.
+- `pickDebugPort` tests no longer assume 9222 is free (round-62 live: it was
+  held by WorkBuddy.exe): they use an injected `createServer` and an
+  OS-assigned bound port. `pickDebugPort` itself was correct and is unchanged.
+- The F1 hotfix test (`tests/hotfix-neon-align.test.js`) no longer launches a
+  real browser: the ask flow's post-turn one-off cleanup is mocked, so the
+  test cannot hang on the startup wait again.
+- Requirements, backlog (new D18 cold-start record), CLI help (`wfa cdp
+  --help` `--mode` line) updated in the same round. The Skill needed no
+  change (it describes no launch/window internals). No Gemini live
+  verification of any kind until the account is clearly recovered (standing
+  no-probing rule); rounds 57+59+61+63 are verified together in round 64.
+
 Fix round 61 (2026-12-01 — Gemini account-restriction incident mitigations, D17):
 
 - The AutomationControlled flag is removed; Chrome launches on a fixed debug
