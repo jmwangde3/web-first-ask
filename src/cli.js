@@ -212,7 +212,8 @@ attach/stage/upstream) have been removed. Use wfa cdp ask + native staging.
 
 Debug logging is ON by default: failed commands are recorded to the debug
 log under WFA_HOME (never prompt or response contents, only the command,
-error code and a short excerpt). Opt out with --no-debug-log (anywhere in
+error code and a short excerpt). Concurrent appends are serialized through
+the store lock, so no entry is lost. Opt out with --no-debug-log (anywhere in
 the command) or WFA_DEBUG_LOG=0.
 `);
 }

@@ -308,6 +308,23 @@ Options:
   --out <path>               Write captured answer text to a file
   --workspace <dir>          Target workspace root for staging (default: current directory)
   --help, -h                 Show this help message
+
+Errors:
+  provider_limits_page       Round 53 (D15): the provider opened a usage-limits
+                             page instead of a composer; the turn fails fast
+                             instead of waiting out --timeout. A limits page
+                             is persistent account state, not a retryable
+                             failure.
+  BROKER_LOCKED              Round 53 (D16): another broker still owns the
+                             instance lock (e.g. right after wfa broker
+                             stop); wait a few seconds and retry. It is not
+                             BROKER_TIMEOUT.
+  CODE_TASK_STALE_BASELINE   Round 49 (D14): the attached --code-task package
+                             predates the local HEAD; see
+                             --code-task-allow-stale-baseline.
+  Debug log                  Failures are recorded to the default-ON debug
+                             log under WFA_HOME (see wfa --help; opt out
+                             with --no-debug-log or WFA_DEBUG_LOG=0).
 `);
 }
 

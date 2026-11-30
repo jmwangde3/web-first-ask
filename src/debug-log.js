@@ -22,6 +22,15 @@ export const DEBUG_LOG_EXCERPT_MAX_CHARS = 500;
 export const DEBUG_LOG_STEP_MAX_CHARS = 2000;
 export const DEBUG_LOG_FILE = "debug.log";
 
+// Guard for concurrent appends (round 55, F11): the read-modify-write
+// cycle is serialized through the store lock (the same bakery lock the
+// broker uses, via acquireTurnLock), so concurrent `wfa` processes can
+// no longer lose each other's entries. The wait is bounded and short —
+// logging is best-effort, so a lock that cannot be acquired in time
+// drops the entry instead of delaying the command.
+export const DEBUG_LOG_LOCK_TIMEOUT_MS = 2000;
+export const DEBUG_LOG_LOCK_POLL_MS = 10;
+
 // Flags whose values are safe to keep: opaque identifiers and mode names,
 // never free-form text.
 const SAFE_VALUE_FLAGS = new Set(["provider", "providers", "mode", "gemini-mode", "task-id", "target"]);
@@ -126,20 +135,36 @@ export async function readDebugEntries({ home = getHomeDir() } = {}) {
   return entries;
 }
 
-// Best-effort append with oldest-first pruning. Returns false when logging
-// is disabled or the write failed; never throws.
-export async function appendDebugEntry(entry, { home = getHomeDir(), disabled = false, env = process.env } = {}) {
+// Best-effort append with oldest-first pruning, serialized through the
+// store lock (round 55, F11). Returns false when logging is disabled, the
+// lock cannot be acquired in time, or the write failed; never throws.
+export async function appendDebugEntry(entry, { home = getHomeDir(), disabled = false, env = process.env, acquireLock = null } = {}) {
   if (disabled || isDebugLogDisabled({ env })) return false;
   const file = debugLogPath(home);
   const tmp = `${file}.tmp-${process.pid}`;
+  let guard = null;
   try {
     await mkdir(path.dirname(file), { recursive: true });
+    // Reuse the existing crash-recoverable bakery protocol (the same lock
+    // the broker uses for turns and the instance record). Import lazily
+    // because turn-lock.js imports getBrokerPaths from broker/lifecycle.js.
+    // A named conversationId gives every debug-log writer the same lock
+    // key, so appends serialize; an anonymous key would not.
+    const acquire = acquireLock
+      ?? (await import("./broker/turn-lock.js")).acquireTurnLock;
+    guard = await acquire(home, "debug-log", {
+      conversationId: "debug.log",
+      timeoutMs: DEBUG_LOG_LOCK_TIMEOUT_MS,
+      pollIntervalMs: DEBUG_LOG_LOCK_POLL_MS,
+    });
     const entries = pruneEntries([...await readDebugEntries({ home }), entry]);
     await writeFile(tmp, serializeEntries(entries), "utf8");
     await rename(tmp, file);
     return true;
   } catch {
     return false;
+  } finally {
+    await guard?.release().catch(() => {});
   }
 }
 
