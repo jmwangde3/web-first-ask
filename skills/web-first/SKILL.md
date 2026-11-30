@@ -1,13 +1,24 @@
 # Web-First Ask (WFA)
 
-Use WFA when the user explicitly names it or delegates a question or task to ChatGPT or Gemini through the browser. When the user names wfa, the local agent must not answer the delegated question itself or second-guess the provider.
+Use WFA when the user explicitly names it or delegates a question or task to ChatGPT, Gemini, or Claude through the browser. When the user names wfa, the local agent must not answer the delegated question itself or second-guess the provider.
 
 ## Commands
 
-- `wfa send --provider <chatgpt|gemini> --prompt "<prompt>" --json` — submit once, return a task handle (`id`, `requestId`, `state`, `poll`) without waiting.
+- `wfa send --provider <chatgpt|gemini|claude> --prompt "<prompt>" --json` — submit once, return a task handle (`id`, `requestId`, `state`, `poll`) without waiting.
 - `wfa read --task-id <id> --wait <seconds> --json` — poll the same task; repeat only while the state says to continue.
 - `wfa read --url <conversation-url> --wait <seconds> --json` — read an existing conversation without sending anything.
-- `wfa cdp ask --provider <chatgpt|gemini> --prompt "<prompt>"` — submit and wait for the blocking result.
+- `wfa cdp ask --provider <chatgpt|gemini|claude> --prompt "<prompt>"` — submit and wait for the blocking result.
+
+## Code tasks
+
+- To have the provider change code, use `--code-task`: wfa packages the working tree fresh at the local HEAD every time. Never send a bare GitHub URL + commit instead — ChatGPT cannot clone and Gemini Chat cannot read GitHub, so the provider would patch against a stale baseline.
+- A package older than the local HEAD is refused before any turn is spent (`CODE_TASK_STALE_BASELINE`, naming both HEADs). Pass `--code-task-allow-stale-baseline` only when the old baseline is intentional.
+- With no `--code-task`, nothing is bundled or uploaded. A follow-up that is only discussion or confirmation must not attach a package.
+
+## Failure reasons
+
+- `provider_limits_page`: the provider showed a usage-limits page instead of a composer; wfa fails fast. Do not resend — it is persistent account state, not a transient failure.
+- `BROKER_LOCKED`: another broker still owns the instance lock (e.g. just after `wfa broker stop`); wait a few seconds and retry. It is not `BROKER_TIMEOUT`.
 
 ## States
 
@@ -28,6 +39,6 @@ A `--wait` timeout only ends the current observation window. It never means the 
 - Only `completed` is a final answer. Never treat partial, `stalled`, or `unconfirmed` text as complete.
 - Preserve the provider's answer faithfully. Separate any requested independent analysis from the provider's original answer.
 - Never write provider-generated code into the repository yourself.
-- If `wfa` itself fails or misbehaves, only record how to reproduce it (`wfa debug repro --task-id <id> --step "..."`). Never modify or fix `wfa` itself.
+- If `wfa` itself fails or misbehaves, only record how to reproduce it (`wfa debug repro --task-id <id> --step "..."`). Never modify or fix `wfa` itself. Failures are also recorded automatically in the default-ON debug log (`<WFA_HOME>/debug.log`; opt out with `--no-debug-log` or `WFA_DEBUG_LOG=0`); concurrent appends are serialized through the store lock, so no entry is lost.
 
 Full command reference: `README.md`; `wfa cdp --help`.

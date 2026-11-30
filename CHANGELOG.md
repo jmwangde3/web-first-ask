@@ -8,6 +8,24 @@ verification in the backlog, with the manual command to run on Windows.
 `npm test`: 709 tests, 707 pass, 1 fail (pre-existing Linux-only
 `cdp-stage.test.js:107`), 1 skipped. Zero runtime dependencies, unchanged.
 
+Fix rounds 49–55 (2026-11-30–2026-12-01 — code-task freshness, limits-page
+fast-fail, lock-cause surfacing, debug-log locking, Skill/help sync):
+
+- D14: a `--code-task` package older than the local HEAD is refused before
+  any turn is spent (`CODE_TASK_STALE_BASELINE`, naming both HEADs);
+  `--code-task-allow-stale-baseline` explicitly allows an intentional old
+  baseline. With no `--code-task`, nothing is bundled or uploaded.
+- D14 follow-up: bundle HEAD resolution also accepts a single-ref bundle
+  with no HEAD ref (the delivery-bundle format).
+- D15: a provider usage-limits page fails fast (`provider_limits_page`)
+  instead of waiting out `--timeout`.
+- D16: a spawn-time instance-lock conflict surfaces as `BROKER_LOCKED`
+  (retry in a few seconds) instead of bare `BROKER_TIMEOUT`.
+- F11: concurrent debug-log appends are serialized through the store lock;
+  no entry is lost.
+- Skill (`skills/web-first/SKILL.md`) and CLI help (`wfa --help`,
+  `wfa cdp --help`, `wfa broker --help`) updated for the above.
+
 Fix round (branch acceptance REPORT-7b9e1ceb.md, 2026-11-26 — all code-done,
 awaiting Windows re-verification):
 
