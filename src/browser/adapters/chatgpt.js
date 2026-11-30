@@ -1,3 +1,5 @@
+import { isImageAttachment } from "../../attachments.js";
+
 export const id = "chatgpt";
 export const url = "https://chatgpt.com/";
 export const editorSelector = '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea#mobile-composer-prompt, [role="textbox"][contenteditable="true"]';
@@ -21,11 +23,24 @@ export const turnChallengeTitlePattern = /please wait|just a moment|checking you
 // 因此 attach 前必须先执行 buildUploadJs 前置动作：点触发器，等 input
 // 变可用；仍禁用时再点菜单里的「附加文件」项兜底。
 export const fileInputSelector = 'input[type="file"][aria-label="附加文件"]';
+// Group images separately from documents. This selector is only a grouping
+// key; the active image input is resolved from the backendNodeId in Chrome's
+// Page.fileChooserOpened event, not by selecting one of the duplicate hidden
+// responsive-composer inputs by DOM order.
+export const imageFileInputSelector = 'input[type="file"][aria-label="添加照片"]';
+export function fileInputSelectorFor(filePath) {
+  return isImageAttachment(filePath) ? imageFileInputSelector : fileInputSelector;
+}
 // 附件触发器（R19 item 1）：中文 aria-label「添加文件等内容」由第 18 轮
 // 真机 DOM 探针确认；英文 "Add files" 未在真机核实，仅作候选——若错了，
 // 找不到触发器时回退到静态 input（trigger_not_found），不破坏其他 UI 形态。
 export const uploadTriggerSelector = 'button[aria-label="添加文件等内容"], button[aria-label="Add files"]';
-export function buildUploadJs() {
+export function buildUploadJs(filePaths = []) {
+  // ChatGPT image uploads must be initiated through a trusted click and the
+  // intercepted native file chooser. A hidden image input being enabled is
+  // not proof that React has activated the corresponding upload path.
+  if (filePaths.some(isImageAttachment)) return null;
+  const selector = fileInputSelector;
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -44,7 +59,7 @@ export function buildUploadJs() {
     return null;
   };
   const describeInput = () => {
-    const input = document.querySelector(${JSON.stringify(fileInputSelector)});
+    const input = document.querySelector(${JSON.stringify(selector)});
     const all = [...document.querySelectorAll('input[type="file"]')];
     if (!input) return { input: null, totalFileInputs: all.length };
     let rect = null;
@@ -65,7 +80,7 @@ export function buildUploadJs() {
     };
   };
   const inputEnabled = () => {
-    const input = document.querySelector(${JSON.stringify(fileInputSelector)});
+    const input = document.querySelector(${JSON.stringify(selector)});
     return input && input.disabled === false ? input : null;
   };
   const trigger = await waitFor(() => {

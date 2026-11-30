@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
@@ -80,6 +80,35 @@ test("cdp ask routes through ensureBroker -> createTurn -> waitForTurn with real
   assert.equal(parsed.status, "completed");
   assert.equal(parsed.text, "brokered answer");
   assert.equal(parsed.conversationId, "conv-alpha");
+});
+
+test("D3 r3: cdp ask --file forwards an image classified into expanded.images", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-cdp-image-"));
+  t.after(async () => { await rm(home, { recursive: true, force: true }); });
+  const image = path.join(home, "probe.png");
+  await writeFile(image, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  let captured = null;
+  const stdout = createMockStream();
+  const res = await runCdpCommand(
+    ["ask", "--provider", "chatgpt", "--prompt", "inspect image", "--file", image, "--json"],
+    {
+      home,
+      stdout,
+      stderr: createMockStream(),
+      ensureBroker: async () => ({ instanceId: "mock", pid: 1, port: 5050, host: "127.0.0.1", token: "token" }),
+      createTurn: async (_record, payload) => {
+        captured = payload;
+        return { status: 202, json: { id: "image-turn" } };
+      },
+      waitForTurn: async () => ({
+        id: "image-turn", state: "completed", provider: "chatgpt", text: "image received",
+        reason: "completed", evidence: null, sendCommittedAt: null,
+        startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+      }),
+    },
+  );
+  assert.equal(res.code, 0);
+  assert.deepEqual(captured.files, [image]);
 });
 
 test("cdp ask with existing orphan returns 409 previously_submitted_uncertain without running and enforces requestId idempotency/conflict", async (t) => {
@@ -184,4 +213,91 @@ test("cdp ask allows same-provider parallel execution for different conversation
   assert.equal(r1.code, 0);
   assert.equal(r2.code, 0);
   assert.equal(maxObservedActive, 2, "two distinct chatgpt conversations should run in parallel");
+});
+
+test("cdp ask requires a fresh --code-task per code-changing turn and never auto-packages named follow-ups", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-cdp-code-task-freshness-"));
+  t.after(async () => { await rm(home, { recursive: true, force: true }); });
+
+  const heads = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"];
+  const prepared = [];
+  const payloads = [];
+  let turnNumber = 0;
+  const prepareCodeTask = async () => {
+    const head = heads[prepared.length];
+    const archiveFile = path.join(home, `snapshot-${prepared.length + 1}.txt`);
+    prepared.push({ head, archiveFile });
+    return {
+      archiveFile,
+      archiveName: path.basename(archiveFile),
+      format: "text",
+      head,
+      branch: "main",
+      dirty: false,
+      stats: { files: 3, textBytes: 120 },
+    };
+  };
+
+  const invoke = async ({ codeTask = false, prompt }) => {
+    const stdout = createMockStream();
+    const stderr = createMockStream();
+    const args = [
+      "ask", "--provider", "chatgpt", "--prompt", prompt,
+      "--conversation-id", "same-code-thread", "--no-stage",
+    ];
+    if (codeTask) args.push("--code-task");
+    const result = await runCdpCommand(args, {
+      home,
+      stdout,
+      stderr,
+      ensureBroker: async () => ({ host: "127.0.0.1", port: 5050, token: "test-token" }),
+      createTurn: async (_record, payload) => {
+        payloads.push(payload);
+        turnNumber += 1;
+        return {
+          status: 202,
+          json: { id: `cdp-code-task-${turnNumber}`, state: "accepted", sendCommittedAt: 1700000000000 + turnNumber },
+        };
+      },
+      waitForTurn: async ({ turnId }) => ({
+        id: turnId,
+        provider: "chatgpt",
+        conversationId: "same-code-thread",
+        state: "completed",
+        text: "ok",
+        sendCommittedAt: 1700000000000 + turnNumber,
+      }),
+      maybeRepoFallback: async () => ({ attempted: false, detected: false }),
+      prepareCodeTask,
+      buildCodeTaskInstructions: ({ head }) => `snapshot-head=${head}`,
+      codeTaskVerification: () => "local-agent-verification",
+    });
+    return { result, stdout, stderr };
+  };
+
+  const first = await invoke({ codeTask: true, prompt: "Implement the first code change" });
+  assert.equal(first.result.code, 0);
+  assert.doesNotMatch(first.stderr.output, /code-task reminder/);
+
+  const discussion = await invoke({ prompt: "Clarify the previous explanation; do not change code" });
+  assert.equal(discussion.result.code, 0);
+  assert.match(discussion.stderr.output, /no repository snapshot is attached to this turn/);
+  assert.match(discussion.stderr.output, /after local HEAD changes/);
+
+  const incremental = await invoke({ codeTask: true, prompt: "Apply the incremental repair after the local commit" });
+  assert.equal(incremental.result.code, 0);
+  assert.doesNotMatch(incremental.stderr.output, /code-task reminder/);
+
+  assert.equal(prepared.length, 2, "only the two explicit code-task invocations package the repository");
+  assert.notEqual(prepared[0].head, prepared[1].head, "the incremental repair receives a fresh snapshot for the new HEAD");
+  assert.equal(payloads.length, 3);
+  assert.deepEqual(payloads.map((payload) => payload.conversationId), [
+    "same-code-thread", "same-code-thread", "same-code-thread",
+  ]);
+  assert.deepEqual(payloads[0].files, [prepared[0].archiveFile]);
+  assert.equal(payloads[1].files, undefined, "pure discussion does not trigger an implicit upload");
+  assert.deepEqual(payloads[2].files, [prepared[1].archiveFile]);
+  assert.match(payloads[0].prompt, /snapshot-head=aaaaaaaaaaaa/);
+  assert.doesNotMatch(payloads[1].prompt, /snapshot-head=/);
+  assert.match(payloads[2].prompt, /snapshot-head=bbbbbbbbbbbb/);
 });

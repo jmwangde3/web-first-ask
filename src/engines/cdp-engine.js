@@ -105,6 +105,11 @@ export function resolveGeminiMode(provider, value) {
 // .bundle and .zip at attach, 2/2 each, while .txt attaches fine in D3),
 // Gemini Task keeps the live-verified git bundle, and Gemini Chat and
 // Claude keep the tracked-sources zip they can read.
+export function buildCodeTaskReminder({ command = "wfa", conversationId = null, enabled = false, json = false } = {}) {
+  if (conversationId === null || conversationId === undefined || enabled || json) return null;
+  return `[${command}] code-task reminder: no repository snapshot is attached to this turn. If this turn requests code changes—including a follow-up in the same --conversation-id after local HEAD changes—pass --code-task. WFA will not package or upload the repository automatically.\n`;
+}
+
 export function resolveCodeTaskFormat({ provider, geminiMode = "task", format = null } = {}) {
   if (format !== undefined && format !== null && String(format).trim() !== "") {
     const normalized = String(format).trim().toLowerCase();
@@ -247,19 +252,21 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
     String(archiveName).toLowerCase().endsWith(".txt");
   const isBundle = String(format ?? "").toLowerCase() === "bundle" ||
     String(archiveName).toLowerCase().endsWith(".bundle");
-  const zipLine = `The attached file ${archiveName} is a zip of this repository's tracked sources (paths inside are repository-relative). Extract it and read the files you need from there. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the archive, name that exact path instead of guessing what it contains.`;
   const refText = [
     branch && branch !== "HEAD" ? `branch ${branch}` : null,
     head ? `commit ${String(head).slice(0, 12)}` : null,
   ].filter(Boolean).join(" at ");
+  const zipLine = `The attached file ${archiveName} is a zip of this repository's tracked sources${refText ? ` (${refText})` : ""} (paths inside are repository-relative). Extract it and read the files you need from there. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the archive, name that exact path instead of guessing what it contains.`;
   const bundleLine = `The attached file ${archiveName} is a git bundle of this repository${refText ? ` (${refText})` : ""}. Create a clone from it with \`git clone ${archiveName} repo\` and read the files you need from the clone. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the clone, name that exact path instead of guessing what it contains.${dirty ? ` Note: the working tree had uncommitted changes when the bundle was created, so they are NOT in the bundle — the clone reflects the committed state${head ? ` at ${String(head).slice(0, 12)}` : ""} only.` : ""}`;
   const textLine = `The attached file ${archiveName} is a single text file concatenating this repository's tracked sources${refText ? ` (${refText})` : ""}. Each file starts with a header line of the form "===== <path> ====="; split the file on those header lines to recover the individual files (write them out under their paths) and read the ones you need from there. There is no repository to clone and nothing to unzip. Do not wait for pasted files and do not try to fetch the repository over the network. If a path you need is missing from the text file, name that exact path instead of guessing what it contains.${dirty ? ` Note: the working tree had uncommitted changes when the text file was created, so the recovered files may differ from the committed state${head ? ` at ${String(head).slice(0, 12)}` : ""}.` : ""}`;
   const archiveLine = isBundle ? bundleLine : isText ? textLine : zipLine;
+  const freshnessLine = "Snapshot authority: this attachment was packaged for this exact turn and supersedes any repository bundle, source files, commit IDs or GitHub URLs supplied in earlier turns of this conversation. Use this attachment as the authoritative source for the requested code changes; do not continue from an earlier snapshot. If the archive warning says uncommitted changes were excluded, treat those changes as absent from this snapshot.";
   const sourceNoun = isBundle ? "the cloned sources" : isText ? "the sources recovered from the text file" : "the extracted sources";
   if (normalizedProvider === "chatgpt") {
     return [
       "CODE TASK — VERIFICATION (you CAN verify):",
       archiveLine,
+      freshnessLine,
       `Implement the request in ${sourceNoun}. Before delivering, verify your change in your sandbox: run \`git apply --check\` on your patch and the full \`npm test\`, and report the exact results (including the Node/npm versions and any failures) — do not claim a green run you did not perform. Deliver complete replacement contents for every changed or new file, not a plan or a diff-only summary.`,
     ].join("\n");
   }
@@ -267,6 +274,7 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
     return [
       "CODE TASK — VERIFICATION (partial — hand over a patch):",
       archiveLine,
+      freshnessLine,
       `${isBundle ? "If cloning the bundle fails in your sandbox, report the exact error and stop — do not guess at the sources. " : ""}Implement the request in ${sourceNoun}. Your sandbox runs Node 18.20.4, which is BELOW this repository's Node >= 22.15.0 requirement, so a full \`npm test\` there may not reflect the real result: run \`git apply --check\` on your patch, attempt the test suite, and report the Node version and the exact outcome of each step (including anything you could not run). Always deliver your change as a complete unified diff (\`diff -u\`) for every changed or new file, so the local agent can apply it and run \`git apply --check\` and the full \`npm test\` locally. Do not claim a verified result the local run has not confirmed.`,
     ].join("\n");
   }
@@ -274,12 +282,14 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
     return [
       "CODE TASK — VERIFICATION (you CANNOT verify — hand over a patch):",
       archiveLine,
+      freshnessLine,
       `${isBundle ? "Your sandbox has no git, so you cannot clone this bundle — say so plainly instead of guessing at the sources. " : ""}Implement the request in ${sourceNoun}. Your sandbox has no git, node, npm or patch and cannot run \`npm test\` — do NOT claim to have run any check or test. Deliver your change as a complete unified diff (\`diff -u\`) for every changed or new file. The local agent will apply your patch and run \`git apply --check\` and the full \`npm test\` locally; say plainly what you could not verify so the local run can check it.`,
     ].join("\n");
   }
   return [
     "CODE TASK — VERIFICATION (unverified sandbox — hand over a patch):",
     archiveLine,
+    freshnessLine,
     `${isBundle ? "This workflow has no verified record of your sandbox cloning a git bundle — if you cannot clone it, say so plainly instead of guessing at the sources. " : ""}Implement the request in ${sourceNoun}. This workflow has no verified record of your sandbox running \`git apply --check\` or \`npm test\`, so do NOT claim to have run them. Deliver your change as a complete unified diff (\`diff -u\`) for every changed or new file. The local agent will apply your patch and run \`git apply --check\` and the full \`npm test\` locally; say plainly what you could not verify so the local run can check it.`,
   ].join("\n");
 }
@@ -679,6 +689,7 @@ export async function runCdpTurn({
   // called exactly once per turn (see below); nothing else re-submits.
   let submitMethod = null;
   let typeRes = null;
+  let attachmentUpload = null;
   let turnLock = null;
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
   // unless provider is gemini and a mode was selected or observed).
@@ -724,14 +735,25 @@ export async function runCdpTurn({
         })
       : null;
     const evidence = result.evidence;
+    const addGeminiModeEvidence = Boolean(
+      evidence && typeof evidence === "object" && evidenceGeminiMode && evidence.geminiMode == null
+    );
+    const addAttachmentUploadEvidence = Boolean(
+      evidence && typeof evidence === "object" && attachmentUpload && evidence.attachmentUpload == null
+    );
     return {
       ...result,
       ...(result.geminiMode == null
         ? { geminiMode: geminiModeResult?.mode ?? resolvedGeminiMode }
         : {}),
-      ...(evidence && typeof evidence === "object" &&
-          evidenceGeminiMode && evidence.geminiMode == null
-        ? { evidence: { ...evidence, geminiMode: evidenceGeminiMode } }
+      ...(addGeminiModeEvidence || addAttachmentUploadEvidence
+        ? {
+            evidence: {
+              ...evidence,
+              ...(addGeminiModeEvidence ? { geminiMode: evidenceGeminiMode } : {}),
+              ...(addAttachmentUploadEvidence ? { attachmentUpload } : {}),
+            },
+          }
         : {}),
       ...(targetId ? { targetId } : {}),
       ...(result.conversationUrl || conversationUrl
@@ -1055,7 +1077,8 @@ export async function runCdpTurn({
       if (Array.isArray(files) && files.length > 0) {
         const attachFn = driver.attachFiles || defaultDriver.attachFiles;
         try {
-          await attachFn(cdp, sessionId, adapter, files, { signal, sleep: sleepFn });
+          const attachResult = await attachFn(cdp, sessionId, adapter, files, { signal, sleep: sleepFn });
+          attachmentUpload = attachResult?.uploadEvidence ?? null;
           // 多附件批量操作后注入 4-6s 批量节奏（三方裁决 2026-11-24），再进入输入。
           await (deps.pace || defaultPace)("batch", {
             sleep: sleepFn, signal,

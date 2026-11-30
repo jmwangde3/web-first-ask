@@ -1,5 +1,6 @@
 
 import { WfaError } from "../errors.js";
+import { isImageAttachment } from "../attachments.js";
 import { createAliveStallPolicy, DEFAULT_CONTINUED_WAIT_BUDGET_MS } from "../stall-alive.js";
 import {
   createDensityLimiter,
@@ -948,8 +949,8 @@ export function buildFileInputDescribeJs(selector) {
 })()`;
 }
 
-export async function describeFileInputs(cdp, sessionId, adapter) {
-  const selector = adapter?.fileInputSelector || 'input[type="file"]';
+export async function describeFileInputs(cdp, sessionId, adapter, selectorOverride = null) {
+  const selector = selectorOverride || adapter?.fileInputSelector || 'input[type="file"]';
   try {
     const res = await cdp.send("Runtime.evaluate", {
       expression: buildFileInputDescribeJs(selector),
@@ -1088,6 +1089,260 @@ async function resolveFileInputNode(cdp, sessionId, selector) {
   return { fileNodeId, backendNodeId };
 }
 
+function createCdpEventWaiter(cdp, method, sessionId, timeoutMs) {
+  const ws = cdp?.ws;
+  if (!ws) {
+    throw new WfaError("ATTACH_UPLOAD_FAILED", "CDP event stream is unavailable for ChatGPT photo upload");
+  }
+  let settled = false;
+  let eventValue = null;
+  let timer = null;
+  let unsubscribe = () => {};
+  let resolvePromise;
+  const promise = new Promise((resolve) => { resolvePromise = resolve; });
+  const finish = (value) => {
+    if (settled) return;
+    settled = true;
+    eventValue = value;
+    if (timer) clearTimeout(timer);
+    unsubscribe();
+    resolvePromise(value);
+  };
+  const onMessage = (event) => {
+    const raw = event && typeof event === "object" && "data" in event ? event.data : event;
+    let message;
+    try {
+      const text = typeof raw === "string" ? raw : raw?.toString?.();
+      if (!text) return;
+      message = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (message?.method !== method || message?.sessionId !== sessionId) return;
+    finish(message.params || {});
+  };
+  if (typeof ws.addEventListener === "function") {
+    ws.addEventListener("message", onMessage);
+    unsubscribe = () => ws.removeEventListener?.("message", onMessage);
+  } else if (typeof ws.on === "function") {
+    ws.on("message", onMessage);
+    unsubscribe = () => {
+      if (typeof ws.off === "function") ws.off("message", onMessage);
+      else ws.removeListener?.("message", onMessage);
+    };
+  } else {
+    throw new WfaError("ATTACH_UPLOAD_FAILED", "CDP WebSocket cannot subscribe to Page.fileChooserOpened");
+  }
+  timer = setTimeout(() => finish(null), timeoutMs);
+  return {
+    promise,
+    cancel: () => finish(null),
+    get settled() { return settled; },
+    get value() { return eventValue; },
+  };
+}
+
+async function evaluateValue(cdp, sessionId, expression) {
+  const result = await evaluatePage(cdp, sessionId, {
+    expression,
+    returnByValue: true,
+  });
+  if (!result || result.exceptionDetails || !result.result || !("value" in result.result)) return null;
+  return result.result.value;
+}
+
+function buildVisibleRectProbeJs(selector, marker) {
+  return `(() => {
+  // ${marker}
+  const selector = ${JSON.stringify(selector)};
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const matches = [...document.querySelectorAll(selector)].filter(visible);
+  const rectOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  };
+  return { count: matches.length, rect: matches.length === 1 ? rectOf(matches[0]) : null };
+})()`;
+}
+
+export function buildChatgptPhotoMenuProbeJs() {
+  return `(() => {
+  // __wfaChatgptPhotoMenuProbe__
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const accepted = new Set([
+    "添加照片", "上传照片", "选择照片", "照片", "添加照片和文件", "添加照片与文件",
+    "add photo", "add photos", "upload photo", "upload photos", "choose photo", "choose photos",
+    "add photos & files", "add photos and files"
+  ]);
+  const labelOf = (el) => [el.innerText, el.textContent, el.getAttribute("aria-label"), el.getAttribute("title")]
+    .map((value) => String(value || "").replace(/\\s+/g, " ").trim())
+    .find(Boolean) || "";
+  const nodes = [...document.querySelectorAll('button, [role="menuitem"], [role="button"]')].filter(visible);
+  const matchesAcceptedLabel = (label) => {
+    const normalized = String(label || "").replace(/\\s+/g, " ").trim().toLowerCase();
+    return [...accepted].some((candidate) =>
+      normalized === candidate || normalized.startsWith(candidate + " ")
+    );
+  };
+  const matches = nodes.map((el) => ({ label: labelOf(el), rect: (() => {
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  })() })).filter((item) => matchesAcceptedLabel(item.label));
+  return {
+    matchCount: matches.length,
+    match: matches.length === 1 ? matches[0] : null,
+    visibleLabels: nodes.slice(0, 20).map(labelOf).filter(Boolean),
+  };
+})()`;
+}
+
+async function prepareChatgptImageFileInput(cdp, sessionId, adapter, filePaths, {
+  signal,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  random = Math.random,
+  chooserTimeoutMs = 5000,
+  menuWaitMs = 1500,
+  menuPollIntervalMs = 100,
+} = {}) {
+  let waiter = null;
+  let interceptEnabled = false;
+  let primaryError = null;
+  let result = null;
+  const diagnostics = { trigger: null, menu: null, chooser: null, setFiles: false };
+  try {
+    waiter = createCdpEventWaiter(cdp, "Page.fileChooserOpened", sessionId, chooserTimeoutMs);
+    await cdp.send("Page.enable", {}, sessionId);
+    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
+    interceptEnabled = true;
+
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+
+    const triggerSelector = adapter?.uploadTriggerSelector;
+    if (typeof triggerSelector !== "string" || !triggerSelector) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger selector is missing");
+    }
+    diagnostics.trigger = await evaluateValue(
+      cdp, sessionId, buildVisibleRectProbeJs(triggerSelector, "__wfaChatgptPhotoTriggerProbe__"),
+    );
+    if (diagnostics.trigger?.count !== 1 || !diagnostics.trigger.rect) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger is missing or ambiguous");
+    }
+    const triggerPoint = randomPointInRect(diagnostics.trigger.rect, random);
+    if (!triggerPoint) throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger has no clickable geometry");
+    await dispatchTrustedClick(cdp, sessionId, triggerPoint, { random, sleep });
+
+    let chooser = await Promise.race([
+      waiter.promise,
+      sleep(Math.min(300, chooserTimeoutMs)).then(() => null),
+    ]);
+    if (!chooser) {
+      const maxMenuPolls = Math.max(1, Math.ceil(menuWaitMs / Math.max(1, menuPollIntervalMs)));
+      for (let poll = 0; poll < maxMenuPolls; poll += 1) {
+        diagnostics.menu = await evaluateValue(cdp, sessionId, buildChatgptPhotoMenuProbeJs());
+        if ((diagnostics.menu?.matchCount || 0) > 0) break;
+        if (poll + 1 < maxMenuPolls) await sleep(menuPollIntervalMs);
+      }
+
+      if (waiter.settled) chooser = waiter.value;
+      if (!chooser && diagnostics.menu?.matchCount > 1) {
+        throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo menu has multiple matching actions");
+      }
+      if (!chooser && diagnostics.menu?.matchCount === 1) {
+        const menuPoint = randomPointInRect(diagnostics.menu.match.rect, random);
+        if (!menuPoint) throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo menu action has no clickable geometry");
+        await dispatchTrustedClick(cdp, sessionId, menuPoint, { random, sleep });
+      }
+      if (!chooser) chooser = await waiter.promise;
+    }
+
+    diagnostics.chooser = chooser ? {
+      frameId: chooser.frameId ?? null,
+      mode: chooser.mode ?? null,
+      backendNodeId: chooser.backendNodeId ?? null,
+    } : null;
+    if (!chooser || !Number.isInteger(chooser.backendNodeId) || chooser.backendNodeId <= 0) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT did not open a file chooser for the photo action");
+    }
+    if (filePaths.length > 1 && chooser.mode !== "selectMultiple") {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", `ChatGPT photo chooser does not support multiple files (mode=${chooser.mode || "unknown"})`);
+    }
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+
+    await cdp.send("DOM.setFileInputFiles", {
+      files: filePaths,
+      backendNodeId: chooser.backendNodeId,
+    }, sessionId);
+    diagnostics.setFiles = true;
+    let node = null;
+    try {
+      const described = await cdp.send("DOM.describeNode", { backendNodeId: chooser.backendNodeId, depth: 0 }, sessionId);
+      node = described?.node || null;
+    } catch {}
+    result = {
+      backendNodeId: chooser.backendNodeId,
+      mode: chooser.mode ?? null,
+      frameId: chooser.frameId ?? null,
+      inputDesc: {
+        selector: "Page.fileChooserOpened.backendNodeId",
+        matchedCount: 1,
+        totalFileInputs: 1,
+        target: node ? {
+          nodeName: node.nodeName ?? null,
+          attributes: node.attributes ?? [],
+          backendNodeId: node.backendNodeId ?? chooser.backendNodeId,
+        } : { backendNodeId: chooser.backendNodeId },
+      },
+      diagnostics,
+    };
+  } catch (error) {
+    primaryError = error?.code === "CANCELLED"
+      ? error
+      : error instanceof WfaError
+        ? error
+        : new WfaError("ATTACH_UPLOAD_FAILED", `ChatGPT photo chooser failed: ${error?.message || String(error)}`, { cause: error });
+    if (primaryError.message && !primaryError.message.includes("diagnostics=")) {
+      primaryError.message += ` diagnostics=${JSON.stringify(diagnostics)}`;
+    }
+  } finally {
+    waiter?.cancel();
+    if (interceptEnabled) {
+      try {
+        await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId);
+      } catch (error) {
+        if (!primaryError) {
+          primaryError = new WfaError(
+            "ATTACH_UPLOAD_FAILED",
+            `Could not disable ChatGPT file chooser interception: ${error?.message || String(error)}`,
+            { cause: error, details: diagnostics },
+          );
+        }
+      }
+    }
+  }
+  if (primaryError) throw primaryError;
+  return result;
+}
+
 /**
  * 批次 D 新增：为 native CDP 附加文件到 Provider 界面
  * @param {object} cdp CDP 客户端连接
@@ -1096,31 +1351,37 @@ async function resolveFileInputNode(cdp, sessionId, selector) {
  * @param {string[]} filePaths 需要附加的绝对文件路径数组
  * @param {object} options
  */
-export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
-  signal,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  now = () => Date.now(),
-  attachmentVerifyTimeoutMs = 7000,
-  attachmentVerifyIntervalMs = 200,
-  // R29 — bounded extra wait for the send gate ONLY, once the chip half
-  // is already satisfied (see verifyAttachments). Total attach wait is
-  // at most attachmentVerifyTimeoutMs + attachmentSendReadyGraceMs.
-  attachmentSendReadyGraceMs = 8000,
-  // R40/item 1a — bounded wait for a matching file input to appear
-  // before the setter runs (R39 live: the probe saw 0 inputs at attach
-  // time and 4 seconds later on an ADOPT-reused tab, so the attach
-  // failed before the page had registered its inputs). Polls the
-  // describe census; a probe that fails outright does not spin.
-  attachmentInputWaitMs = 10000,
-  attachmentInputPollIntervalMs = 500,
-  // R45/item 7 — fresh-nodeId retries of the setter when it reports
-  // protocol success but no chip ever appears (chipCount=0: the setter
-  // likely hit a nodeId staled by a re-render). Bounded: at most this
-  // many re-injections after the first attempt. A protocol error from
-  // the setter itself, or a chip that renders but does not verify,
-  // never retries.
-  attachmentStaleNodeRetryAttempts = 2,
-} = {}) {
+export async function attachFiles(cdp, sessionId, adapter, filePaths = [], options = {}) {
+  const {
+    signal,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now = () => Date.now(),
+    attachmentVerifyTimeoutMs = 7000,
+    attachmentVerifyIntervalMs = 200,
+    // R29 — bounded extra wait for the send gate ONLY, once the chip half
+    // is already satisfied (see verifyAttachments). Total attach wait is
+    // at most attachmentVerifyTimeoutMs + attachmentSendReadyGraceMs.
+    attachmentSendReadyGraceMs = 8000,
+    // R40/item 1a — bounded wait for a matching file input to appear
+    // before the setter runs (R39 live: the probe saw 0 inputs at attach
+    // time and 4 seconds later on an ADOPT-reused tab, so the attach
+    // failed before the page had registered its inputs). Polls the
+    // describe census; a probe that fails outright does not spin.
+    attachmentInputWaitMs = 10000,
+    attachmentInputPollIntervalMs = 500,
+    // R45/item 7 — fresh-nodeId retries of the setter when it reports
+    // protocol success but no chip ever appears (chipCount=0: the setter
+    // likely hit a nodeId staled by a re-render). Bounded: at most this
+    // many re-injections after the first attempt. A protocol error from
+    // the setter itself, or a chip that renders but does not verify,
+    // never retries.
+    attachmentStaleNodeRetryAttempts = 2,
+    chatgptFileChooserTimeoutMs = 5000,
+    chatgptPhotoMenuWaitMs = 1500,
+    chatgptPhotoMenuPollIntervalMs = 100,
+    random = Math.random,
+    _selectorGroupsHandled = false,
+  } = options;
   if (signal?.aborted) {
     const err = new Error("Operation cancelled");
     err.code = "CANCELLED";
@@ -1140,9 +1401,80 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     }
   }
 
-  // 2. 若 adapter 需要触发前端上传前置动作（例如 Gemini 展开菜单），先执行 buildUploadJs
-  if (typeof adapter.buildUploadJs === "function") {
-    const uploadJs = adapter.buildUploadJs();
+  // D3 r3: providers expose separate document and image file inputs. Split
+  // mixed attachment sets by the adapter's grounded selector so each
+  // group is injected into the correct input and verified before submit.
+  // Keep this opt-in: Claude and test adapters without the selector hook
+  // retain the original single-input path.
+  if (!_selectorGroupsHandled && typeof adapter?.fileInputSelectorFor === "function") {
+    const groups = new Map();
+    for (const fp of absolutePaths) {
+      const selector = adapter.fileInputSelectorFor(fp) || adapter.fileInputSelector || 'input[type="file"]';
+      if (!groups.has(selector)) groups.set(selector, []);
+      groups.get(selector).push(fp);
+    }
+    if (groups.size > 1) {
+      const results = [];
+      try {
+        for (const [selector, paths] of groups) {
+          const groupedAdapter = { ...adapter, fileInputSelector: selector, fileInputSelectorFor: undefined };
+          if (adapter?.id === "gemini" && typeof adapter.buildAttachmentVerifyJs === "function") {
+            // The unique-stem DOCX fallback must consider the entire user
+            // batch, not only this selector group (e.g. foo.docx + foo.png).
+            groupedAdapter.buildAttachmentVerifyJs = (groupPaths) =>
+              adapter.buildAttachmentVerifyJs(groupPaths, absolutePaths);
+          }
+          results.push(await attachFiles(cdp, sessionId, groupedAdapter, paths, {
+            ...options,
+            _selectorGroupsHandled: true,
+          }));
+        }
+      } catch (error) {
+        // If a later group fails, no prompt will be submitted. Remove any
+        // earlier group's chips as well, so a retry starts from a clean
+        // composer rather than retaining a partially attached batch.
+        await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths).catch(() => null);
+        throw error;
+      }
+      const uploadEvidence = results.flatMap((result) => result.uploadEvidence ? [result.uploadEvidence] : []);
+      return {
+        attached: absolutePaths,
+        provider: adapter?.id || "unknown",
+        skipped: [],
+        inputWaitMs: results.reduce((sum, result) => sum + (result.inputWaitMs || 0), 0),
+        setterRetries: results.reduce((sum, result) => sum + (result.setterRetries || 0), 0),
+        ...(uploadEvidence.length ? { uploadEvidence } : {}),
+      };
+    }
+    const [selector, paths] = groups.entries().next().value;
+    adapter = { ...adapter, fileInputSelector: selector, fileInputSelectorFor: undefined };
+    absolutePaths.splice(0, absolutePaths.length, ...paths);
+  }
+
+  // ChatGPT's live page has several permanently enabled, hidden image inputs.
+  // Their enabled state does not prove that the active composer wired them to
+  // React. Resolve the exact input opened by a trusted photo action instead.
+  const useChatgptPhotoChooser = adapter?.id === "chatgpt" && absolutePaths.every(isImageAttachment);
+  let chatgptPhotoChooser = null;
+  if (useChatgptPhotoChooser) {
+    try {
+      chatgptPhotoChooser = await prepareChatgptImageFileInput(cdp, sessionId, adapter, absolutePaths, {
+        signal,
+        sleep,
+        random,
+        chooserTimeoutMs: chatgptFileChooserTimeoutMs,
+        menuWaitMs: chatgptPhotoMenuWaitMs,
+        menuPollIntervalMs: chatgptPhotoMenuPollIntervalMs,
+      });
+    } catch (error) {
+      await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths).catch(() => null);
+      throw error;
+    }
+  }
+
+  // Other provider/document paths retain their existing adapter preparation.
+  if (!useChatgptPhotoChooser && typeof adapter.buildUploadJs === "function") {
+    const uploadJs = adapter.buildUploadJs(absolutePaths);
     if (uploadJs) {
       const evalRes = await cdp.send("Runtime.evaluate", {
         expression: uploadJs,
@@ -1179,33 +1511,35 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // inputWaitMs is carried into the failure diagnostics and the
   // success return, so the next round can see whether the wait was
   // needed.
-  let inputDesc = null;
+  let inputDesc = chatgptPhotoChooser?.inputDesc ?? null;
   let inputWaitMs = 0;
-  const inputWaitStart = now();
-  const maxInputPolls = Math.max(1, Math.ceil(attachmentInputWaitMs / attachmentInputPollIntervalMs));
-  let inputPolls = 0;
-  try {
-    inputDesc = await describeFileInputs(cdp, sessionId, adapter);
-  } catch {
-    inputDesc = null;
-  }
-  while (inputDesc && inputDesc.matchedCount === 0
-    && now() - inputWaitStart < attachmentInputWaitMs
-    && inputPolls < maxInputPolls) {
-    if (signal?.aborted) {
-      const err = new Error("Operation cancelled");
-      err.code = "CANCELLED";
-      throw err;
-    }
-    await sleep(attachmentInputPollIntervalMs);
-    inputPolls += 1;
+  if (!chatgptPhotoChooser) {
+    const inputWaitStart = now();
+    const maxInputPolls = Math.max(1, Math.ceil(attachmentInputWaitMs / attachmentInputPollIntervalMs));
+    let inputPolls = 0;
     try {
-      inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+      inputDesc = await describeFileInputs(cdp, sessionId, adapter, selector);
     } catch {
       inputDesc = null;
     }
+    while (inputDesc && inputDesc.matchedCount === 0
+      && now() - inputWaitStart < attachmentInputWaitMs
+      && inputPolls < maxInputPolls) {
+      if (signal?.aborted) {
+        const err = new Error("Operation cancelled");
+        err.code = "CANCELLED";
+        throw err;
+      }
+      await sleep(attachmentInputPollIntervalMs);
+      inputPolls += 1;
+      try {
+        inputDesc = await describeFileInputs(cdp, sessionId, adapter, selector);
+      } catch {
+        inputDesc = null;
+      }
+    }
+    inputWaitMs = now() - inputWaitStart;
   }
-  inputWaitMs = now() - inputWaitStart;
 
   // R45/item 7 — the setter + verify below run inside a bounded retry
   // loop: when the setter reports protocol success but the verify
@@ -1216,9 +1550,11 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   // the latest attempt, and setterRetries records how many retries
   // actually ran (0 on the first attempt, in the success return and
   // in the failure diagnostics).
-  const maxStaleNodeRetries = Number.isInteger(attachmentStaleNodeRetryAttempts) && attachmentStaleNodeRetryAttempts >= 0
-    ? attachmentStaleNodeRetryAttempts
-    : 2;
+  const maxStaleNodeRetries = chatgptPhotoChooser ? 0 : (
+    Number.isInteger(attachmentStaleNodeRetryAttempts) && attachmentStaleNodeRetryAttempts >= 0
+      ? attachmentStaleNodeRetryAttempts
+      : 2
+  );
   let setterRetries = 0;
   let diag = null;
   let setterInputFiles = null;
@@ -1229,7 +1565,9 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     // 3. 核心机制：CDP DOM 查找与 DOM.setFileInputFiles
     // 先通过 DOM.getDocument 拿 root nodeId，再用 DOM.querySelector 查询 input 元素
     // （每次尝试都重新解析：重渲染会让上一轮的 nodeId 失效）
-    const { fileNodeId, backendNodeId } = await resolveFileInputNode(cdp, sessionId, selector);
+    const { fileNodeId, backendNodeId } = chatgptPhotoChooser
+      ? { fileNodeId: null, backendNodeId: chatgptPhotoChooser.backendNodeId }
+      : await resolveFileInputNode(cdp, sessionId, selector);
 
     // R18: describe the input(s) before the setter runs, so a failure can
     // say which node the setter targeted (tag/type/accept/visibility,
@@ -1240,7 +1578,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     // the next attempt's diagnostics describe the re-rendered page.
     if (!inputDesc) {
       try {
-        inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+        inputDesc = await describeFileInputs(cdp, sessionId, adapter, selector);
       } catch {
         inputDesc = null;
       }
@@ -1260,19 +1598,24 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
       throw err;
     }
 
-    // 选择理由：优先采用 CDP DOM.setFileInputFiles 配合 nodeId 或 backendNodeId 注入，
-    // 避免使用 Page.setInterceptFileChooserDialog（其需要真实触发用户点击并捕获原生文件选择对话框，在隐藏式 input 或不同 OS 平台下时序不可靠）。
+    // Generic provider/document uploads continue to use the resolved DOM node.
+    // ChatGPT image uploads are the deliberate exception: the live page exposes
+    // several hidden media inputs that accept a protocol setter without error
+    // but never receive files. The chooser path above installs its event listener
+    // before a trusted click and uses the exact backendNodeId reported by Chrome.
     try {
-      if (fileNodeId) {
-        await cdp.send("DOM.setFileInputFiles", {
-          files: absolutePaths,
-          nodeId: fileNodeId,
-        }, sessionId);
-      } else {
-        await cdp.send("DOM.setFileInputFiles", {
-          files: absolutePaths,
-          backendNodeId,
-        }, sessionId);
+      if (!chatgptPhotoChooser) {
+        if (fileNodeId) {
+          await cdp.send("DOM.setFileInputFiles", {
+            files: absolutePaths,
+            nodeId: fileNodeId,
+          }, sessionId);
+        } else {
+          await cdp.send("DOM.setFileInputFiles", {
+            files: absolutePaths,
+            backendNodeId,
+          }, sessionId);
+        }
       }
     } catch (err) {
       throw new WfaError(
@@ -1307,23 +1650,37 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     setterInputFiles = null;
     setterInputFound = null;
     try {
-      const inputSelector = adapter.fileInputSelector || 'input[type="file"]';
-      const readRes = await cdp.send("Runtime.evaluate", {
-        expression: `(() => { const input = document.querySelector(${JSON.stringify(inputSelector)}); return input && input.files ? [...input.files].map((f) => f.name) : null; })()`,
-        returnByValue: true,
-      }, sessionId);
-      const result = readRes?.result;
-      if (result && !result.exceptionDetails && "value" in result) {
-        const names = result.value;
-        if (Array.isArray(names)) {
-          setterInputFiles = names;
-          setterInputFound = true;
-        } else if (names === null) {
-          setterInputFound = false;
+      if (chatgptPhotoChooser) {
+        const resolved = await cdp.send("DOM.resolveNode", {
+          backendNodeId: chatgptPhotoChooser.backendNodeId,
+        }, sessionId);
+        const objectId = resolved?.object?.objectId;
+        if (objectId) {
+          const readRes = await cdp.send("Runtime.callFunctionOn", {
+            objectId,
+            functionDeclaration: "function () { return this.files ? [...this.files].map((file) => file.name) : null; }",
+            returnByValue: true,
+          }, sessionId);
+          const names = readRes?.result?.value;
+          if (Array.isArray(names)) { setterInputFiles = names; setterInputFound = true; }
+          else if (names === null) setterInputFound = false;
         }
-        // 其他非数组、非 null 的值同样不可信，setterInputFound 保持 null。
+      } else {
+        const readRes = await cdp.send("Runtime.evaluate", {
+          expression: `(() => { const input = document.querySelector(${JSON.stringify(selector)}); return input && input.files ? [...input.files].map((f) => f.name) : null; })()`,
+          returnByValue: true,
+        }, sessionId);
+        const result = readRes?.result;
+        if (result && !result.exceptionDetails && "value" in result) {
+          const names = result.value;
+          if (Array.isArray(names)) {
+            setterInputFiles = names;
+            setterInputFound = true;
+          } else if (names === null) {
+            setterInputFound = false;
+          }
+        }
       }
-      // 有 exceptionDetails 或根本没有 result 时读回不可信，setterInputFound 保持 null。
     } catch {
       setterInputFound = null;
     }
@@ -1395,7 +1752,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     if (diag && !diag.present && (diag.chipCount ?? 0) === 0 && attempt < maxStaleNodeRetries) {
       setterRetries = attempt + 1;
       try {
-        inputDesc = await describeFileInputs(cdp, sessionId, adapter);
+        inputDesc = await describeFileInputs(cdp, sessionId, adapter, selector);
       } catch {
         inputDesc = null;
       }
@@ -1415,7 +1772,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     let inputDescAfter = null;
     let pollState = null;
     try {
-      inputDescAfter = await describeFileInputs(cdp, sessionId, adapter);
+      inputDescAfter = await describeFileInputs(cdp, sessionId, adapter, selector);
     } catch {
       inputDescAfter = null;
     }
@@ -1484,6 +1841,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
           setterRetries,
           inputDesc,
           inputDescAfter,
+          chatgptPhotoChooser: chatgptPhotoChooser?.diagnostics ?? null,
           pollState,
           leftoverCleanup,
         })}`
@@ -1503,6 +1861,20 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     // R45/item 7 — how many fresh-nodeId re-injections ran (0 when
     // the first setter's chip verified).
     setterRetries,
+    ...(chatgptPhotoChooser ? {
+      uploadEvidence: {
+        method: "Page.fileChooserOpened",
+        fileNames: absolutePaths.map((fp) => String(fp).split(/[\\/]/).pop()),
+        chooser: {
+          frameId: chatgptPhotoChooser.frameId,
+          mode: chatgptPhotoChooser.mode,
+          backendNodeId: chatgptPhotoChooser.backendNodeId,
+        },
+        input: inputDesc?.target ?? null,
+        trigger: chatgptPhotoChooser.diagnostics.trigger,
+        menu: chatgptPhotoChooser.diagnostics.menu,
+      },
+    } : {}),
   };
 }
 

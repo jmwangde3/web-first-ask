@@ -1,3 +1,5 @@
+import { isImageAttachment } from "../../attachments.js";
+
 export const id = "gemini";
 export const url = "https://gemini.google.com/app";
 export const editorSelector = 'rich-textarea div[contenteditable="true"], div.ql-editor[contenteditable="true"]';
@@ -150,6 +152,7 @@ export function buildTaskModeJs(mode, options = {}) {
   };
   const isTaskPlaceholder = (text) =>
     typeof text === "string" && placeholderTexts.some((want) => text.includes(want));
+  const wantedMode = ${JSON.stringify(wanted)};
   const confirmTaskPlaceholder = async () => {
     // Waits for the placeholder to SETTLE to a target text. The
     // intermediate "Type @ for connectors, skills and more" shown right
@@ -176,11 +179,20 @@ export function buildTaskModeJs(mode, options = {}) {
   // interval until the deadline; only then report it missing.
   const controlDeadline = Date.now() + ${JSON.stringify(controlTimeoutMs)};
   let button = findButton();
+  // Gemini can hide the Chat/Task switch after the conversation has
+  // started. In an existing Task conversation the composer placeholder is
+  // the remaining positive mode signal; accept it without trying to click
+  // a control that no longer exists. Generic/Chat placeholders still fail
+  // closed below.
   while (!button && Date.now() < controlDeadline) {
     await sleep(${JSON.stringify(pollIntervalMs)});
     button = findButton();
   }
   if (!button) {
+    const placeholder = readPlaceholder();
+    if (wantedMode === "task" && isTaskPlaceholder(placeholder)) {
+      return { success: true, step: "already-placeholder", mode: "task", typedBeforeClick, placeholderVerified: true, placeholder };
+    }
     return { success: false, reason: "task_mode_control_not_found", mode: "unknown", typedBeforeClick };
   }
   const wantPressed = ${JSON.stringify(wanted)} === "task";
@@ -255,7 +267,10 @@ export function buildGeminiModeStateJs() {
   fromAttrs(document.querySelector('[contenteditable="true"]'));
   fromAttrs(document.querySelector("rich-textarea"));
   if (!button || typeof button.getAttribute !== "function") {
-    return { mode: "unknown", pressed: null, controlFound: false, placeholder };
+    const taskPlaceholder = ${JSON.stringify(taskModePlaceholderTexts)}.some((want) =>
+      typeof placeholder === "string" && placeholder.includes(want)
+    );
+    return { mode: taskPlaceholder ? "task" : "unknown", pressed: null, controlFound: false, placeholder };
   }
   const pressed = button.getAttribute("aria-pressed") === "true";
   return { mode: pressed ? "task" : "chat", pressed, controlFound: true, placeholder };
@@ -268,8 +283,17 @@ export function buildGeminiModeStateJs() {
 export const uploadTriggerSelector = 'button[aria-label="Upload & tools"], button[aria-label="上传和工具"]';
 export const uploadMenuItemSelector = '[role="menuitem"][aria-label^="Upload files"]';
 export const fileInputSelector = 'input[type="file"].hidden-file-input[accept^=".txt"]';
+// Gemini's live composer exposes a distinct media input for image/video
+// uploads. Select it explicitly; the document input above does not accept
+// image files and must not be used as a fallback for them.
+export const imageFileInputSelector = 'input[type="file"][accept*="image/"][accept*="video/"]';
+export function fileInputSelectorFor(filePath) {
+  return isImageAttachment(filePath) ? imageFileInputSelector : fileInputSelector;
+}
 
-export function buildUploadJs() {
+export function buildUploadJs(filePaths = []) {
+  const imageUpload = filePaths.some(isImageAttachment);
+  const selector = imageUpload ? imageFileInputSelector : fileInputSelector;
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -293,9 +317,22 @@ export function buildUploadJs() {
     return isVisible(el) ? el : null;
   }, 8000);
   if (!trigger) {
-    return { success: false, reason: "upload_trigger_not_found" };
+    const existing = document.querySelector(${JSON.stringify(selector)});
+    return existing
+      ? { success: true, step: "input_already_present" }
+      : { success: false, reason: "upload_trigger_not_found" };
   }
   trigger.click();
+
+  // The media input can be exposed directly by the composer trigger. Check
+  // it before selecting the document-only menu item below.
+  if (${JSON.stringify(imageUpload)}) {
+    const directInput = await waitFor(() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      return input && input.disabled !== true ? input : null;
+    }, 2500);
+    if (directInput) return { success: true, step: "trigger_input_ready" };
+  }
 
   const menuItem = await waitFor(() => {
     const direct = document.querySelector(${JSON.stringify(uploadMenuItemSelector)});
@@ -323,7 +360,7 @@ export function buildUploadJs() {
   menuItem.click();
 
   const inputReady = await waitFor(() => {
-    const input = document.querySelector(${JSON.stringify(fileInputSelector)});
+    const input = document.querySelector(${JSON.stringify(selector)});
     return Boolean(input);
   }, 6000);
   if (!inputReady) {
@@ -340,9 +377,12 @@ export function buildUploadJs() {
 // "TXT\nd3-attachment TXTd3-attachment close d3-attachment"，对应文件
 // d3-attachment.txt。旧的 `text.includes(全名)` 恒为 false（matched=[false]），
 // 附件明明已上传却被判失败。匹配规则：全名出现即中；否则去掉扩展名后的
-// stem 出现、且同一文本里另有扩展名标签（不区分大小写）才算中——
-// 否则同 stem 不同扩展名的文件（foo.md 与 foo.txt）会互相冒充。无扩展名
-// 的文件只走全名分支。长文件名另有中间省略分支（R13 item 3，见
+// stem 出现、且同一文本里另有扩展名标签（不区分大小写）才算中。D3 r3
+// adds a narrowly-scoped fallback for the live DOCX chip shape: if the chip
+// exposes only the stem, accept it only when that stem is unique in this
+// attachment batch and no conflicting known type badge is present. This keeps
+// same-stem/different-extension batches fail-closed. 无扩展名的文件只走全名
+// 分支。长文件名另有中间省略分支（R13 item 3，见
 // `nameMatches` 内注释）：chip 里的「前缀...后缀」须前后缀同时命中 stem
 // 的头尾、且扩展名标签仍在同一文本里。两处校验（上传前 chip、提交后
 // user turn）共用此段，各自以字符串内联进返回的 JS（页面内无共享作用域）。
@@ -354,6 +394,28 @@ const attachmentNameMatchJs = `
   const extOf = (b) => {
     const i = b.lastIndexOf(".");
     return i > 0 ? b.slice(i + 1) : "";
+  };
+  const knownTypeLabels = new Set(["txt", "pdf", "doc", "docx", "csv", "tsv", "xls", "xlsx", "zip", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif", "md", "json", "js", "py", "html", "xml", "ppt", "pptx", "rtf", "odt", "ods"]);
+  const typeAliases = {
+    docx: ["docx", "doc"], doc: ["doc", "docx"],
+    xlsx: ["xlsx", "xls"], xls: ["xls", "xlsx"],
+    jpg: ["jpg", "jpeg"], jpeg: ["jpeg", "jpg"],
+  };
+  const stemOnlyMatches = (t, b) => {
+    const stem = stemOf(b);
+    const ext = extOf(b).toLowerCase();
+    if (!stem || !ext) return false;
+    const stemCandidates = typeof candidateBases !== "undefined" ? candidateBases : bases;
+    const sameStem = stemCandidates.filter((candidate) => stemOf(candidate).toLowerCase() === stem.toLowerCase());
+    if (sameStem.length !== 1 || !t.toLowerCase().includes(stem.toLowerCase())) return false;
+    // Type badges are rendered as their own leading line/token. Do not
+    // scan every filename token: a legitimate stem such as "pdf-guide"
+    // must not be mistaken for a conflicting PDF badge.
+    const observedTypes = String(t).split(/[\\r\\n]+/)
+      .map((line) => /^([a-z0-9]+)(?:\\s|$)/i.exec(line.trim())?.[1]?.toLowerCase())
+      .filter((token) => token && knownTypeLabels.has(token));
+    const compatible = typeAliases[ext] || [ext];
+    return !observedTypes.some((token) => !compatible.includes(token));
   };
   // R38/item 3 — dedup suffix (live 2026-11-29, six-file turn
   // 6b0bd8f5, ChatGPT rendering; kept in sync with chatgpt.js):
@@ -372,7 +434,7 @@ const attachmentNameMatchJs = `
     const ext = extOf(b);
     if (!stem || stem === b) return false;
     if (t.includes(stem)) {
-      return !ext || t.toLowerCase().includes(ext.toLowerCase());
+      return !ext || t.toLowerCase().includes(ext.toLowerCase()) || stemOnlyMatches(t, b);
     }
     // 中间省略（R13 item 3，2026-11-27，REPORT-98994776 §3 R2）：Gemini 把长
     // 文件名在 chip 里截成「前缀...后缀」，如 d3-attachment-chat-r2.txt →
@@ -418,10 +480,12 @@ const attachmentNameMatchJs = `
 // 见 `attachmentNameMatchJs`：全名不中时退到 stem + 扩展名标签，长文件名
 // 再退到中间省略（前缀...后缀同时命中）。
 export const attachmentChipSelector = '.attachment-preview-wrapper, [class*="attachment-preview"], gem-attachment-chip, [class*="file-chip"]';
-export function buildAttachmentVerifyJs(fileNames) {
+export function buildAttachmentVerifyJs(fileNames, candidateFileNames = fileNames) {
   const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+  const candidateBases = candidateFileNames.map((fp) => String(fp).split(/[\\/]/).pop());
   return `(() => {
   const bases = ${JSON.stringify(bases)};
+  const candidateBases = ${JSON.stringify(candidateBases)};
   const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
   const chipText = (el) => {
     const parts = [

@@ -7,16 +7,14 @@
 // distribution, so this module records pause events and summarises them
 // offline instead of guessing a new timeout. See STALL_TIMEOUT_DECISION.
 //
-// Wiring (no live browser on this machine, so nothing below has run live):
-// - Call `createPauseTracker().sample()` once per poll with the values
-//   `waitForCompletion` already reads (`pendingCount`, `answerText.length`,
-//   `answerTurns`). The call site is `src/browser/driver.js`
-//   `waitForCompletion`'s poll loop; that file is owned by another workstream,
-//   so the call is NOT made here — this module only provides the tracker and
-//   the log format. `createStallWatch` (src/stall-watch.js) already forwards
-//   `stall_declared` events through its `onStallEvent` option, and
-//   `refreshTask` (src/runner-stall.js) records them on the child as
-//   `stallEvents` (bounded, last 20; counts and lengths only).
+// Runtime wiring (implemented; measurement remains opt-in):
+// - `src/engines/cdp-engine.js` creates the tracker when `deps.pauseEventsDir`
+//   or `WFA_PAUSE_EVENTS_DIR` is set, then passes it to `waitForCompletion`.
+// - `src/browser/driver.js` samples it on each completion poll and records
+//   alive/dead stall decisions. After the turn, the coordinator writes
+//   `<requestId>.jsonl` and includes a pause summary in the turn evidence.
+// - Events contain counts and character lengths only; prompt/response text
+//   is never recorded.
 // - Pause events are JSONL: one object per line, written with
 //   `appendPauseEvents` to a dedicated measurement file (default name
 //   suggested by the procedure below: `<run-dir>/pause-events.jsonl`).
@@ -25,16 +23,13 @@
 // - Summarise offline with `node scripts/summarize-pauses.mjs <file.jsonl>`.
 //
 // Measurement procedure (Windows, live logged-in Chrome required):
-//   1. Pick a long Gemini task (e.g. a multi-file code answer) and run it
-//      at least 5 times in background mode, e.g.:
-//        wfa cdp ask --provider gemini --mode background --prompt "<task>" --json
-//      with the pause tracker wired into the poll loop, writing
-//      `<run-dir>/pause-events.jsonl` per run.
-//   2. Run `node scripts/summarize-pauses.mjs <run-dir>/pause-events.jsonl`
-//      per run and across runs (concatenate the files).
-//   3. Decide: if p90 pause < 420 s and no pause ever exceeded 420 s, the
-//      420 s default stands; if any completed pause exceeded 420 s, raise the
-//      background default or add a "paused but not dead" page signal.
+//   1. Set `$env:WFA_PAUSE_EVENTS_DIR = "d5c-pauses"` before starting/restarting
+//      the broker, then run at least five long Gemini tasks in background mode:
+//        wfa cdp ask --provider gemini --mode background --prompt-file .\long-task.md --timeout 900 --json
+//   2. Run `node scripts/summarize-pauses.mjs d5c-pauses\*.jsonl` across all runs.
+//   3. Review both pause percentiles and stall decisions; an alive-continued
+//      event followed by completion is a live pause, `stall_dead` is a dead page,
+//      and continued-wait budget exhaustion requires investigation.
 //   Until those runs exist, STALL_TIMEOUT_DECISION below is PROVISIONAL.
 //   Update (2026-11-26, D5 fix): the "paused but not dead" signal now
 //   exists — src/stall-alive.js classifies the 420 s boundary as alive

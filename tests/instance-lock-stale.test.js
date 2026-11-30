@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -407,4 +408,131 @@ test("instance-lock: an unreadable owner record cannot authorize reclamation", a
     corrupted,
     "A malformed owner must not be silently overwritten"
   );
+});
+
+test("instance-lock: eight subprocesses publish one complete owner under concurrent readers", {
+  timeout: 20000,
+}, async (t) => {
+  const { home, lockPath } = await createStaleLock(t);
+  const readyDir = path.join(home, "d13-ready");
+  const resultDir = path.join(home, "d13-results");
+  const goPath = path.join(home, "d13-go");
+  const releasePath = path.join(home, "d13-release");
+  await fs.mkdir(readyDir);
+  await fs.mkdir(resultDir);
+
+  const lifecycleUrl = new URL("../src/broker/lifecycle.js", import.meta.url).href;
+  const workerSource = `
+    import { promises as fs } from "node:fs";
+    import path from "node:path";
+    import { acquireInstanceLock } from ${JSON.stringify(lifecycleUrl)};
+    const home = process.env.WFA_D13_HOME;
+    const readyDir = process.env.WFA_D13_READY_DIR;
+    const resultDir = process.env.WFA_D13_RESULT_DIR;
+    const goPath = process.env.WFA_D13_GO_PATH;
+    const releasePath = process.env.WFA_D13_RELEASE_PATH;
+    const id = process.env.WFA_D13_ID;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await fs.writeFile(path.join(readyDir, id), "ready");
+    const gateDeadline = Date.now() + 10000;
+    while (Date.now() < gateDeadline) {
+      try { await fs.access(goPath); break; } catch { await sleep(5); }
+    }
+    let lock = null;
+    let error = null;
+    try { lock = await acquireInstanceLock(home); }
+    catch (err) { error = { code: err?.code ?? null, message: String(err?.message ?? err) }; }
+    await fs.writeFile(path.join(resultDir, id + ".json"), JSON.stringify({
+      id, acquired: Boolean(lock), instanceId: lock?.instanceId ?? null, error,
+    }));
+    try {
+      if (lock) {
+        const ownerDeadline = Date.now() + 12000;
+        while (Date.now() < ownerDeadline) {
+          const files = (await fs.readdir(resultDir)).filter((name) => name.endsWith(".json"));
+          let releaseObserved = false;
+          try { await fs.access(releasePath); releaseObserved = true; } catch {}
+          if (files.length === 8 && releaseObserved) break;
+          await sleep(5);
+        }
+      }
+    } finally {
+      await lock?.release();
+    }
+    if (error) process.exitCode = 1;
+  `;
+
+  const children = Array.from({ length: 8 }, (_, index) => {
+    const id = `worker-${index}`;
+    return spawn(process.execPath, ["--input-type=module", "-e", workerSource], {
+      env: {
+        ...process.env,
+        WFA_D13_HOME: home,
+        WFA_D13_READY_DIR: readyDir,
+        WFA_D13_RESULT_DIR: resultDir,
+        WFA_D13_GO_PATH: goPath,
+        WFA_D13_RELEASE_PATH: releasePath,
+        WFA_D13_ID: id,
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+  });
+  const exits = children.map((child) => new Promise((resolve) => {
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", (error) => resolve({ code: -1, stderr: String(error) }));
+    child.on("exit", (code, signal) => resolve({ code, signal, stderr }));
+  }));
+
+  let reading = true;
+  let publishedReads = 0;
+  const readerErrors = [];
+  const reader = (async () => {
+    while (reading) {
+      try {
+        const owner = JSON.parse(await fs.readFile(lockPath, "utf8"));
+        if (!Number.isInteger(owner.pid) || typeof owner.instanceId !== "string") {
+          readerErrors.push({ malformed: owner });
+        } else if (owner.instanceId !== "stale-owner" && publishedReads === 0) {
+          publishedReads += 1;
+          await fs.writeFile(releasePath, "release");
+        }
+      } catch (error) {
+        if (error?.code !== "ENOENT") readerErrors.push({ code: error?.code, message: error?.message });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  })();
+
+  try {
+    const readyDeadline = Date.now() + 10000;
+    while ((await fs.readdir(readyDir)).length < 8 && Date.now() < readyDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal((await fs.readdir(readyDir)).length, 8, "all workers must reach the start barrier");
+    await fs.writeFile(goPath, "go");
+
+    const exitResults = await Promise.all(exits);
+    assert.deepEqual(exitResults.map((result) => result.code), Array(8).fill(0), JSON.stringify(exitResults));
+    const resultFiles = (await fs.readdir(resultDir)).filter((name) => name.endsWith(".json"));
+    assert.equal(resultFiles.length, 8);
+    const results = await Promise.all(resultFiles.map(async (name) =>
+      JSON.parse(await fs.readFile(path.join(resultDir, name), "utf8"))
+    ));
+    assert.equal(results.filter((result) => result.acquired).length, 1, JSON.stringify(results));
+    assert.equal(results.filter((result) => result.error).length, 0, JSON.stringify(results));
+    assert.equal(typeof results.find((result) => result.acquired)?.instanceId, "string");
+    assert.ok(publishedReads > 0, "the concurrent reader must observe the newly published owner");
+    assert.deepEqual(readerErrors, []);
+    await assert.rejects(fs.access(lockPath), { code: "ENOENT" });
+  } finally {
+    reading = false;
+    await reader;
+    await fs.writeFile(goPath, "go").catch(() => {});
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+    await Promise.all(exits);
+  }
 });

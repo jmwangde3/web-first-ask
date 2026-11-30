@@ -4,7 +4,7 @@
 
 - **Node.js:** `>=22.15.0`
 - **Browser:** Google Chrome or Chromium with a persistent WFA profile
-- **Providers:** ChatGPT and Gemini are the default pair; Claude is optional. The reference snapshots contain partial live evidence for Claude send/read/delete, but the full login/attachment/download matrix has not been rerun in this patch
+- **Providers:** ChatGPT and Gemini are the default pair; Claude is optional. Round-2/3 live evidence covers ChatGPT/Gemini 4+4 concurrency and ChatGPT/Gemini/Claude send, read or one-off cleanup paths; the full Claude login/attachment/download matrix remains open
 - **Concurrency:** broker limit is **4 generations per provider / 8 total**, so 4 Gemini + 4 ChatGPT can run concurrently
 - **Safety:** one turn at a time per provider+conversation; uncertain submissions are never automatically resent
 
@@ -27,7 +27,7 @@ Use the native CDP login command. It opens a visible browser so the user can com
 ```powershell
 wfa cdp login --provider chatgpt
 wfa cdp login --provider gemini
-# Optional; Claude adapter selectors are not yet live-verified.
+# Optional; Claude's full login/attachment/download matrix remains unverified.
 wfa cdp login --provider claude
 ```
 
@@ -65,6 +65,21 @@ Attach files, capture provider downloads, or package the current Git working tre
 ```powershell
 wfa cdp ask --provider chatgpt --file .\spec.pdf --download-dir .\downloads --prompt "Review the attached specification."
 wfa cdp ask --provider gemini --code-task --workspace . --prompt "Implement the requested change."
+```
+
+### Repository snapshots for code tasks
+
+`--code-task` is **per invocation**, not per conversation. Every turn that asks a provider to inspect or modify code must include it, including an incremental repair follow-up in the same `--conversation-id` after local `HEAD` has changed. The flag rebuilds the package from the current checkout for that turn; a snapshot attached to an earlier turn is not refreshed or reused. The generated provider instructions identify the new attachment as authoritative and superseding earlier snapshots and commit references in the conversation.
+
+Pure discussion or clarification does not need `--code-task`. WFA never auto-packages or uploads the repository merely because a named conversation is continued. For a named conversation without the flag, human-readable `cdp ask` and `broker ask` may print a one-line reminder only; they do not inspect Git or create an archive. JSON mode suppresses this reminder. `--code-task` is currently single-provider only, not available for `--providers` fan-out.
+
+```powershell
+# First code-change turn
+wfa cdp ask --provider chatgpt --conversation-id wfa-repair --code-task --prompt-file .\first-fix.md
+# After committing locally, attach a fresh snapshot for the incremental repair
+wfa cdp ask --provider chatgpt --conversation-id wfa-repair --code-task --prompt-file .\incremental-fix.md
+# Pure discussion: no repository upload
+wfa cdp ask --provider chatgpt --conversation-id wfa-repair --prompt "Clarify the previous explanation; do not change code."
 ```
 
 Extract complete `FILE:` blocks from an answer into a separate output directory (the extractor verifies the result and refuses truncated blocks):
@@ -110,7 +125,7 @@ The resolution of the concurrency wording conflict is explicit: `docs/requiremen
 - A committed or ambiguous send is never blindly retried. Use the existing turn ID to inspect it. Only a proven pre-submit failure is eligible for a retry.
 - Gemini's 420-second stall boundary is a classification point, not an automatic failure. A responsive page with `pendingCount > 0` remains alive and continues within a bounded wait budget; a positive pending count is never treated as completion. The hard timeout remains the final bound.
 - Cloudflare / human-verification pages are detected and parked for manual intervention. WFA does not attempt to solve challenges.
-- Reading a turn may activate its existing browser target through CDP before reading. This does not call `bring_to_front`; the effect on the Windows foreground window still needs live verification.
+- Background reads do not implicitly activate their target. Round-2/3 Windows sampling also verified that background one-off cleanup leaves the WFA Chrome window minimized and the unrelated foreground application unchanged. Visible-mode cleanup intentionally retains explicit activation.
 - Off-origin login recovery is opt-in (`--recover-off-origin`). Without it, WFA does not redirect a tab away from an authentication or 2FA flow.
 - Prompt and response bodies are not written to the task ledger. The ledger stores identifiers, hashes, provider state and paths; answer text is kept only in result artifacts. Automatic debug entries store error codes and safe static summaries, not raw exception messages that could contain prompt or response fragments.
 
@@ -140,7 +155,7 @@ npm run check
 npm test
 ```
 
-The automated suite uses mocked CDP/provider DOMs and filesystem fault injection. It does not replace live acceptance checks against real provider pages, Chrome foreground behavior, real downloads, or Windows file-sharing semantics. The full Claude login/attachment/download matrix and the Windows foreground impact of target activation remain explicitly unverified until those live checks are performed.
+The automated suite uses mocked CDP/provider DOMs and filesystem fault injection. It does not replace live acceptance checks against real provider pages, real downloads, long Gemini pauses, or Windows file-sharing semantics. Background read/one-off-cleanup focus isolation passed the round-2/3 Windows sampling; the full Claude login/attachment/download matrix, D5 pause distribution, and D13 Windows lock-contention run remain open.
 
 ## Project structure
 

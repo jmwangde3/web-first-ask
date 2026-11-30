@@ -6,7 +6,7 @@ import test from "node:test";
 import { createCdpRunner } from "../src/broker/runner.js";
 import * as chatgptAdapter from "../src/browser/adapters/chatgpt.js";
 import * as conversationStore from "../src/browser/conversation-store.js";
-import { runCdpTurn, isSameProviderConversationUrl } from "../src/engines/cdp-engine.js";
+import { runCdpTurn, isSameProviderConversationUrl, buildCodeTaskInstructions } from "../src/engines/cdp-engine.js";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
 import { classifyRunError } from "../src/browser/driver.js";
 
@@ -697,4 +697,82 @@ test("completed terminal evidence carries ackSamples from a successful submitTur
     assert.deepEqual(result.evidence.ackSamples, samples);
     assert.ok(result.sendCommittedAt);
   });
+});
+
+test("D5 coordinator: opt-in pause events are sampled, summarized and persisted", async () => {
+  await withHome(async (home) => {
+    const pauseEventsDir = path.join(home, "pause-events");
+    const events = [
+      { type: "pause_start", atMs: 0, pendingCount: 5, answerChars: 3, answerTurns: 1 },
+      { type: "pause_end", atMs: 6000, durationMs: 6000, pendingCount: 0, answerChars: 12, answerTurns: 1 },
+    ];
+    const trackerCalls = [];
+    let trackerOptions = null;
+    let waitOptions = null;
+    let appended = null;
+    const tracker = {
+      sample: (value) => trackerCalls.push({ type: "sample", value }),
+      recordDecision: (value) => trackerCalls.push({ type: "decision", value }),
+      finish: (value) => trackerCalls.push({ type: "finish", value }),
+      events: () => events,
+    };
+    const deps = createEngineDeps({ actualUrls: ["https://gemini.google.com/app/test"] });
+    deps.pauseEventsDir = pauseEventsDir;
+    deps.createPauseTracker = (options) => {
+      trackerOptions = options;
+      return tracker;
+    };
+    deps.appendPauseEvents = async (file, values) => {
+      appended = { file, values };
+    };
+    deps.driver.waitForCompletion = async (_cdp, _sessionId, _adapter, options) => {
+      waitOptions = options;
+      options.pauseTracker.sample({ pendingCount: 5, answerChars: 3, answerTurns: 1 });
+      options.pauseTracker.recordDecision({ type: "stall_alive_continued", silentMs: 420000, pendingCount: 5 });
+      return { status: "completed", reason: "completed", text: "answer", evidence: {} };
+    };
+
+    const result = await runCdpTurn({
+      provider: "gemini",
+      // This test isolates pause instrumentation; do not exercise the
+      // unrelated Gemini Task-mode toggle against the generic CDP mock.
+      geminiMode: "chat",
+      prompt: "measurement wiring test",
+      home,
+      requestId: "d5-pause-test",
+      deps,
+    });
+
+    assert.equal(trackerOptions.provider, "gemini");
+    assert.equal(trackerOptions.taskId, "d5-pause-test");
+    assert.equal(waitOptions.pauseTracker, tracker);
+    assert.equal(trackerCalls[0].type, "sample");
+    assert.equal(trackerCalls[1].type, "decision");
+    assert.equal(trackerCalls[2].type, "finish");
+    assert.equal(appended.file, path.join(pauseEventsDir, "d5-pause-test.jsonl"));
+    assert.deepEqual(appended.values, events);
+    assert.equal(result.evidence.pauseSummary.pauseCount, 1);
+    assert.equal(result.evidence.pauseSummary.completedPauses, 1);
+  });
+});
+
+
+test("code-task instructions mark each newly attached repository snapshot authoritative over earlier conversation context", () => {
+  const cases = [
+    { provider: "chatgpt", archiveName: "repo.txt", format: "text" },
+    { provider: "gemini", geminiMode: "task", archiveName: "repo.bundle", format: "bundle" },
+    { provider: "gemini", geminiMode: "chat", archiveName: "repo.zip", format: "zip" },
+    { provider: "claude", archiveName: "repo.zip", format: "zip" },
+  ];
+  for (const options of cases) {
+    const instructions = buildCodeTaskInstructions({
+      ...options,
+      head: "abcdef0123456789abcdef0123456789abcdef01",
+      branch: "main",
+    });
+    assert.match(instructions, /Snapshot authority: this attachment was packaged for this exact turn/);
+    assert.match(instructions, /supersedes any repository bundle, source files, commit IDs or GitHub URLs supplied in earlier turns/);
+    assert.match(instructions, /Use this attachment as the authoritative source/);
+    assert.match(instructions, /commit abcdef012345/);
+  }
 });

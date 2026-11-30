@@ -643,6 +643,32 @@ test("D3 (fix round 6): broker ask --file forwards the attachment to createTurn"
   assert.deepEqual(createdPayload.files, [absFile]);
 });
 
+test("D3 r3: broker ask --file forwards an image classified into expanded.images", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-image-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const image = path.join(dir, "probe.png");
+  await writeFile(image, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  let createdPayload = null;
+  const res = await runBrokerCommand(
+    ["ask", "--provider", "gemini", "--prompt", "inspect the attached image", "--file", image],
+    {
+      stdout,
+      stderr,
+      ensureBroker: async () => ({ host: "127.0.0.1", port: 5050, token: "test-token" }),
+      createTurn: async (_record, payload) => {
+        createdPayload = payload;
+        return { status: 202, json: { id: "turn-image-1", state: "accepted" } };
+      },
+    },
+  );
+
+  assert.equal(res.code, 0);
+  assert.deepEqual(createdPayload.files, [image]);
+});
+
 test("D3 (fix round 6): broker ask --file is repeatable and keeps order", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-broker-ask-file-"));
   t.after(async () => { await rm(dir, { recursive: true, force: true }); });
@@ -784,4 +810,102 @@ test("D3 (fix round 6): broker ask --help documents --file", async () => {
 
   assert.equal(res.code, 0);
   assert.match(stdout.output, /--file <path>/);
+});
+
+test("broker ask named conversation reminds about per-turn code-task without auto-packaging", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  let prepareCalls = 0;
+  let createdPayload = null;
+
+  const res = await runBrokerCommand([
+    "ask", "--provider", "chatgpt", "--prompt", "Discuss the previous patch",
+    "--conversation-id", "same-code-thread",
+  ], {
+    stdout,
+    stderr,
+    ensureBroker: async () => mockRecord,
+    prepareCodeTask: async () => { prepareCalls += 1; throw new Error("must not package without --code-task"); },
+    createTurn: async (_record, payload) => {
+      createdPayload = payload;
+      return { status: 202, json: { id: "turn-no-snapshot", state: "accepted" } };
+    },
+  });
+
+  assert.equal(res.code, 0);
+  assert.equal(prepareCalls, 0, "a named conversation must not trigger repository packaging");
+  assert.equal(createdPayload.conversationId, "same-code-thread");
+  assert.equal(createdPayload.files, undefined, "no repository archive is attached without explicit opt-in");
+  assert.match(stderr.output, /no repository snapshot is attached to this turn/);
+  assert.match(stderr.output, /after local HEAD changes/);
+  assert.match(stderr.output, /WFA will not package or upload the repository automatically/);
+
+  const jsonOut = createMockStream();
+  const jsonErr = createMockStream();
+  const jsonRes = await runBrokerCommand([
+    "ask", "--provider", "chatgpt", "--prompt", "Clarify only",
+    "--conversation-id", "same-code-thread", "--json",
+  ], {
+    stdout: jsonOut,
+    stderr: jsonErr,
+    ensureBroker: async () => mockRecord,
+    prepareCodeTask: async () => { prepareCalls += 1; throw new Error("must not package in JSON mode either"); },
+    createTurn: async () => ({ status: 202, json: { id: "turn-json-no-snapshot", state: "accepted" } }),
+  });
+  assert.equal(jsonRes.code, 0);
+  assert.deepEqual(JSON.parse(jsonOut.output), { id: "turn-json-no-snapshot", state: "accepted" });
+  assert.equal(jsonErr.output, "", "JSON mode keeps stderr free of the human reminder");
+  assert.equal(prepareCalls, 0);
+});
+
+test("broker ask rebuilds a fresh code-task snapshot on each same-conversation code turn", async () => {
+  const mockRecord = { host: "127.0.0.1", port: 5050, token: "test-token" };
+  const heads = ["1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"];
+  const prepared = [];
+  const payloads = [];
+  const prepareCodeTask = async () => {
+    const head = heads[prepared.length];
+    const archiveFile = `/tmp/wfa-snapshot-${prepared.length + 1}.txt`;
+    prepared.push({ head, archiveFile });
+    return {
+      archiveFile,
+      archiveName: archiveFile.split("/").pop(),
+      format: "text",
+      head,
+      branch: "main",
+      dirty: false,
+      stats: { files: 3, textBytes: 120 },
+    };
+  };
+
+  for (let i = 0; i < 2; i += 1) {
+    const stdout = createMockStream();
+    const stderr = createMockStream();
+    const res = await runBrokerCommand([
+      "ask", "--provider", "chatgpt", "--prompt", `Implement incremental fix ${i + 1}`,
+      "--conversation-id", "same-code-thread", "--code-task",
+    ], {
+      stdout,
+      stderr,
+      ensureBroker: async () => mockRecord,
+      prepareCodeTask,
+      buildCodeTaskInstructions: ({ head }) => `snapshot-head=${head}`,
+      codeTaskVerification: () => "local-agent-verification",
+      createTurn: async (_record, payload) => {
+        payloads.push(payload);
+        return { status: 202, json: { id: `turn-code-${i + 1}`, state: "accepted" } };
+      },
+    });
+    assert.equal(res.code, 0);
+    assert.doesNotMatch(stderr.output, /code-task reminder/);
+  }
+
+  assert.equal(prepared.length, 2, "each explicit --code-task invocation creates a new snapshot");
+  assert.notEqual(prepared[0].head, prepared[1].head, "the follow-up package reflects the changed HEAD");
+  assert.equal(payloads.length, 2);
+  assert.deepEqual(payloads.map((p) => p.conversationId), ["same-code-thread", "same-code-thread"]);
+  assert.deepEqual(payloads.map((p) => p.files[0]), prepared.map((p) => p.archiveFile));
+  assert.match(payloads[0].prompt, /snapshot-head=111111111111/);
+  assert.match(payloads[1].prompt, /snapshot-head=222222222222/);
 });

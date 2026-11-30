@@ -20,7 +20,7 @@ import { TURN_STATES } from "./turns.js";
 import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
-import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "../engines/cdp-engine.js";
+import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, buildCodeTaskReminder } from "../engines/cdp-engine.js";
 import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
 
@@ -112,7 +112,8 @@ Options:
   --prompt <text>         Prompt text to submit
   --prompt-file <path>    Path to prompt file
   --request-id <id>       Optional idempotency key (auto-generated UUID if omitted)
-  --conversation-id <id>  Optional named conversation key; serializes same-provider turns and retains the conversation
+  --conversation-id <id>  Optional named conversation key; serializes same-provider turns and retains the conversation.
+                          For every code-changing turn, also pass --code-task on that invocation; it is not inherited.
   --wait                  Wait for turn completion
   --no-cleanup            Keep an unnamed one-off conversation instead of
                           auto-deleting it after a completed --wait turn.
@@ -127,7 +128,9 @@ Options:
                           live-verified 2026-11-28), a real git bundle
                           for Gemini Task, tracked-sources zip for
                           Gemini Chat and Claude; see --code-task-format.
-                          Requires a Git working tree.
+                          Requires a Git working tree. Per invocation: repeat it for every code-changing follow-up,
+                          including the same --conversation-id after local HEAD changes. Without it, no repository
+                          snapshot is packaged or uploaded automatically.
   --code-task-format <bundle|zip|text>
                           Round 17: which package --code-task ships.
                           Default text for ChatGPT, bundle for Gemini
@@ -729,7 +732,11 @@ async function handleBrokerAsk(argv, deps) {
     const rawFiles = Array.isArray(options.file) ? options.file : [options.file];
     try {
       const expanded = await expandAttachmentInputs({ files: rawFiles, cwd: process.cwd() });
-      files = expanded.files || [];
+      // D3 r3: native broker --file accepts images too. The expansion
+      // result keeps images separate for callers that need that distinction;
+      // the turn payload must carry both groups or an image is silently lost.
+      files = [...(expanded.files || []), ...(expanded.images || [])]
+        .sort((a, b) => a.localeCompare(b));
     } catch (err) {
       stderr.write(`wfa: ${err?.code || "INVALID_ARGUMENT"}: ${err?.message || String(err)}\n`);
       return { code: 2 };
@@ -822,6 +829,14 @@ async function handleBrokerAsk(argv, deps) {
       }
     }
   }
+
+  const codeTaskReminder = buildCodeTaskReminder({
+    command: "broker",
+    conversationId,
+    enabled: Boolean(options["code-task"]),
+    json: Boolean(options.json),
+  });
+  if (codeTaskReminder) stderr.write(codeTaskReminder);
 
   let timeoutSec = 600;
   if (options.timeout !== undefined) {

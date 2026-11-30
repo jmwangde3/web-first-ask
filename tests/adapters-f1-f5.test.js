@@ -205,11 +205,37 @@ test("F1 gemini mode toggle: back to Chat clicks the pressed switch off", async 
 test("F1 gemini mode toggle: no segment control -> fails closed with a distinct reason, no click", async () => {
   const res = await runPageJs(
     geminiAdapter.buildTaskModeJs("task", { controlTimeoutMs: 200 }),
-    makeGeminiModeDocument({ segmentButton: null, labelButtons: [] }),
+    makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: "Ask Gemini" }),
   );
   assert.equal(res.success, false);
   assert.equal(res.reason, "task_mode_control_not_found");
   assert.equal(res.mode, "unknown");
+});
+
+test("F1 Gemini existing Task conversation: hidden mode switch is accepted only with the Task composer placeholder", async () => {
+  const task = await runPageJs(
+    geminiAdapter.buildTaskModeJs("task", { controlTimeoutMs: 200 }),
+    makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: "Describe a task" }),
+  );
+  assert.equal(task.success, true);
+  assert.equal(task.step, "already-placeholder");
+  assert.equal(task.mode, "task");
+  assert.equal(task.placeholderVerified, true);
+
+  const taskZh = await runPageJs(
+    geminiAdapter.buildTaskModeJs("task", { controlTimeoutMs: 200 }),
+    makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: "描述任务" }),
+  );
+  assert.equal(taskZh.success, true);
+  assert.equal(taskZh.step, "already-placeholder");
+  assert.equal(taskZh.mode, "task");
+
+  const chat = await runPageJs(
+    geminiAdapter.buildTaskModeJs("task", { controlTimeoutMs: 200 }),
+    makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: "Ask Gemini" }),
+  );
+  assert.equal(chat.success, false);
+  assert.equal(chat.reason, "task_mode_control_not_found");
 });
 
 test("F1 gemini mode toggle: Task pressed but the placeholder never becomes the Task prompt succeeds on the flip (R20)", async () => {
@@ -345,6 +371,12 @@ test("F1 gemini mode state JS: pressed -> task, unpressed -> chat, absent -> unk
   const docAbsent = makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: null });
   assert.deepEqual(runPageJs(geminiAdapter.buildGeminiModeStateJs(), docAbsent),
     { mode: "unknown", pressed: null, controlFound: false, placeholder: null });
+  const docTaskPlaceholder = makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: "Describe a task" });
+  assert.deepEqual(runPageJs(geminiAdapter.buildGeminiModeStateJs(), docTaskPlaceholder),
+    { mode: "task", pressed: null, controlFound: false, placeholder: "Describe a task" });
+  const docTaskPlaceholderZh = makeGeminiModeDocument({ segmentButton: null, labelButtons: [], placeholder: "描述任务" });
+  assert.deepEqual(runPageJs(geminiAdapter.buildGeminiModeStateJs(), docTaskPlaceholderZh),
+    { mode: "task", pressed: null, controlFound: false, placeholder: "描述任务" });
 });
 
 test("F1 gemini mode toggle reports typed text instead of failing on it", async () => {

@@ -16,7 +16,7 @@ import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
-import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "./cdp-engine.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, buildCodeTaskReminder } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { prepareTaskSubmission as defaultPrepareTaskSubmission, completeTaskSubmission as defaultCompleteTaskSubmission, bindTaskTarget as defaultBindTaskTarget, readTaskRecord as defaultReadTaskRecord } from "../task-protocol.js";
@@ -227,7 +227,10 @@ Options:
                              git apply --check + full npm test itself;
                              Gemini/Claude deliver a diff -u patch for the
                              local agent to apply, check and test. Not for
-                             fan-out runs; requires a Git working tree.
+                             fan-out runs; requires a Git working tree. Per invocation:
+                             repeat it for every code-changing follow-up, including the
+                             same --conversation-id after local HEAD changes. Without it,
+                             no repository snapshot is packaged or uploaded automatically.
   --code-task-format <bundle|zip|text>
                              Round 17: which package --code-task ships.
                              Default text for ChatGPT, bundle for Gemini
@@ -240,7 +243,8 @@ Options:
   --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              In fan-out, the setting applies only to the Gemini turn;
                              a fan-out without Gemini rejects this option.
-  --conversation-id <id>     Optional conversation ID to serialize same-session turns
+  --conversation-id <id>     Optional conversation ID to serialize same-session turns.
+                             For every code-changing turn, also pass --code-task on that invocation; it is not inherited.
   --run-id <id>            F7: with wfa cdp cleanup, delete only conversations
                              created by this run (createdRunId); omit to clean
                              up every conversation this tool created
@@ -1222,7 +1226,11 @@ async function handleAsk(argv, deps) {
   if (options.file) {
     const rawFiles = Array.isArray(options.file) ? options.file : [options.file];
     const expanded = await expandAttachmentInputs({ files: rawFiles, cwd: process.cwd() });
-    attachedFiles = expanded.files || [];
+    // D3 r3: expandAttachmentInputs deliberately separates image files
+    // from document/archive files. Native CDP --file accepts both; dropping
+    // expanded.images silently submitted the prompt without its image.
+    attachedFiles = [...(expanded.files || []), ...(expanded.images || [])]
+      .sort((a, b) => a.localeCompare(b));
   }
 
   let mode = "background";
@@ -1420,6 +1428,14 @@ async function handleAsk(argv, deps) {
       }
     }
   }
+
+  const codeTaskReminder = buildCodeTaskReminder({
+    command: "cdp",
+    conversationId,
+    enabled: Boolean(options["code-task"]),
+    json: Boolean(options.json),
+  });
+  if (codeTaskReminder) stderr.write(codeTaskReminder);
 
   const startTime = Date.now();
   // R36/item 6 (N1): pre-send persistence for an explicit --request-id.

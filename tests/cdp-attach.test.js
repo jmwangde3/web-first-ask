@@ -8,6 +8,10 @@ import { attachFiles } from "../src/browser/driver.js";
 test("adapter upload contract exposes valid selectors and buildUploadJs", () => {
   // ChatGPT contract verification
   assert.equal(chatgptAdapter.fileInputSelector, 'input[type="file"][aria-label="附加文件"]');
+  assert.equal(chatgptAdapter.fileInputSelectorFor("photo.png"), chatgptAdapter.imageFileInputSelector);
+  assert.equal(chatgptAdapter.fileInputSelectorFor("notes.pdf"), chatgptAdapter.fileInputSelector);
+  assert.equal(chatgptAdapter.imageFileInputSelector, 'input[type="file"][aria-label="添加照片"]');
+  assert.equal(chatgptAdapter.buildUploadJs(["photo.png"]), null);
   const chatgptJs = chatgptAdapter.buildUploadJs();
   assert.equal(typeof chatgptJs, "string");
   assert.ok(chatgptJs.includes("Add files"));
@@ -19,6 +23,9 @@ test("adapter upload contract exposes valid selectors and buildUploadJs", () => 
   assert.match(geminiAdapter.uploadTriggerSelector, /button\[aria-label="上传和工具"\]/);
   assert.equal(geminiAdapter.uploadMenuItemSelector, '[role="menuitem"][aria-label^="Upload files"]');
   assert.equal(geminiAdapter.fileInputSelector, 'input[type="file"].hidden-file-input[accept^=".txt"]');
+  assert.equal(geminiAdapter.fileInputSelectorFor("photo.png"), geminiAdapter.imageFileInputSelector);
+  assert.equal(geminiAdapter.fileInputSelectorFor("notes.pdf"), geminiAdapter.fileInputSelector);
+  assert.ok(geminiAdapter.buildUploadJs(["photo.png"]).includes("image/"));
   const geminiJs = geminiAdapter.buildUploadJs();
   assert.equal(typeof geminiJs, "string");
   // 脚本内用 JSON.stringify 注入选择器（引号被转义），断言检查关键片段而非整串。

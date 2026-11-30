@@ -560,7 +560,7 @@ wfa 0.2.3 起：
 | **Gemini Chat 模式** | **不能读 GitHub** | 仅 Python `3.10`（无 `node` / `npm` / `git` / `patch`） | 能解压源码 zip、改代码、用 `diff -u` 出补丁；**无法运行 `npm test`** |
 | **Gemini Task 模式** | **Pro 账户可 `git clone` 仓库**；免费版账户不可以 | Node `18.20.4`、npm `9.2.0`（不能联网装依赖） | 可执行离线命令，但 Node 版本（18.20.4）低于要求 `>=22.15` 的项目 |
 
-**wfa 侧默认规则**：凡涉及代码修改的任务，必须直接传给 provider 代码包（`git bundle` 或带 `.git` 的 zip），并在提示词中指定执行 `git apply --check` 与完整 `npm test`（`wfa cdp ask --code-task`）。
+**wfa 侧默认规则（逐次调用，不按会话继承）**：每一个要求 provider 检查或修改代码的 turn，都必须在该次 `wfa cdp ask` 或 `wfa broker ask` 调用上显式带 `--code-task`。同一 `--conversation-id` 下的增量修复追问也一样；尤其本地 `HEAD` 在上一轮之后发生变化时，必须重新打包当前 checkout，不能把上一轮附件当作最新源码；本轮自动生成的 provider 指令会声明新附件是本轮权威快照，并覆盖对话中更早的快照/commit 引用。只有显式传入 `--code-task` 才会检查/打包当前仓库并上传；未传时 CLI 最多在人工可读模式打印一行提醒，不会自动检查 Git、创建归档或上传。纯讨论、澄清和确认不需要该 flag。`--code-task` 当前只支持单 Provider ask，不支持 `--providers` fan-out；修改后的新 payload 应使用新的 request ID。提示词应要求 provider 按其沙箱能力执行 `git apply --check` 和测试，并由本地 agent 执行完整 `npm test`。
 
 ### 2. 网页端 DOM 与风控实测特征
 

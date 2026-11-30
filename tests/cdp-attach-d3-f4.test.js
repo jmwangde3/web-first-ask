@@ -1,4 +1,5 @@
 import test from "node:test";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -7,7 +8,12 @@ import path from "node:path";
 import * as chatgptAdapter from "../src/browser/adapters/chatgpt.js";
 import * as claudeAdapter from "../src/browser/adapters/claude.js";
 import * as geminiAdapter from "../src/browser/adapters/gemini.js";
-import { attachFiles, confirmAttachmentsPostSubmit, verifyAttachments } from "../src/browser/driver.js";
+import {
+  attachFiles,
+  buildChatgptPhotoMenuProbeJs,
+  confirmAttachmentsPostSubmit,
+  verifyAttachments,
+} from "../src/browser/driver.js";
 import {
   buildDownloadRecord,
   downloadFromProvider,
@@ -202,6 +208,49 @@ test("D3 r7 gemini verify JS: extensionless filename matches by name", () => {
   }));
   assert.equal(res.present, true);
   assert.deepEqual(res.matched, [true]);
+});
+
+test("D3 r3 Gemini DOCX chip: unique stem-only visible chip matches when the UI omits its extension", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-sample.docx"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "d3-sample\nd3-sample (1) close d3-sample" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, true);
+  assert.deepEqual(res.matched, [true]);
+});
+
+test("D3 r3 Gemini stem-only chip remains ambiguous for same-stem multi-extension files", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-sample.docx", "/tmp/d3-sample.pdf"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "d3-sample\nd3-sample (1) close d3-sample" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false, false]);
+});
+
+test("D3 r3 Gemini stem-only chip considers files in other input groups too", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(
+    ["/tmp/d3-sample.docx"],
+    ["/tmp/d3-sample.docx", "/tmp/d3-sample.png"],
+  );
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "d3-sample d3-sample (1) close" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false]);
+});
+
+test("D3 r3 Gemini stem-only chip rejects a conflicting visible file-type badge", () => {
+  const js = geminiAdapter.buildAttachmentVerifyJs(["/tmp/d3-sample.docx"]);
+  const res = runPageJs(js, makeVerifyDocument({
+    chips: [makeElement({ text: "PDF\nd3-sample close d3-sample" })],
+    sendButtons: [makeElement()],
+  }));
+  assert.equal(res.present, false);
+  assert.deepEqual(res.matched, [false]);
 });
 
 test("D3 r7 gemini post-submit verify JS: user turn renders the name without its extension -> matched", () => {
@@ -1008,6 +1057,15 @@ test("D3 post-submit verify JS (gemini): filename in the newest user turn -> mat
   assert.deepEqual(res.fileNames, ["d3b-probe.zip"]);
 });
 
+test("D3 r3 Gemini DOCX post-submit: unique stem-only user-turn attachment is confirmed", () => {
+  const js = geminiAdapter.buildAttachmentPostSubmitVerifyJs(["/tmp/d3-sample.docx"]);
+  const res = runPageJs(js, makePostSubmitDocument({
+    userTurns: [makeElement({ text: "Review the attached file\nDOCX\nd3-sample d3-sample (1)" })],
+  }));
+  assert.deepEqual(res.matched, [true]);
+  assert.equal(res.newTurns, 1);
+});
+
 // r41 behaviour change (same class as the r40 comment update in
 // r40-attachment-confirm-poll.test.js): the confirm now scans ALL new turns
 // (union), not just the latest — the r40 live shape (cards in turn 0,
@@ -1305,4 +1363,360 @@ test("D3 engine (c): post-submit confirmation passes -> turn completes and the c
     assert.equal(result.evidence.attachmentPostSubmit.confirmed, true);
     assert.deepEqual(result.evidence.attachmentPostSubmit.matched, [true]);
   });
+});
+
+
+test("D3 engine persists successful ChatGPT photo chooser evidence in the turn record", async () => {
+  await withTempDir(async (home) => {
+    const uploadEvidence = {
+      method: "Page.fileChooserOpened",
+      fileNames: ["photo.png"],
+      chooser: { frameId: "frame-1", mode: "selectSingle", backendNodeId: 777 },
+      input: { nodeName: "INPUT", attributes: ["type", "file", "aria-label", "添加照片"] },
+      trigger: { count: 1, rect: { x: 20, y: 30, width: 40, height: 20 } },
+      menu: null,
+    };
+    const { driver, counters } = makeEngineDriver({
+      attachFiles: async () => ({ attached: ["C:\\fixtures\\photo.png"], uploadEvidence }),
+    });
+    const result = await runCdpTurn({
+      provider: "chatgpt",
+      prompt: "Read the marker in the attached image.",
+      home,
+      files: ["C:\\fixtures\\photo.png"],
+      deps: makeEngineDeps(driver),
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(counters.submitted, 1);
+    assert.deepEqual(result.evidence.attachmentUpload, uploadEvidence);
+  });
+});
+
+test("D3 r3 driver.attachFiles routes mixed document and image files through their provider-specific inputs", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-d3-mixed-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const documentFile = path.join(dir, "notes.txt");
+  const imageFile = path.join(dir, "diagram.png");
+  await writeFile(documentFile, "notes");
+  await writeFile(imageFile, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+  const selectors = [];
+  const setterCalls = [];
+  const candidateBatches = [];
+  const adapter = {
+    ...geminiAdapter,
+    buildAttachmentVerifyJs: (paths, candidates) => {
+      candidateBatches.push(candidates);
+      return geminiAdapter.buildAttachmentVerifyJs(paths, candidates);
+    },
+  };
+  const cdp = {
+    send: async (method, params = {}) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") {
+        selectors.push(params.selector);
+        return { nodeId: selectors.length + 10 };
+      }
+      if (method === "DOM.setFileInputFiles") {
+        setterCalls.push([...params.files]);
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("__wfaFileInputDescribe__")) {
+          return { result: { value: { matchedCount: 1, totalFileInputs: 1, target: { disabled: false } } } };
+        }
+        if (expression.includes("Upload & tools")) return { result: { value: { success: true } } };
+        if (expression.includes("chipCount")) {
+          return { result: { value: {
+            present: true, matched: [true], visibleMatched: [true], chipCount: 1,
+            chipVisibleCount: 1, chipTexts: ["attachment"], sendReady: true, inputFiles: [],
+          } } };
+        }
+        if (expression.includes("input.files")) return { result: { value: [] } };
+        if (expression.includes("dispatchEvent")) return { result: { value: { dispatched: 1, files: [] } } };
+        return { result: { value: {} } };
+      }
+      return {};
+    },
+  };
+
+  const result = await attachFiles(cdp, "session-d3-mixed", adapter, [documentFile, imageFile], {
+    sleep: async () => {},
+    attachmentVerifyTimeoutMs: 100,
+  });
+
+  assert.deepEqual(selectors, [geminiAdapter.fileInputSelector, geminiAdapter.imageFileInputSelector]);
+  assert.deepEqual(setterCalls, [[documentFile], [imageFile]]);
+  assert.equal(candidateBatches.length, 2);
+  assert.ok(candidateBatches.every((batch) => batch.length === 2 && batch.includes(documentFile) && batch.includes(imageFile)));
+  assert.deepEqual(result.attached, [documentFile, imageFile]);
+});
+
+
+function makeChatgptPhotoChooserCdp({ emitChooserOnClick = true, menuMatchCount = 0, chooserMode = "selectMultiple" } = {}) {
+  const ws = new EventEmitter();
+  const calls = [];
+  let clickCount = 0;
+  const sessionId = "chatgpt-photo-session";
+  const cdp = {
+    ws,
+    send: async (method, params = {}, sentSessionId) => {
+      calls.push({ method, params, sessionId: sentSessionId });
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 12 };
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("__wfaChatgptPhotoTriggerProbe__")) {
+          return { result: { value: { count: 1, rect: { x: 20, y: 30, width: 40, height: 20 } } } };
+        }
+        if (expression.includes("__wfaChatgptPhotoMenuProbe__")) {
+          return { result: { value: {
+            matchCount: menuMatchCount,
+            match: menuMatchCount === 1 ? { label: "添加照片", rect: { x: 80, y: 90, width: 70, height: 30 } } : null,
+            visibleLabels: menuMatchCount ? ["添加照片"] : [],
+          } } };
+        }
+        if (expression.includes("chipCount")) {
+          return { result: { value: {
+            present: true, matched: [true], visibleMatched: [true], chipCount: 1,
+            chipVisibleCount: 1, chipTexts: ["photo.png"], sendReady: true, inputFiles: [],
+          } } };
+        }
+        if (expression.includes("dispatchEvent")) {
+          return { result: { value: { dispatched: 0, files: [] } } };
+        }
+        return { result: { value: {} } };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        clickCount += 1;
+        if (emitChooserOnClick && (menuMatchCount === 0 || clickCount === 2)) {
+          queueMicrotask(() => ws.emit("message", Buffer.from(JSON.stringify({
+            method: "Page.fileChooserOpened",
+            sessionId,
+            params: { frameId: "main-frame", mode: chooserMode, backendNodeId: 777 },
+          }))));
+        }
+        return {};
+      }
+      if (method === "DOM.describeNode") {
+        return { node: { nodeName: "INPUT", backendNodeId: 777, attributes: ["type", "file", "aria-label", "添加照片", "accept", "image/*"] } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: "photo-input-object" } };
+      if (method === "Runtime.callFunctionOn") return { result: { value: [] } };
+      return {};
+    },
+  };
+  return { cdp, calls, sessionId, get clickCount() { return clickCount; } };
+}
+
+test("D3 ChatGPT images use the trusted photo chooser event's backendNodeId, not the first hidden media input", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-chatgpt-photo-chooser-"));
+  try {
+    const file = path.join(dir, "photo.png");
+    await writeFile(file, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const mock = makeChatgptPhotoChooserCdp();
+    const result = await attachFiles(mock.cdp, mock.sessionId, chatgptAdapter, [file], {
+      sleep: async () => {},
+      random: () => 0.5,
+      chatgptFileChooserTimeoutMs: 100,
+      chatgptPhotoMenuWaitMs: 0,
+      attachmentVerifyTimeoutMs: 100,
+    });
+    assert.deepEqual(result.attached, [file]);
+    assert.equal(result.uploadEvidence.method, "Page.fileChooserOpened");
+    assert.equal(result.uploadEvidence.chooser.backendNodeId, 777);
+    assert.deepEqual(result.uploadEvidence.fileNames, ["photo.png"]);
+    const interceptOn = mock.calls.findIndex((call) => call.method === "Page.setInterceptFileChooserDialog" && call.params.enabled === true);
+    const click = mock.calls.findIndex((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed");
+    const setter = mock.calls.findIndex((call) => call.method === "DOM.setFileInputFiles");
+    const interceptOff = mock.calls.findIndex((call) => call.method === "Page.setInterceptFileChooserDialog" && call.params.enabled === false);
+    assert.ok(interceptOn >= 0 && click > interceptOn && setter > click && interceptOff > setter);
+    assert.equal(mock.calls[setter].params.backendNodeId, 777);
+    assert.deepEqual(mock.calls[setter].params.files, [file]);
+    assert.equal(mock.calls.some((call) => call.method === "DOM.querySelector"), false);
+    assert.equal(mock.calls.some((call) => call.method === "Page.bringToFront"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("D3 ChatGPT photo menu normalizes multiline innerText before matching the upload action", () => {
+  const menuLabels = [
+    "添加照片和文件\n从计算机上传",
+    "从资料库添加 浏览并搜索你的文件",
+    "创建图像 可视化呈现任何内容",
+    "添加照片和文件夹 从计算机上传",
+  ];
+  const nodes = menuLabels.map((label, index) => ({
+    isConnected: true,
+    innerText: label,
+    textContent: label,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({
+      x: 100,
+      y: 120 + index * 40,
+      width: 240,
+      height: 32,
+    }),
+  }));
+  const documentStub = { querySelectorAll: () => nodes };
+  const getComputedStyle = () => ({
+    display: "block",
+    visibility: "visible",
+    opacity: "1",
+  });
+  const generatedProbe = buildChatgptPhotoMenuProbeJs();
+  assert.equal((generatedProbe.match(/replace\(\/\\s\+\/g/g) || []).length, 2);
+  const result = new Function(
+    "document",
+    "getComputedStyle",
+    `"use strict"; return (${generatedProbe});`,
+  )(documentStub, getComputedStyle);
+
+  assert.equal(result.matchCount, 1);
+  assert.equal(result.match.label, "添加照片和文件 从计算机上传");
+  assert.deepEqual(result.match.rect, { x: 100, y: 120, width: 240, height: 32 });
+  assert.deepEqual(result.visibleLabels, menuLabels.map((label) => label.replace(/\s+/g, " ").trim()));
+});
+
+test("D3 ChatGPT image chooser follows the explicit photo menu item when the plus trigger opens a menu", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-chatgpt-photo-menu-"));
+  try {
+    const file = path.join(dir, "photo.png");
+    await writeFile(file, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const mock = makeChatgptPhotoChooserCdp({ emitChooserOnClick: true, menuMatchCount: 1 });
+    const result = await attachFiles(mock.cdp, mock.sessionId, chatgptAdapter, [file], {
+      sleep: async () => {},
+      random: () => 0.5,
+      chatgptFileChooserTimeoutMs: 100,
+      chatgptPhotoMenuWaitMs: 100,
+      attachmentVerifyTimeoutMs: 100,
+    });
+    assert.deepEqual(result.attached, [file]);
+    assert.equal(mock.clickCount, 2);
+    const setter = mock.calls.find((call) => call.method === "DOM.setFileInputFiles");
+    assert.equal(setter?.params.backendNodeId, 777);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("D3 ChatGPT mixed document+image batch keeps the document path and uses the chooser event only for the image", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-chatgpt-mixed-chooser-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const documentFile = path.join(dir, "notes.txt");
+  const imageFile = path.join(dir, "photo.png");
+  await writeFile(documentFile, "WFA_MIXED_TEXT");
+  await writeFile(imageFile, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  const ws = new EventEmitter();
+  const calls = [];
+  const cdp = {
+    ws,
+    send: async (method, params = {}, sessionId) => {
+      calls.push({ method, params, sessionId });
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 12 };
+      if (method === "Runtime.evaluate") {
+        const expression = String(params.expression || "");
+        if (expression.includes("__wfaChatgptPhotoTriggerProbe__")) {
+          return { result: { value: { count: 1, rect: { x: 20, y: 30, width: 40, height: 20 } } } };
+        }
+        if (expression.includes("__wfaChatgptPhotoMenuProbe__")) {
+          return { result: { value: { matchCount: 0, match: null, visibleLabels: [] } } };
+        }
+        if (expression.includes("file_input_still_disabled")) {
+          return { result: { value: { success: true, step: "trigger_enabled_input" } } };
+        }
+        if (expression.includes("__wfaFileInputDescribe__")) {
+          return { result: { value: { matchedCount: 1, totalFileInputs: 1, target: { disabled: false } } } };
+        }
+        if (expression.includes("chipCount")) {
+          return { result: { value: {
+            present: true, matched: [true], visibleMatched: [true], chipCount: 1,
+            chipVisibleCount: 1, chipTexts: ["verified"], sendReady: true, inputFiles: [],
+          } } };
+        }
+        if (expression.includes("input.files")) return { result: { value: [] } };
+        if (expression.includes("dispatchEvent")) return { result: { value: { dispatched: 0, files: [] } } };
+        return { result: { value: {} } };
+      }
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        queueMicrotask(() => ws.emit("message", Buffer.from(JSON.stringify({
+          method: "Page.fileChooserOpened",
+          sessionId: "chatgpt-mixed-session",
+          params: { frameId: "main-frame", mode: "selectMultiple", backendNodeId: 777 },
+        }))));
+        return {};
+      }
+      if (method === "DOM.describeNode") {
+        return { node: { nodeName: "INPUT", backendNodeId: 777, attributes: ["type", "file", "aria-label", "添加照片"] } };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: "photo-input-object" } };
+      if (method === "Runtime.callFunctionOn") return { result: { value: [] } };
+      return {};
+    },
+  };
+
+  const result = await attachFiles(cdp, "chatgpt-mixed-session", chatgptAdapter, [documentFile, imageFile], {
+    sleep: async () => {},
+    random: () => 0.5,
+    chatgptFileChooserTimeoutMs: 100,
+    chatgptPhotoMenuWaitMs: 0,
+    attachmentVerifyTimeoutMs: 100,
+  });
+  assert.deepEqual(result.attached, [documentFile, imageFile]);
+  assert.equal(result.uploadEvidence.length, 1);
+  assert.equal(result.uploadEvidence[0].chooser.backendNodeId, 777);
+  assert.deepEqual(result.uploadEvidence[0].fileNames, ["photo.png"]);
+  const setters = calls.filter((call) => call.method === "DOM.setFileInputFiles");
+  assert.equal(setters.length, 2);
+  assert.deepEqual(setters[0].params.files, [documentFile]);
+  assert.equal(setters[0].params.nodeId, 42);
+  assert.deepEqual(setters[1].params.files, [imageFile]);
+  assert.equal(setters[1].params.backendNodeId, 777);
+  assert.equal(calls.filter((call) => call.method === "Page.setInterceptFileChooserDialog" && call.params.enabled === true).length, 1);
+  assert.equal(calls.filter((call) => call.method === "Page.setInterceptFileChooserDialog" && call.params.enabled === false).length, 1);
+});
+
+test("D3 ChatGPT multi-image upload fails closed if the opened chooser is single-select", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-chatgpt-single-select-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const first = path.join(dir, "one.png");
+  const second = path.join(dir, "two.png");
+  await writeFile(first, Buffer.from([137, 80, 78, 71]));
+  await writeFile(second, Buffer.from([137, 80, 78, 71]));
+  const mock = makeChatgptPhotoChooserCdp({ chooserMode: "selectSingle" });
+  await assert.rejects(
+    attachFiles(mock.cdp, mock.sessionId, chatgptAdapter, [first, second], {
+      sleep: async () => {}, random: () => 0.5,
+      chatgptFileChooserTimeoutMs: 100, chatgptPhotoMenuWaitMs: 0,
+    }),
+    (error) => error?.code === "ATTACH_UPLOAD_FAILED" && /multiple files/.test(error.message),
+  );
+  assert.equal(mock.calls.some((call) => call.method === "DOM.setFileInputFiles"), false);
+});
+
+test("D3 ChatGPT image chooser fails closed when no photo chooser event or unambiguous menu action appears", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wfa-chatgpt-photo-no-chooser-"));
+  try {
+    const file = path.join(dir, "photo.png");
+    await writeFile(file, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const mock = makeChatgptPhotoChooserCdp({ emitChooserOnClick: false, menuMatchCount: 0 });
+    await assert.rejects(
+      attachFiles(mock.cdp, mock.sessionId, chatgptAdapter, [file], {
+        sleep: async () => {},
+        random: () => 0.5,
+        chatgptFileChooserTimeoutMs: 10,
+        chatgptPhotoMenuWaitMs: 0,
+        attachmentVerifyTimeoutMs: 100,
+      }),
+      (error) => error?.code === "ATTACH_UPLOAD_FAILED" && /file chooser/i.test(error.message),
+    );
+    assert.equal(mock.calls.some((call) => call.method === "DOM.setFileInputFiles"), false);
+    assert.equal(mock.calls.some((call) => call.method === "Page.setInterceptFileChooserDialog" && call.params.enabled === false), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
