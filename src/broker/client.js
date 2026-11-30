@@ -432,6 +432,12 @@ async function ensureBrokerRecord({ home, spawnBroker, timeoutMs = 30000 } = {})
 
       const remaining = Math.max(1, deadline - Date.now());
       let timer;
+      // D16: remember a spawn-time instance-lock conflict. The old broker
+      // is still exiting (~5 s window) when the spawned broker cannot take
+      // the lock; the poll below may still find a live record, but if none
+      // appears by the deadline the timeout must name the lock conflict
+      // instead of masking it as a bare BROKER_TIMEOUT.
+      let sawLockConflict = false;
       try {
         await Promise.race([
           Promise.resolve().then(() => spawnBroker()),
@@ -442,6 +448,7 @@ async function ensureBrokerRecord({ home, spawnBroker, timeoutMs = 30000 } = {})
       } catch (error) {
         // Another caller may have won the instance lock and be starting the broker.
         if (error?.code !== "BROKER_LOCKED") throw error;
+        sawLockConflict = true;
       } finally {
         clearTimeout(timer);
       }
@@ -450,6 +457,11 @@ async function ensureBrokerRecord({ home, spawnBroker, timeoutMs = 30000 } = {})
         const record = await discoverBroker(home);
         if (record) return record;
         await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      }
+      if (sawLockConflict) {
+        const error = coded("BROKER_LOCKED");
+        error.message = "Another broker owns the instance lock — it may be exiting; retry in a few seconds";
+        throw error;
       }
       throw coded("BROKER_TIMEOUT");
     } finally {

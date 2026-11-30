@@ -23,6 +23,13 @@ export const sendSelector = 'button[aria-label="Send message"], button[aria-labe
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证|sign in|log in|登录/i;
 export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
 
+// D15 (2026-11-30, round-52 live): Gemini's usage-limits page title. Observed
+// live as "查看服务使用限制" (Gemini Task turn, R52_CODE_TASK): the page has no
+// composer editor, so waitForEditor must fail fast on it instead of burning
+// the whole turn timeout. The English form below is unobserved — it only
+// widens the match, never narrows it.
+export const limitsTitlePattern = /查看服务使用限制|service usage limit/i;
+
 // ---------------------------------------------------------------------------
 // F1 — Gemini Chat/Task mode (2026-11-26).
 // Selectors carried over verbatim from the removed src/gemini-mode.js

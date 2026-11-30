@@ -77,6 +77,16 @@ export function challengePatternFor(adapter) {
   return adapter?.turnChallengeTitlePattern || adapter?.challengeTitlePattern || FALLBACK_CHALLENGE_PATTERN;
 }
 
+const FALLBACK_LIMITS_PATTERN = /查看服务使用限制|service usage limit/i;
+
+// D15: same convention as challengePatternFor — the adapter may carry its own
+// usage-limits title pattern; otherwise the observed Gemini title is the
+// fallback. A limits page is provider-account state, not a transient: it has
+// no composer editor, so waitForEditor must fail fast on it.
+export function limitsPatternFor(adapter) {
+  return adapter?.limitsTitlePattern || FALLBACK_LIMITS_PATTERN;
+}
+
 // D7: same challenged condition waitForCompletion already used: the adapter
 // reports a challenge (password field or challenge title) and no composer
 // is usable on the page. A page with a live editor is not challenged even
@@ -301,8 +311,12 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   let lastBodyLength = 0;
   let lastHasPassword = false;
   let consecutiveChallenged = 0;
+  let consecutiveLimits = 0;
 
   const challengePattern = challengePatternFor(adapter);
+  // D15: the provider usage-limits page (observed: Gemini "查看服务使用限制").
+  // Same 2-consecutive-poll threshold as the D7 challenge check.
+  const limitsPattern = limitsPatternFor(adapter);
   // Neon hotfix alignment (D7): a Google /sorry redirect carries no
   // challenge title, so the title pattern alone never fires on it — the
   // URL is the signal. Same park, same HUMAN_VERIFICATION_REQUIRED error.
@@ -361,9 +375,33 @@ export async function waitForEditor(cdp, sessionId, adapter, {
         } else {
           consecutiveChallenged = 0;
         }
+
+        // D15: a settled usage-limits page has no composer editor and never
+        // gains one — fail fast instead of burning the whole timeout. The
+        // title must match on consecutive polls AND the body must be
+        // non-empty, so a page still loading (blank body, transient title)
+        // never triggers; a page with a live editor already returned above.
+        // No park: the turn never reached submit, so runCdpTurn's finally
+        // closes this work tab; and a limits page is persistent account
+        // state, not something a retry should re-inherit — the reason is
+        // deliberately absent from FANOUT_RETRYABLE_REASONS.
+        if (limitsPattern.test(val.title || "") && lastBodyLength > 0) {
+          consecutiveLimits += 1;
+          if (consecutiveLimits >= 2) {
+            const err = new WfaError(
+              "PROVIDER_LIMITS_PAGE",
+              `Provider usage-limits page for ${adapter.id} (title: "${lastTitle}")`,
+              { details: { title: lastTitle, adapter: adapter.id, limitsPage: true, bodyLength: lastBodyLength } }
+            );
+            err.title = lastTitle;
+            throw err;
+          }
+        } else {
+          consecutiveLimits = 0;
+        }
       }
     } catch (err) {
-      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED") throw err;
+      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "PROVIDER_LIMITS_PAGE") throw err;
     }
     await sleep(pollIntervalMs);
   }
