@@ -26,6 +26,26 @@ fast-fail, lock-cause surfacing, debug-log locking, Skill/help sync):
 - Skill (`skills/web-first/SKILL.md`) and CLI help (`wfa --help`,
   `wfa cdp --help`, `wfa broker --help`) updated for the above.
 
+Fix round 59 (2026-12-01 — provider-restriction rule, F14):
+
+- When ANY provider shows ANY risk-control or restriction signal, the
+  affected turn fails fast before submit — no submit, no retry, no resend —
+  and the restriction is reported to the user at once: a prominent
+  `RESTRICTION` block in CLI output (provider, signal, evidence title/URL),
+  a top-level `restriction`/`restrictions` in `--json` results, and an entry
+  in the default-ON debug log (failed turns now return an error object, so
+  they are recorded — previously only thrown errors were). Fan-out flags
+  restricted providers at the top of the overall result and never suggests
+  a retry for them; unaffected siblings continue.
+- New signal: an account-restriction redirect
+  (`myaccount.google.com/restrictions`) fails fast as `provider_restricted`.
+  The restriction family is `provider_limits_page`, `provider_restricted`,
+  `provider_rate_limited`, `human_verification_required` — all persistent
+  account/provider state, none retryable. `login_required` is not in the
+  family (log in, then retry).
+- Skill (`skills/web-first/SKILL.md`) and CLI help (`wfa cdp --help`,
+  `wfa broker --help`) updated for the above.
+
 Fix round 57 (2026-12-01 — f1-f4 test hang + ENOTEMPTY race, ChatGPT EN UI
 selectors):
 

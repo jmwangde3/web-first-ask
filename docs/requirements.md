@@ -42,6 +42,8 @@
 
    * **用量限制页快失败（D15）**：provider 打开用量限制页而非编辑器时，`wfa` 应在页面沉淀后快失败（原因 `provider_limits_page`），不得等满整个 `--timeout`；限制页是持续的账号状态，不可重试。
 
+   * **任何风控/限制信号都须第一时间停手并报告用户（F14，第 59 轮）**：任一 provider 出现任一风控或限制信号（用量限制页、账号限制跳转、速率限制、人工验证挑战等）时，当轮须在提交前快失败，不得提交、不得重试、不得重发，fan-out 中其余 provider 仅在未受影响时继续；限制须在 CLI 输出中显著报出（provider、信号、证据标题与 URL），同时进 `--json` 结果与默认开启的 debug 日志，不得只埋在日志里，也不得被 broker/fan-out 路径吞掉；fan-out 总结果顶部须标出受限的 provider。限制类原因（`provider_limits_page`、`provider_restricted`、`provider_rate_limited`、`human_verification_required`）一律不可重试；`login_required` 不属于此类（可登录后重试）。
+
    * **纯阅读/查证类代码任务**：优先让 provider 自行读取 GitHub 代码；因缓存等原因读不到时，由本地 Agent 打包代码再发给 provider；请求状态不明时不得盲目重发。
 
 5. **交互问答边界**：provider 遇到不了解本地情况的问题时，先由本地 Agent 代答；涉及无法确定的用户决策必须询问用户，得到答复后再继续，不得擅自猜测。

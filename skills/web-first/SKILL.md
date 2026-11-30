@@ -18,6 +18,8 @@ Use WFA when the user explicitly names it or delegates a question or task to Cha
 ## Failure reasons
 
 - `provider_limits_page`: the provider showed a usage-limits page instead of a composer; wfa fails fast. Do not resend — it is persistent account state, not a transient failure.
+- `provider_restricted`: the provider showed an account-restriction signal (e.g. an account-restriction redirect); wfa stops before submit and reports it at once. Do not resend — it is persistent account state, not a transient failure.
+- Restriction rule (any provider, any signal): `provider_limits_page`, `provider_restricted`, `provider_rate_limited`, `human_verification_required` all mean the same thing — stop immediately, never retry, never resend, and surface the restriction to the user at once (provider, signal, evidence title/URL). A fan-out sibling continues only if unaffected, and the restriction is flagged at the top of the overall result. `login_required` is not a restriction — log in, then retry.
 - `BROKER_LOCKED`: another broker still owns the instance lock (e.g. just after `wfa broker stop`); wait a few seconds and retry. It is not `BROKER_TIMEOUT`.
 
 ## States
