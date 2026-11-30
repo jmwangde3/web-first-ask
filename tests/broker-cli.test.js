@@ -249,6 +249,7 @@ test("9. ask without --wait returns turn ID and exit 0", async () => {
   assert.equal(stdout.output, "turn turn-abc\n");
   assert.equal(createdPayload.provider, "chatgpt");
   assert.equal(createdPayload.prompt, "Hello world");
+  assert.equal(createdPayload.conversationId, undefined, "omitting --conversation-id preserves anonymous turns");
   assert.equal(typeof createdPayload.requestId, "string");
   assert.ok(createdPayload.requestId.length > 0);
 });
@@ -763,6 +764,16 @@ test("D3 (fix round 6): broker ask --file forwards 21 files and the broker 400 s
   assert.equal(res.code, 1);
   assert.match(stderr.output, /INVALID_ARGUMENT/);
   assert.equal(createdPayload.files.length, 21);
+});
+
+test("broker ask --help documents conversation-id and rejects an empty value", async () => {
+  const stdout = createMockStream();
+  const stderr = createMockStream();
+  const help = await runBrokerCommand(["ask", "--help"], { stdout, stderr });
+  assert.equal(help.code, 0);
+  assert.match(stdout.output, /--conversation-id <id>/);
+  const invalid = await runBrokerCommand(["ask", "--provider", "chatgpt", "--prompt", "hello", "--conversation-id", "  "], { stdout, stderr });
+  assert.equal(invalid.code, 2);
 });
 
 test("D3 (fix round 6): broker ask --help documents --file", async () => {

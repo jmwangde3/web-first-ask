@@ -69,20 +69,12 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     // on launch (one launch restored 19 tabs, 9 Gemini) can trigger Google `/sorry`.
     "--no-default-browser-check",
     // R14 item 1 (2026-11-27, round 14, P1): the four anti-throttling
-    // switches below are REQUIRED, not optional. F13 (round 13) removed
-    // them on the premise that background-tab liveness is already handled
-    // by Target.activateTarget (D8) and that matching a normal browser's
-    // throttling behaviour is the point. Round-13 live verification
-    // (REPORT-a48b0b53.md) refuted that premise: a tab in the background
-    // stayed throttled and the submit never executed within the 60 s
-    // window (3x `send_unconfirmed`, `userTurns` stuck at 0, editor still
-    // holding the text), while the same tab activated to the foreground
-    // completed in 35.8 s. Activation is not visibility — the default
-    // `background` mode parks the window off-screen (-2000,-2000), so the
-    // tab is occluded and backgrounded, and no tab activation inside that
-    // window makes Chrome treat it as visible. Without these switches
-    // the default mode is intermittently unusable, so do NOT remove them
-    // again without live evidence that background submits still execute.
+    // switches below are REQUIRED, not optional. Round-13 live verification
+    // showed that background tabs were throttled and submits did not execute
+    // within 60 s. Background reads now avoid Target.activateTarget; these
+    // switches remain necessary to keep submit and generation work live in
+    // the minimized, off-screen window. Do not remove them without live
+    // evidence that background submits still execute.
     // Each switch covers a distinct throttling vector, so all four stay:
     // - --disable-renderer-backgrounding: the background tab's renderer
     //   process is not deprioritised/suspended, so its JS keeps running.
@@ -110,13 +102,10 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
   if (mode === "headless") args.push("--headless=new");
-  // D8: background/headful windows start off-screen so a read-time tab
-  // activation (Target.activateTarget in src/browser/driver.js) does not
-  // have a visible window to steal. Whether Chrome also raises/focuses
-  // the window when a tab is activated is UNVERIFIED on Windows — no
-  // Page.bringToFront is used anywhere, and no focus behaviour may be
-  // claimed until that is checked live. See backlog D8.
-  if (mode === "background" || mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
+  // Background Chrome is minimized as well as parked off-screen. Reads do
+  // not activate its tabs; anti-throttling switches above keep them live.
+  if (mode === "background") args.push("--window-size=1440,1200", "--window-position=-2000,-2000", "--start-minimized");
+  if (mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");
   return args;
 }

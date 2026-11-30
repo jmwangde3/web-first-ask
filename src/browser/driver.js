@@ -101,13 +101,9 @@ export async function parkChallengedTab(cdp, sessionId) {
   }
 }
 
-// D8: activate the TAB (Target.activateTarget) so a throttled/frozen
-// background tab can be read. This deliberately does NOT call
-// Page.bringToFront: per the chrome-devtools-mcp N2 semantics, tab
-// activation and window focus are different things, and whether Chrome
-// also raises the window when a tab is activated is UNVERIFIED on Windows
-// (see the note in src/browser/launch.js) — do not claim background mode
-// is preserved until that is checked live.
+// D8: explicit tab activation for callers that intentionally use a visible
+// browser. Background reads must not activate a tab because Windows may
+// restore or raise the owning Chrome window.
 export async function activateTab(cdp, targetId, { timeoutMs = 15000 } = {}) {
   if (!cdp || typeof cdp.send !== "function") {
     throw new WfaError("CDP_REQUIRED", "A CDP client is required to activate a tab");
@@ -2288,13 +2284,10 @@ export async function submitTurn(cdp, sessionId, adapter, {
   return { submittedAt: now(), method: "enter", ackSamples };
 }
 
-export async function readTurnState(cdp, sessionId, adapter, { targetId } = {}) {
-  // D8: activate the tab before reading so a throttled/frozen background
-  // tab does not hang or return stale state. Best-effort: a failed
-  // activation must not fail the read — the evaluate below still reports
-  // whatever the page shows. No activation happens when the caller does
-  // not know the targetId.
-  if (targetId) {
+export async function readTurnState(cdp, sessionId, adapter, { targetId, activate = false } = {}) {
+  // Background reads must not activate a tab: Target.activateTarget can
+  // raise the owning Chrome window on Windows. Visible-mode callers opt in.
+  if (activate === true && targetId) {
     try { await activateTab(cdp, targetId); } catch {}
   }
 
@@ -2366,6 +2359,9 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId } = {}) 
       signedIn: Boolean(parsed.signedIn),
       signedOut: Boolean(parsed.signedOut),
       pageError,
+      extensionConsent: Boolean(parsed.extensionConsent),
+      waitingForInput: Boolean(parsed.waitingForInput),
+      completionBlocked: Boolean(parsed.completionBlocked),
       // D5: the evaluate returned a parseable page state, so the page
       // answered this read. The alive/dead classifier uses this to tell a
       // responsive-but-paused page from an unresponsive one.
@@ -2422,11 +2418,10 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   signal,
-  // D8: targetId of the tab being read, when the caller knows it. The tab
-  // is activated once before the first read so a throttled background tab
-  // does not hang the wait. Callers that do not know the targetId omit it
-  // and behaviour is unchanged.
+  // Target identity is diagnostic; activation is separately opt-in so a
+  // background completion read cannot raise the owning Chrome window.
   targetId = null,
+  activate = false,
   // D5 (coordinator wiring): pause tracker from stall-measurement.js.
   // Sampled once per poll; a throwing tracker must never break the wait.
   pauseTracker = null,
@@ -2476,11 +2471,9 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
     },
   });
 
-  // D8: activate the tab once, before the first read — not on every poll,
-  // so the window is not repeatedly disturbed while the turn runs.
-  // Best-effort: a failed activation must not fail the completion wait;
-  // the reads that follow still report whatever the page shows.
-  if (targetId) {
+  // Activation is opt-in; background reads stay attached to the target
+  // without restoring or raising Chrome.
+  if (activate === true && targetId) {
     try { await activateTab(cdp, targetId); } catch {}
   }
 
@@ -2595,6 +2588,24 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
         await sleep(pollIntervalMs);
         continue;
       }
+    }
+
+    // Extension-consent cards can carry their own message-actions. A visible
+    // provider waiting-for-input state is also a manual-intervention gate.
+    // Neither shape is a completed answer, and needs_human prevents one-off cleanup.
+    if (state.completionBlocked === true) {
+      return {
+        status: "needs_human",
+        reason: state.extensionConsent ? "extension_consent_required" : "provider_waiting_for_input",
+        text: belongs ? (state.answerText || "") : "",
+        elapsedMs: now() - startTime,
+        evidence: {
+          ...buildEvidence(state, now() - lastProgressAt),
+          extensionConsent: Boolean(state.extensionConsent),
+          waitingForInput: Boolean(state.waitingForInput),
+          completionBlocked: true,
+        },
+      };
     }
 
     // Tier 2 (post-ACK): all page errors, still protecting a current-turn answer

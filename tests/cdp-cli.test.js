@@ -1159,6 +1159,7 @@ test("launch.js: the argument list contains the shared switches for all browser 
     }
     assert.ok(args.includes("--disable-session-crashed-bubble"), `args for ${mode} must include --disable-session-crashed-bubble`);
     assert.ok(args.includes("--hide-crash-restore-bubble"), `args for ${mode} must include --hide-crash-restore-bubble`);
+    assert.equal(args.includes("--start-minimized"), mode === "background", `${mode} must only minimize background Chrome`);
     assert.ok(
       args.includes("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"),
       `args for ${mode} must include --force-webrtc-ip-handling-policy=disable_non_proxied_udp`

@@ -871,17 +871,11 @@ export async function runCdpTurn({
         const anchor = await ensureAnchor(cdp);
         anchorTargetId = anchor?.targetId ?? null;
       }
-      // R37/item 4 (N2): a freshly launched background-mode Chrome is
-      // a real headful window (off-screen at -2000,-2000; windowsHide
-      // only applies to headless launches) and Windows may give it the
-      // foreground when it is created — R36 live saw the foreground pid
-      // change 35316 -> 29316. Minimize it as soon as the anchor tab
-      // exists, before any navigation: a minimized window cannot hold
-      // the foreground. Only when THIS turn launched the browser
-      // (SAFE_START) and the effective mode is background; ADOPT is
-      // untouched (that window is already running). Best-effort: a
-      // failed minimize must never fail the turn.
-      if (recovery.action === "SAFE_START" && effectiveMode === "background" && anchorTargetId) {
+      // Background mode must keep the dedicated WFA Chrome window minimized
+      // whether this turn launched it or adopted an existing WFA profile.
+      // Apply the state before opening/navigating the work tab; failure must
+      // not fail the turn, but Windows acceptance must verify the result.
+      if (effectiveMode === "background" && anchorTargetId) {
         try {
           const info = await cdp.send("Browser.getWindowForTarget", { targetId: anchorTargetId }).catch(() => null);
           if (info && typeof info.windowId !== "undefined") {

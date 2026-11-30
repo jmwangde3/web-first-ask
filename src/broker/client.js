@@ -244,9 +244,9 @@ async function probeLivePage({ home, provider, conversationUrl, targetId, deps =
     const target = findMatchingLiveTarget(targets, targetId, conversationUrl, normalizedProvider);
     if (!target) return null;
     const attached = await attachTabFn(cdp, target.targetId, { timeoutMs: LIVE_PAGE_PROBE_TIMEOUT_MS });
-    // D8: hand the targetId to the read so the tab is activated before it
-    // is sampled; a throttled background tab must not hang the probe.
-    const pageState = await readStateFn(cdp, attached.sessionId, adapter, { targetId: target.targetId });
+    // Keep the diagnostic read attached to this target without activating
+    // its tab; Target.activateTarget may raise the minimized window on Windows.
+    const pageState = await readStateFn(cdp, attached.sessionId, adapter, { targetId: target.targetId, activate: false });
     return {
       targetId: target.targetId,
       url: target.url || conversationUrl || null,

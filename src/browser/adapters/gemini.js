@@ -864,6 +864,10 @@ export function buildReadStateJs() {
   }
 
   const title = document.title || "";
+  const extensionConsent = /(?:需要连接至?\\s*(?:Google\\s*)?(?:Workspace|Drive).{0,80}(?:扩展|extension)|(?:need to )?connect to (?:Google\\s*)?(?:Workspace|Drive).{0,80}extension)/i.test(answerText);
+  const pageText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
+  const waitingForInput = /(?:^|\\n)\\s*(?:正在等待你输入|等待你输入|waiting for your input)\\s*[。.!！]?\\s*(?:\\n|$)/i.test(pageText);
+  const completionBlocked = extensionConsent || waitingForInput;
   const hasChallenge = Boolean(
     document.querySelector('input[type="password"]') ||
     ${turnChallengeTitlePattern.toString()}.test(title)
@@ -915,6 +919,9 @@ export function buildReadStateJs() {
     stopVisible,
     editorEmpty,
     title,
+    extensionConsent,
+    waitingForInput,
+    completionBlocked,
     hasChallenge,
     loggedOut,
     signedIn,

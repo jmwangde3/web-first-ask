@@ -37,12 +37,11 @@ export function schedule(scheduler, turn) {
     reason = "global_busy";
   }
   if (reason) {
-    if (!scheduler.queued.has(turn.id)) {
-      scheduler.queued.set(turn.id, {
-        id: turn.id, provider: turn.provider, conversationId: turn.conversationId ?? null,
-        queuedAt: scheduler.now(),
-      });
-    }
+    const previous = scheduler.queued.get(turn.id);
+    scheduler.queued.set(turn.id, {
+      id: turn.id, provider: turn.provider, conversationId: turn.conversationId ?? null,
+      queuedAt: previous?.queuedAt ?? scheduler.now(), reason,
+    });
     return { accepted: false, reason };
   }
   scheduler.queued.delete(turn.id);

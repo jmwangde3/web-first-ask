@@ -45,6 +45,8 @@ function createEngineDeps({
   closedTargets = [],
   evalResults = [],
   counters = {},
+  windowCalls = [],
+  ensureAnchor = false,
 } = {}) {
   let urlIndex = 0;
   let targetIndex = 0;
@@ -71,6 +73,14 @@ function createEngineDeps({
         closedTargets.push(params.targetId);
         return { success: true };
       }
+      if (method === "Browser.getWindowForTarget") {
+        windowCalls.push({ method, params });
+        return { windowId: 77 };
+      }
+      if (method === "Browser.setWindowBounds") {
+        windowCalls.push({ method, params });
+        return {};
+      }
       return {};
     },
     close() {},
@@ -91,6 +101,7 @@ function createEngineDeps({
     }),
     connectCdp: async () => cdp,
     driver: {
+      ...(ensureAnchor ? { ensureAnchorTab: async () => ({ targetId: "anchor-target" }) } : {}),
       openTab: async (_cdp, url) => {
         openUrls.push(url);
         targetIndex += 1;
@@ -124,6 +135,19 @@ async function runEngine(home, conversationId, deps, extra = {}) {
     deps,
   });
 }
+
+test("background mode minimizes an adopted WFA Chrome window before opening the work tab", async () => {
+  await withHome(async home => {
+    const windowCalls = [];
+    const deps = createEngineDeps({ windowCalls, ensureAnchor: true });
+    const result = await runEngine(home, undefined, deps, { mode: "background" });
+    assert.equal(result.status, "completed");
+    assert.deepEqual(windowCalls, [
+      { method: "Browser.getWindowForTarget", params: { targetId: "anchor-target" } },
+      { method: "Browser.setWindowBounds", params: { windowId: 77, bounds: { windowState: "minimized" } } },
+    ]);
+  });
+});
 
 test("first turn opens the provider home; the next turn restores the stored conversation URL", async () => {
   await withHome(async (home) => {

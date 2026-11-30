@@ -9,6 +9,7 @@ import { createScheduler, schedule, release, snapshot } from "../src/broker/queu
 import { acquireInstanceLock, clearBrokerRecord, getBrokerPaths, isInstanceAlive,
   readBrokerRecord, writeBrokerRecord } from "../src/broker/lifecycle.js";
 import { startBroker } from "../src/broker/server.js";
+import { runBrokerCommand } from "../src/broker/cli.js";
 import { discoverBroker, ensureBroker, request, createTurn as remoteCreateTurn, getTurn, waitForTurn } from "../src/broker/client.js";
 import { hashPrompt, recordCommit } from "../src/broker/journal.js";
 import { recordRequest } from "../src/broker/request-store.js";
@@ -882,4 +883,37 @@ test("requestId replay returns 200 instead of 409 when turn is in orphan state; 
   assert.equal(unresolvedMissing.json.code, "PREVIOUSLY_SUBMITTED_UNCERTAIN");
   assert.equal(unresolvedMissing.json.error, "previously_submitted_uncertain");
   assert.equal(runs, 0);
+});
+
+
+test("broker ask forwards conversation-id and serializes only the matching provider conversation", async t => {
+  const home = await tempHome();
+  const gate = deferred();
+  const started = [];
+  const server = await startBroker({ home, mode: "tray", runner: { run: async turn => {
+    started.push(turn);
+    await gate.promise;
+    return { status: "completed", text: "ok" };
+  } } });
+  const record = { host: "127.0.0.1", port: server.port, token: server.token };
+  const stream = { write: () => true };
+  const submit = (prompt, conversationId, requestId) => runBrokerCommand([
+    "ask", "--provider", "chatgpt", "--prompt", prompt, "--request-id", requestId,
+    "--conversation-id", conversationId,
+  ], { home, ensureBroker: async () => record, stdout: stream, stderr: stream });
+  t.after(async () => { gate.resolve(); await server.close(); await rm(home, { recursive: true, force: true }); });
+
+  const first = await submit("first", "shared", "broker-cli-first");
+  await eventually(async () => (await request(record, "GET", "/status")).json.turns.some(turn => turn.id === first.turn.id && turn.state === "running"));
+  const second = await submit("second", "shared", "broker-cli-second");
+  const status = (await request(record, "GET", "/status")).json;
+  assert.equal(status.turns.find(turn => turn.id === first.turn.id).conversationId, "shared");
+  assert.equal(status.turns.find(turn => turn.id === second.turn.id).conversationId, "shared");
+  assert.equal(status.turns.find(turn => turn.id === second.turn.id).state, "queued");
+  assert.equal(status.scheduler.queued.find(turn => turn.id === second.turn.id).reason, "conversation_busy");
+  assert.equal(started.length, 1);
+
+  const independent = await submit("independent", "other", "broker-cli-independent");
+  await eventually(async () => (await request(record, "GET", "/status")).json.turns.some(turn => turn.id === independent.turn.id && turn.state === "running"));
+  assert.equal(started.length, 2, "a different conversation must run concurrently");
 });

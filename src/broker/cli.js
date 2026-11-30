@@ -24,7 +24,7 @@ import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskI
 import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
 
-const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "gemini-mode", "code-task-format", "download-dir", "file"]);
+const VALUE_FLAGS = new Set(["mode", "state", "timeout", "provider", "prompt", "prompt-file", "request-id", "conversation-id", "gemini-mode", "code-task-format", "download-dir", "file"]);
 
 // Side finding (2026-11-26 branch acceptance): `wfa broker status --json
 // | head -4` crashed with EPIPE because stdout.write to a closed pipe has
@@ -96,7 +96,7 @@ Commands:
   wfa broker stop [--json]
   wfa broker wait <id> [--timeout <s>] [--json]
   wfa broker ask --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
-                 [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
+                 [--conversation-id <id>] [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
                  [--gemini-mode <chat|task>] [--download-dir <dir>] [--file <path> ...] [--no-cleanup] [--code-task]
 
 Options:
@@ -112,12 +112,12 @@ Options:
   --prompt <text>         Prompt text to submit
   --prompt-file <path>    Path to prompt file
   --request-id <id>       Optional idempotency key (auto-generated UUID if omitted)
+  --conversation-id <id>  Optional named conversation key; serializes same-provider turns and retains the conversation
   --wait                  Wait for turn completion
-  --no-cleanup            Item 6 (§五.2): keep the one-off conversation instead of
+  --no-cleanup            Keep an unnamed one-off conversation instead of
                           auto-deleting it after a completed --wait turn.
-                          Broker asks name no conversation, so every broker
-                          turn is one-off; without --wait there is nothing
-                          to delete yet (the result is not in hand).
+                          Named --conversation-id sessions are always retained;
+                          without --wait there is no completed result to clean up.
   --code-task             Item 9 (§二.4): package the working tree as a
                           repository archive, attach it, and instruct the
                           provider to verify per its sandbox ability
@@ -668,6 +668,15 @@ async function handleBrokerAsk(argv, deps) {
     return { code: 2 };
   }
 
+  let conversationId = null;
+  if (options["conversation-id"] !== undefined) {
+    conversationId = String(options["conversation-id"]).trim();
+    if (!conversationId) {
+      stderr.write("wfa: INVALID_ARGUMENT: Option --conversation-id must be a non-empty string.\n");
+      return { code: 2 };
+    }
+  }
+
   let mode;
   if (options.mode) {
     mode = String(options.mode).toLowerCase();
@@ -843,6 +852,7 @@ async function handleBrokerAsk(argv, deps) {
       provider,
       prompt,
       requestId,
+      ...(conversationId !== null ? { conversationId } : {}),
       ...(mode ? { mode } : {}),
       // F1/F4: forwarded (only when set) so the broker turn carries them
       // to runCdpTurn; same shape as `wfa cdp ask`. Item 10: geminiMode
@@ -922,6 +932,7 @@ async function handleBrokerAsk(argv, deps) {
   let cleanup = null;
   if (
     waited?.turn?.state === "completed" &&
+    conversationId === null &&
     !options["no-cleanup"] &&
     typeof waited.turn.conversationUrl === "string" &&
     waited.turn.conversationUrl

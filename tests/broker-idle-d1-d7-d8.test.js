@@ -347,7 +347,7 @@ const normalState = {
 test("D8: readTurnState activates the tab before reading when targetId is given", async () => {
   const calls = [];
   const cdp = stateCdp(calls, normalState);
-  const state = await readTurnState(cdp, "session-1", chatgptAdapter, { targetId: "target-9" });
+  const state = await readTurnState(cdp, "session-1", chatgptAdapter, { targetId: "target-9", activate: true });
   assert.equal(state.answerText, "hello");
   assert.equal(state.parked, false);
   const activate = calls.find((call) => call.method === "Target.activateTarget");
@@ -362,17 +362,17 @@ test("D8: readTurnState activates the tab before reading when targetId is given"
   assert.equal(calls.some((call) => call.method === "Page.bringToFront"), false);
 });
 
-test("D8: readTurnState without targetId does not activate anything", async () => {
+test("D8: readTurnState does not activate a background target by default", async () => {
   const calls = [];
   const cdp = stateCdp(calls, normalState);
-  await readTurnState(cdp, "session-1", chatgptAdapter);
+  await readTurnState(cdp, "session-1", chatgptAdapter, { targetId: "target-9" });
   assert.equal(calls.some((call) => call.method === "Target.activateTarget"), false);
 });
 
 test("D8: a failed tab activation does not fail the read", async () => {
   const calls = [];
   const cdp = stateCdp(calls, normalState, { activateFails: true });
-  const state = await readTurnState(cdp, "session-1", chatgptAdapter, { targetId: "target-9" });
+  const state = await readTurnState(cdp, "session-1", chatgptAdapter, { targetId: "target-9", activate: true });
   assert.equal(state.answerText, "hello");
 });
 
@@ -393,6 +393,7 @@ test("D8: waitForCompletion activates the tab exactly once, before the first rea
     settleMs: 0,
     pollIntervalMs: 100,
     targetId: "target-8",
+    activate: true,
     now: () => virtualTime,
     sleep: async (ms) => { virtualTime += ms; },
   });
@@ -416,7 +417,7 @@ test("D8: waitForCompletion activates the tab exactly once, before the first rea
   assert.equal(calls2.some((call) => call.method === "Target.activateTarget"), false);
 });
 
-test("D8: broker live-page probe passes the targetId to the read so the tab is activated", async () => {
+test("D8: broker live-page probe reads its bound target without activating it", async () => {
   const readArgs = [];
   const mockDriver = {
     listPageTargets: async () => [
@@ -457,5 +458,5 @@ test("D8: broker live-page probe passes the targetId to the read so the tab is a
   assert.equal(diag.safeToResend, false);
   assert.equal(diag.livePage?.targetId, "target-7");
   assert.equal(readArgs.length, 1);
-  assert.deepEqual(readArgs[0][3], { targetId: "target-7" });
+  assert.deepEqual(readArgs[0][3], { targetId: "target-7", activate: false });
 });

@@ -200,15 +200,14 @@ inherit the challenged page.
 
 ---
 
-### D8 — reading a background tab can hang until the tab is activated (P2)
+### D8 — background reads must not restore or raise Chrome (P2)
 
-**Symptom.** A background tab can be throttled or frozen by Chrome, so a read hangs or returns stale state
-until the tab is activated.
+**Symptom.** An off-screen but non-minimized Chrome window can be raised by a read-time `Target.activateTarget`.
 
-**Expected.** Activate the tab before reading (or use a CDP call that does not require foreground), and keep the
-window from stealing focus — the window layer is what is currently unverified.
+**Expected.** Background Chrome starts minimized and off-screen; background reads use the attached CDP session
+without implicit tab activation. Explicit activation is opt-in for visible-browser callers.
 
-**Where.** `src/browser/driver.js` read path; `src/browser/launch.js` window placement.
+**Where.** `src/browser/driver.js` read path; `src/browser/launch.js` window placement; `src/broker/client.js` live-page probe.
 
 ---
 
@@ -456,7 +455,7 @@ and add randomized inter-batch long pauses for bulk operations.
 | D5 | Implemented 420 s liveness boundary plus bounded continued wait; positive pending count never completes | Real long-pause measurement remains required; 420 s is a classification boundary, not proof of a safe maximum |
 | D6 | Added composer-state capture for diagnostics; no completion inference is based on it | Original live failure is not reproduced in this sandbox |
 | D7 | Implemented challenge detection and best-effort tab parking | Live challenge page not exercised here |
-| D8 | Implemented one-time target activation before read | Windows OS foreground impact remains unverified |
+| D8 | Background launch and ADOPT paths minimize the WFA window; background reads do not implicitly activate targets | Live Windows `IsIconic` and foreground checks remain required |
 | D9 | Closed as not reproducible from the existing controlled evidence | Reopen only with a new reproducible trace |
 | D10 | Removed `--restore-last-session` from native Chrome launch | Live profile persistence/reload should be rechecked on Windows |
 | D11 | Implemented scoped bulk cleanup with one reusable provider tab and bounded pacing | Live deletion run not performed here |

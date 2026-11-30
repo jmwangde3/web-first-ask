@@ -19,7 +19,7 @@ function createStateCdp(getState) {
   };
 }
 
-function makeGeminiDom({ hasActions = false, actionsVisible = true, pendingNodes = 0, text = "Hello world" } = {}) {
+function makeGeminiDom({ hasActions = false, actionsVisible = true, pendingNodes = 0, text = "Hello world", pageText = "Ask Gemini" } = {}) {
   const actionsEl = hasActions
     ? { getBoundingClientRect: () => ({ width: actionsVisible ? 80 : 0, height: actionsVisible ? 24 : 0 }) }
     : null;
@@ -38,6 +38,7 @@ function makeGeminiDom({ hasActions = false, actionsVisible = true, pendingNodes
   };
   return {
     title: "Google Gemini",
+    body: { innerText: pageText, textContent: pageText },
     querySelectorAll(selector) {
       if (selector === "user-query") return [{}];
       if (selector === "model-response") return [lastModelEl];
@@ -72,6 +73,35 @@ test("gemini adapter: message-actions 缺失时 pending>0 返回 false，否则�
   const withActions = evalState(makeGeminiDom({ hasActions: true, actionsVisible: true, pendingNodes: 0 }));
   assert.equal(withActions.answerActionsVisible, true);
   assert.equal(withActions.pendingCount, 0);
+});
+
+test("Gemini Workspace consent is manual intervention, while an ordinary follow-up answer completes", async () => {
+  const evalState = (doc) => JSON.parse(new Function("document", "window", "return " + geminiAdapter.buildReadStateJs())(doc, {}));
+  const consent = evalState(makeGeminiDom({
+    hasActions: true,
+    text: "首先，您需要连接至 Workspace，以打开该扩展。",
+    pageText: "正在等待你输入",
+  }));
+  assert.equal(consent.answerActionsVisible, true);
+  assert.equal(consent.pendingCount, 0);
+  assert.equal(consent.extensionConsent, true);
+  assert.equal(consent.waitingForInput, true);
+  assert.equal(consent.completionBlocked, true);
+  const blocked = await waitForCompletion(createStateCdp(() => consent), "gemini-consent", geminiAdapter, {
+    baselineUserTurns: 0, baselineAnswerTurns: 0, settleMs: 0, hardTimeoutMs: 1000,
+  });
+  assert.equal(blocked.status, "needs_human");
+  assert.equal(blocked.reason, "extension_consent_required");
+
+  const ordinary = evalState(makeGeminiDom({
+    hasActions: true,
+    text: "Here is the answer. Would you like more details?",
+  }));
+  assert.equal(ordinary.completionBlocked, false);
+  const completed = await waitForCompletion(createStateCdp(() => ordinary), "gemini-normal", geminiAdapter, {
+    baselineUserTurns: 0, baselineAnswerTurns: 0, settleMs: 0, hardTimeoutMs: 1000,
+  });
+  assert.equal(completed.status, "completed");
 });
 
 test("readTurnState: 解析 pendingCount 并在缺省时兜底为 0", async () => {
