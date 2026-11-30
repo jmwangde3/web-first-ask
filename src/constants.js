@@ -37,6 +37,20 @@ export const BLOCKING_STATES = new Set([
   "cloudflare_blocked",
 ]);
 
+// Round 59 (F14): provider restriction signals — persistent account/provider
+// state, never a transient failure. A turn ending with one of these reasons
+// stops before submit, is never retried (deliberately absent from
+// FANOUT_RETRYABLE_REASONS), is surfaced prominently in CLI output (provider
+// + signal + evidence title/URL), and is recorded in the debug log.
+// login_required is deliberately NOT here: it is a recoverable user-action
+// state (log in, then retry) and stays fan-out retryable by design.
+export const PROVIDER_RESTRICTION_REASONS = Object.freeze(new Set([
+  "provider_limits_page",
+  "provider_restricted",
+  "provider_rate_limited",
+  "human_verification_required",
+]));
+
 export const DEFAULT_CONFIG = Object.freeze({
   askBridgePath: null,
   browserMode: "headless",

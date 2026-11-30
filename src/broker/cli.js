@@ -20,7 +20,7 @@ import { TURN_STATES } from "./turns.js";
 import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
-import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "../engines/cdp-engine.js";
+import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, restrictionSummary, formatRestrictionLines } from "../engines/cdp-engine.js";
 import { checkCodeTaskPackageFreshness as defaultCheckCodeTaskPackageFreshness } from "../repository-archive.js";
 import { deleteOneOffConversation as defaultDeleteOneOffConversation } from "../engines/cdp-cleanup.js";
 import { expandAttachmentInputs } from "../attachments.js";
@@ -153,6 +153,17 @@ Errors:
                              instead of waiting out --timeout. A limits page
                              is persistent account state, not a retryable
                              failure.
+  provider_restricted        Round 59 (F14): the provider showed an
+                             account-restriction signal (e.g. an account-
+                             restriction redirect); the turn fails fast
+                             before submit. Never retry or resend —
+                             persistent account state.
+  provider_rate_limited      Round 59 (F14): the provider reported a rate
+                             limit; the turn fails fast instead of waiting.
+                             Do not resend immediately.
+  human_verification_required Round 59 (F14): the provider showed a human-
+                             verification / CAPTCHA challenge; a person must
+                             act. Not a retryable failure.
   BROKER_LOCKED              Round 53 (D16): another broker still owns the
                              instance lock (e.g. right after wfa broker
                              stop); wait a few seconds and retry. It is not
@@ -609,13 +620,33 @@ async function waitForTurn({
     return { code: 0, turn };
   }
 
+  // Round 59 (F14): the restriction summary for this turn (null unless the
+  // reason is a restriction signal). It rides the JSON output top-level
+  // and the human-readable block below; the existing one-line ended line
+  // is kept (it is the failure contract).
+  const restriction = restrictionSummary({ provider: turn.provider, reason: turn.reason, evidence: turn.evidence });
   if (json) {
-    if (print) await writeJson(stdout, { ...turn, ...(extra ?? {}) });
+    if (print) await writeJson(stdout, { ...turn, ...(extra ?? {}), ...(restriction ? { restriction } : {}) });
   } else {
     const warning = turn.sendCommittedAt ? " (prompt was already sent; do not resend)" : "";
     stderr.write(`[broker] turn ${turnId} ended with state=${state} reason=${turn.reason || ""}${warning}\n`);
+    for (const line of formatRestrictionLines(restriction, "[broker]")) stderr.write(`${line}\n`);
   }
-  return { code: 1, turn };
+  // Round 59 (F14): a failed turn must reach the debug log — main()
+  // records only when the handler returns an error object, and a returned
+  // turn failure carried none, so no entry was ever written for a failed
+  // turn. The code is the turn reason uppercased; the message carries the
+  // restriction evidence when present and never prompt/response text.
+  return {
+    code: 1,
+    turn,
+    error: new WfaError(
+      String(turn.reason || "turn_failed").toUpperCase().replace(/[^A-Z0-9_]/g, "_"),
+      restriction
+        ? `Turn failed: ${restriction.reason} for ${restriction.provider} (signal: ${restriction.signal}${restriction.title ? `, title: "${restriction.title}"` : ""}${restriction.url ? `, url: "${restriction.url}"` : ""}) — stopped before submit; do not retry or resend.`
+        : `Turn ended ${state}: ${turn.reason || "unknown"}`,
+    ),
+  };
 }
 
 async function handleWait(argv, deps) {
@@ -1003,7 +1034,11 @@ async function handleBrokerAsk(argv, deps) {
   // the turn text, and the cleanup lines went to stderr above).
   if (options.json) {
     if (waited.turn) {
-      await writeJson(stdout, { ...waited.turn, ...(codeTask ? { codeTask } : {}), ...(cleanup ? { cleanup } : {}) });
+      // Round 59 (F14): waitForTurn prints the restriction itself in human
+      // mode, but in --json mode it prints nothing (print:false above) —
+      // the restriction rides this single final document instead.
+      const restriction = restrictionSummary({ provider: waited.turn.provider, reason: waited.turn.reason, evidence: waited.turn.evidence });
+      await writeJson(stdout, { ...waited.turn, ...(codeTask ? { codeTask } : {}), ...(cleanup ? { cleanup } : {}), ...(restriction ? { restriction } : {}) });
     } else {
       await writeJson(stdout, { error: "TIMEOUT", turnId, timeoutSec, ...(codeTask ? { codeTask } : {}) });
     }

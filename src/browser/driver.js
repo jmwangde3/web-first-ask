@@ -312,6 +312,7 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   let lastHasPassword = false;
   let consecutiveChallenged = 0;
   let consecutiveLimits = 0;
+  let consecutiveRestricted = 0;
 
   const challengePattern = challengePatternFor(adapter);
   // D15: the provider usage-limits page (observed: Gemini "查看服务使用限制").
@@ -321,6 +322,10 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   // challenge title, so the title pattern alone never fires on it — the
   // URL is the signal. Same park, same HUMAN_VERIFICATION_REQUIRED error.
   const sorryUrlPattern = /\/sorry(?:\/|$|\?)/i;
+  // F14 (round 59): an account-restriction redirect (observed live: Gemini
+  // app → myaccount.google.com/restrictions/280, round-56 D9 probe).
+  // Same convention as the /sorry pattern — the URL is the signal.
+  const restrictionUrlPattern = /myaccount\.google\.com\/restrictions(?:\/|$|\?)/i;
 
   while (now() - startTime < timeoutMs) {
     if (signal?.aborted) {
@@ -367,13 +372,40 @@ export async function waitForEditor(cdp, sessionId, adapter, {
             const err = new WfaError(
               "HUMAN_VERIFICATION_REQUIRED",
               `Human verification required for ${adapter.id} (title: "${lastTitle}")`,
-              { details: { title: lastTitle, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: park.parked } }
+              { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: park.parked } }
             );
             err.title = lastTitle;
+            err.url = lastUrl;
             throw err;
           }
         } else {
           consecutiveChallenged = 0;
+        }
+
+        // F14 (round 59): an account-restriction redirect (observed live:
+        // Gemini app → myaccount.google.com/restrictions/280, round-56 D9
+        // probe). The URL is the signal — the restrictions page title ALSO
+        // matches the limits pattern ("查看服务使用限制"), so this check
+        // must run BEFORE the limits check or the redirect would be
+        // misreported as a usage-limits page. Same 2-consecutive-poll +
+        // non-empty-body discipline as D15; a page with a live editor
+        // already returned above. Persistent account state, not something
+        // a retry should re-inherit — provider_restricted is deliberately
+        // absent from FANOUT_RETRYABLE_REASONS, like provider_limits_page.
+        if (restrictionUrlPattern.test(val.url || "") && lastBodyLength > 0) {
+          consecutiveRestricted += 1;
+          if (consecutiveRestricted >= 2) {
+            const err = new WfaError(
+              "PROVIDER_RESTRICTED",
+              `Provider account restricted for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
+              { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, signal: "account_restriction", bodyLength: lastBodyLength } }
+            );
+            err.title = lastTitle;
+            err.url = lastUrl;
+            throw err;
+          }
+        } else {
+          consecutiveRestricted = 0;
         }
 
         // D15: a settled usage-limits page has no composer editor and never
@@ -391,9 +423,10 @@ export async function waitForEditor(cdp, sessionId, adapter, {
             const err = new WfaError(
               "PROVIDER_LIMITS_PAGE",
               `Provider usage-limits page for ${adapter.id} (title: "${lastTitle}")`,
-              { details: { title: lastTitle, adapter: adapter.id, limitsPage: true, bodyLength: lastBodyLength } }
+              { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, signal: "usage_limits", limitsPage: true, bodyLength: lastBodyLength } }
             );
             err.title = lastTitle;
+            err.url = lastUrl;
             throw err;
           }
         } else {
@@ -401,7 +434,7 @@ export async function waitForEditor(cdp, sessionId, adapter, {
         }
       }
     } catch (err) {
-      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "PROVIDER_LIMITS_PAGE") throw err;
+      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "PROVIDER_LIMITS_PAGE" || err?.code === "PROVIDER_RESTRICTED") throw err;
     }
     await sleep(pollIntervalMs);
   }
@@ -415,9 +448,26 @@ export async function waitForEditor(cdp, sessionId, adapter, {
     const err = new WfaError(
       "HUMAN_VERIFICATION_REQUIRED",
       `Human verification required for ${adapter.id} (title: "${lastTitle}")`,
-      { details: { title: lastTitle, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: park.parked } }
+      { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: park.parked } }
     );
     err.title = lastTitle;
+    err.url = lastUrl;
+    throw err;
+  }
+
+  // F14: same D7 precedent as the challenge check above — a restrictions URL
+  // observed when the loop ends is a navigation fact, not a transient
+  // title, so it is reported as a restriction rather than EDITOR_NOT_FOUND.
+  // (The limits title deliberately has no timeout-path check: D15 requires
+  // a settled non-empty body, and an unsettled page must stay EDITOR_NOT_FOUND.)
+  if (restrictionUrlPattern.test(lastUrl)) {
+    const err = new WfaError(
+      "PROVIDER_RESTRICTED",
+      `Provider account restricted for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
+      { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, signal: "account_restriction", bodyLength: lastBodyLength } }
+    );
+    err.title = lastTitle;
+    err.url = lastUrl;
     throw err;
   }
 

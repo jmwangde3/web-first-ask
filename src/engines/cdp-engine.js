@@ -5,6 +5,7 @@ import { recoverBrowser } from "../browser/recovery.js";
 import { connectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
 import { classifyRunError } from "../browser/driver.js";
+import { PROVIDER_RESTRICTION_REASONS } from "../constants.js";
 import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
@@ -1891,6 +1892,65 @@ export function fanoutRunState(results) {
   return "failed";
 }
 
+// Round 59 (F14): the provider-restriction rule. A turn whose reason is in
+// PROVIDER_RESTRICTION_REASONS stopped before submit because the provider
+// showed a risk-control / restriction signal; it is persistent
+// account/provider state, never retried, and must be reported to the user
+// at once — prominently in CLI output (provider + signal + evidence
+// title/URL) and in the debug log, never buried or swallowed by the
+// broker/fan-out path. The summary is null for non-restriction results.
+// The signal label comes from evidence.signal when the detector set it
+// (usage_limits, account_restriction); otherwise it is derived from the
+// reason (rate_limit, human_verification). Title/URL are carried only
+// when the evidence has them — the waitForCompletion rate-limit path, for
+// example, reports a title but no URL.
+export function restrictionSummary({ provider, reason, evidence } = {}) {
+  const normalizedReason = String(reason ?? "").toLowerCase();
+  if (!PROVIDER_RESTRICTION_REASONS.has(normalizedReason)) return null;
+  const derivedSignal = normalizedReason === "provider_rate_limited"
+    ? "rate_limit"
+    : normalizedReason === "human_verification_required"
+      ? "human_verification"
+      : normalizedReason;
+  return {
+    provider: provider ?? null,
+    reason: normalizedReason,
+    signal: typeof evidence?.signal === "string" && evidence.signal ? evidence.signal : derivedSignal,
+    title: typeof evidence?.title === "string" && evidence.title ? evidence.title : null,
+    url: typeof evidence?.url === "string" && evidence.url ? evidence.url : null,
+  };
+}
+
+// The prominent human-readable restriction block: one line per fact, so it
+// cannot be missed in a scroll of per-provider lines. Returns [] when the
+// result is not a restriction. The prefix matches the calling surface
+// ("[cdp]" for cdp ask/fan-out, "[broker]" for broker ask/wait).
+export function formatRestrictionLines(summary, prefix = "[cdp]") {
+  if (!summary) return [];
+  const lines = [
+    `${prefix} RESTRICTION: provider=${summary.provider ?? "?"} reason=${summary.reason} signal=${summary.signal}`,
+  ];
+  const evidence = [
+    ...(summary.title ? [`title="${summary.title}"`] : []),
+    ...(summary.url ? [`url="${summary.url}"`] : []),
+  ].join(" ");
+  if (evidence) lines.push(`${prefix} RESTRICTION: ${evidence}`);
+  lines.push(`${prefix} RESTRICTION: stopped before submit; do not retry or resend (persistent account/provider state).`);
+  return lines;
+}
+
+// The top-level restriction flag for a fan-out run: one summary per
+// restricted provider, in run order. Empty array when nothing is restricted.
+export function fanoutRestrictions(results = []) {
+  return results
+    .map((entry) => restrictionSummary({
+      provider: entry?.provider,
+      reason: entry?.reason,
+      evidence: entry?.restriction ?? entry?.evidence ?? null,
+    }))
+    .filter(Boolean);
+}
+
 function fanoutEnvelope({ provider, requestId, conversationId, result, error = null, completedAt = null }) {
   // R35/W3: the envelope is a second lossy layer — it used to copy only
   // a fixed field set, so the submission diagnosis failed() now carries
@@ -1916,6 +1976,17 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
     return out;
   };
   if (error) {
+    // Round 59 (F14): the restriction evidence rides the error the same way
+    // the diagnosis fields do — a thrown restriction (e.g. a limits page
+    // thrown by waitForEditor) carries its evidence on error.details, and
+    // without this passthrough the envelope would drop it again on the way
+    // into the batch product (the R35/W3 lossy-layer lesson).
+    // fanoutRecordEnvelope strips only text, so it persists to fanout.json.
+    const errorRestriction = restrictionSummary({
+      provider,
+      reason: String(error?.code ?? "fanout_provider_error").toLowerCase(),
+      evidence: error?.details ?? error?.turn?.evidence ?? null,
+    });
     return {
       provider, requestId, conversationId: conversationId ?? null, turnId: null,
       status: "failed",
@@ -1932,8 +2003,16 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
       elapsedMs: null, resultPath: null,
       attempts: [],
       ...diagnosisFields(error),
+      ...(errorRestriction ? { restriction: errorRestriction } : {}),
     };
   }
+  // Round 59 (F14): same passthrough on the result branch — a returned
+  // restriction turn carries its evidence on result.evidence.
+  const resultRestriction = restrictionSummary({
+    provider,
+    reason: result?.reason,
+    evidence: result?.evidence ?? null,
+  });
   return {
     provider, requestId, conversationId: conversationId ?? null,
     turnId: result?.id ?? result?.turnId ?? null,
@@ -1962,6 +2041,7 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
     // (the R35/W3 lossy-layer lesson). fanoutRecordEnvelope strips
     // only text, so it persists to fanout.json.
     ...(result?.repoFallback ? { repoFallback: result.repoFallback } : {}),
+    ...(resultRestriction ? { restriction: resultRestriction } : {}),
   };
 }
 
@@ -2174,6 +2254,10 @@ export async function runCdpFanout({
   });
   await Promise.all(workers);
 
+  // Round 59 (F14): top-level restriction flag, derived from the settled
+  // envelopes (each carries its restriction passthrough when restricted).
+  const restrictions = fanoutRestrictions(results);
+
   const record = {
     version: 1, kind: "fanout", runId: String(runId), runDir, createdAt,
     promptSha256, mode, serial: Boolean(serial), concurrency,
@@ -2183,6 +2267,13 @@ export async function runCdpFanout({
     hardTimeoutMs: hardTimeoutMs ?? null, minIntervalMs: minIntervalMs ?? null,
     state: fanoutRunState(results),
     results: results.map((envelope) => fanoutRecordEnvelope(envelope)),
+    // Round 59 (F14): the restriction flag at the top of the overall
+    // result — one summary per restricted provider, so a restricted
+    // sibling cannot be buried in the per-provider list. Absent when
+    // nothing is restricted, so unrestricted records are byte-identical
+    // to before. Siblings continue only if unaffected (the worker pool
+    // above never aborts a provider on another provider's failure).
+    ...(restrictions.length ? { restrictions } : {}),
   };
   // Attach the answer text only for artifact writing; it is stripped from
   // the persisted record by writeFanoutArtifacts.
@@ -2193,7 +2284,7 @@ export async function runCdpFanout({
     const { _text, ...rest } = envelope;
     return { ...rest, resultPath: savedEntry?.resultPath ?? null };
   });
-  return { runId: String(runId), runDir, state: saved.state, promptSha256, results: publicResults, record: saved };
+  return { runId: String(runId), runDir, state: saved.state, promptSha256, results: publicResults, record: saved, ...(restrictions.length ? { restrictions } : {}) };
 }
 
 // Retry exactly one provider of a recorded fan-out run. The prompt must be
@@ -2297,6 +2388,13 @@ export async function retryFanoutProvider({
   delete updated.text;
   loaded.results = loaded.results.map((item) => (item.provider === normalized ? updated : item));
   loaded.state = fanoutRunState(loaded.results.map((item) => ({ status: item.status })));
+  // Round 59 (F14): recompute the top-level restriction flag — a retry can
+  // introduce a restriction (e.g. the retried provider hits a limits page),
+  // and the persisted record must not keep the pre-retry flag. Absent when
+  // nothing is restricted.
+  const updatedRestrictions = fanoutRestrictions(loaded.results);
+  if (updatedRestrictions.length) loaded.restrictions = updatedRestrictions;
+  else delete loaded.restrictions;
   loaded.updatedAt = new Date().toISOString();
   const runDirPath = runDir ? path.resolve(runDir) : path.resolve(loaded.runDir);
   const saved = await writeFanoutArtifacts({ runDir: runDirPath, record: loaded });

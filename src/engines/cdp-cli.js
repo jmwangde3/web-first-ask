@@ -16,7 +16,7 @@ import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
-import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat } from "./cdp-engine.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, restrictionSummary, formatRestrictionLines, fanoutRestrictions } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { checkCodeTaskPackageFreshness as defaultCheckCodeTaskPackageFreshness } from "../repository-archive.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
@@ -315,6 +315,17 @@ Errors:
                              instead of waiting out --timeout. A limits page
                              is persistent account state, not a retryable
                              failure.
+  provider_restricted        Round 59 (F14): the provider showed an
+                             account-restriction signal (e.g. an account-
+                             restriction redirect); the turn fails fast
+                             before submit. Never retry or resend —
+                             persistent account state.
+  provider_rate_limited      Round 59 (F14): the provider reported a rate
+                             limit; the turn fails fast instead of waiting.
+                             Do not resend immediately.
+  human_verification_required Round 59 (F14): the provider showed a human-
+                             verification / CAPTCHA challenge; a person must
+                             act. Not a retryable failure.
   BROKER_LOCKED              Round 53 (D16): another broker still owns the
                              instance lock (e.g. right after wfa broker
                              stop); wait a few seconds and retry. It is not
@@ -894,6 +905,12 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
     return {
       id: turn.id ?? turnId, status: turn.state, reason: turn.reason ?? null,
       text: turn.text ?? "", conversationUrl: turn.conversationUrl ?? "",
+      // Round 59 (F14): the turn record carries evidence (engine -> runner
+      // -> broker turn record), but this reassembly dropped it, so the
+      // fan-out envelope lost the restriction evidence (title/URL) — the
+      // same drop pattern as the round-14 geminiMode and round-45 F4
+      // downloads losses. Copy it unconditionally (null when absent).
+      evidence: turn.evidence ?? null,
       // R43/item 2: the broker turn record carries the bound tab
       // (engine -> runner -> broker finish patch); the fan-out envelope
       // needs it so fanout.json can drive a bound read-back of the child.
@@ -1098,21 +1115,65 @@ async function cleanupFanoutResults({ fanout, options, home, deps, stderr }) {
   }
 }
 
+// Round 59 (F14): the error object a failed turn/fan-out returns so main()
+// records it in the default-ON debug log. A returned turn failure used to
+// carry no error object, so ctx.failure was never set and no debug-log
+// entry was ever written for a failed turn — only thrown errors were
+// recorded. The code is the turn reason uppercased (or FANOUT_FAILED for
+// a fan-out run, whose message names each provider's outcome); the message
+// carries the restriction evidence when present and never prompt/response
+// text (evidence titles/URLs only).
+function turnFailureError({ provider, status, reason, evidence } = {}) {
+  const restriction = restrictionSummary({ provider, reason, evidence });
+  const code = String(reason || "turn_failed").toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+  const message = restriction
+    ? `Turn failed: ${restriction.reason} for ${restriction.provider} (signal: ${restriction.signal}${restriction.title ? `, title: "${restriction.title}"` : ""}${restriction.url ? `, url: "${restriction.url}"` : ""}) — stopped before submit; do not retry or resend.`
+    : `Turn ended ${status}: ${reason || "unknown"}`;
+  return new WfaError(code, message);
+}
+
+function fanoutFailureError(fanout) {
+  const outcomes = (fanout?.results ?? [])
+    .map((entry) => `${entry?.provider ?? "?"}=${entry?.reason ?? entry?.status ?? "unknown"}`)
+    .join(", ");
+  return new WfaError(
+    "FANOUT_FAILED",
+    `Fan-out ended ${fanout?.state ?? "failed"}: ${outcomes || "no results"}`,
+  );
+}
+
 async function printFanout({ fanout, options, stdout }) {
+  // Round 59 (F14): the restriction flag at the top of the overall result.
+  // Prefer the engine's top-level flag; derive from the envelopes when
+  // the caller built the fan-out object itself (retry path).
+  const restrictions = Array.isArray(fanout.restrictions)
+    ? fanout.restrictions
+    : fanoutRestrictions(fanout.results);
   if (options.json) {
     await writeJson(stdout, {
       runId: fanout.runId, runDir: fanout.runDir, state: fanout.state,
       promptSha256: fanout.promptSha256,
       results: fanout.results.map((result) => fanoutResultSummary(result)),
+      ...(restrictions.length ? { restrictions } : {}),
     });
     return;
   }
   stdout.write(`[cdp] fanout ${fanout.runId} state=${fanout.state} providers=${fanout.results.map((r) => r.provider).join(",")}\n`);
+  for (const summary of restrictions) {
+    for (const line of formatRestrictionLines(summary)) stdout.write(`${line}\n`);
+  }
   for (const result of fanout.results) {
     stdout.write(`[cdp] ${result.provider}: ${result.status}${result.reason ? ` (${result.reason})` : ""}${result.resultPath ? ` -> ${result.resultPath}` : ""}\n`);
     if (result.staged) stdout.write(`[cdp] ${result.provider} stageRoot: ${result.staged.stageRoot}\n`);
     if (result.status !== "completed") {
-      stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
+      // Round 59 (F14): never suggest a retry for a restricted provider —
+      // the restriction is persistent account/provider state, and the
+      // retry gate would refuse it anyway. Other failures keep the hint.
+      if (restrictions.some((summary) => summary.provider === result.provider)) {
+        stdout.write(`[cdp] ${result.provider} is restricted (${result.reason}); do not retry — persistent account/provider state\n`);
+      } else {
+        stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
+      }
     }
   }
   stdout.write(`[cdp] run record: ${path.join(fanout.runDir, "fanout.json")}\n`);
@@ -1166,7 +1227,13 @@ async function handleFanout({ options, prompt, attachedFiles, mode, geminiMode, 
     providers: String(options.providers).split(","),
   });
   await printFanout({ fanout, options, stdout });
-  return { code: fanout.state === "completed" ? 0 : 1, result: fanout };
+  return {
+    code: fanout.state === "completed" ? 0 : 1,
+    result: fanout,
+    // Round 59 (F14): a failed fan-out must reach the debug log (see
+    // turnFailureError above — a returned failure carried no error).
+    ...(fanout.state === "completed" ? {} : { error: fanoutFailureError(fanout) }),
+  };
 }
 
 // R43/item 1 (N4 trio): one command, same question to ChatGPT + Gemini.
@@ -1231,6 +1298,11 @@ async function handleTrio({ options, prompt, attachedFiles, mode, geminiMode, ha
     promptSha256: fanout.promptSha256, state: fanout.state, results: fanout.results,
   });
   const { comparisonPath } = await writeComparisonFn({ runDir: fanout.runDir, markdown });
+  // Round 59 (F14): same restriction flag as printFanout — trio prints its
+  // own lines, so it derives the flag from the envelopes here.
+  const restrictions = Array.isArray(fanout.restrictions)
+    ? fanout.restrictions
+    : fanoutRestrictions(fanout.results);
   if (options.json) {
     await writeJson(stdout, {
       parentTaskId: requestId, runId: fanout.runId, runDir: fanout.runDir,
@@ -1238,13 +1310,21 @@ async function handleTrio({ options, prompt, attachedFiles, mode, geminiMode, ha
       firstReturned: summary.firstReturned,
       comparisonPath,
       results: fanout.results.map((result) => fanoutResultSummary(result)),
+      ...(restrictions.length ? { restrictions } : {}),
     });
   } else {
     stdout.write(`[cdp] trio ${fanout.runId} state=${fanout.state} parent=${requestId}\n`);
+    for (const restriction of restrictions) {
+      for (const line of formatRestrictionLines(restriction)) stdout.write(`${line}\n`);
+    }
     for (const result of fanout.results) {
       stdout.write(`[cdp] ${result.provider}: ${result.status}${result.reason ? ` (${result.reason})` : ""}${result.turnId ? ` task=${result.turnId}` : ""}${result.resultPath ? ` -> ${result.resultPath}` : ""}\n`);
       if (result.status !== "completed") {
-        stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
+        if (restrictions.some((restriction) => restriction.provider === result.provider)) {
+          stdout.write(`[cdp] ${result.provider} is restricted (${result.reason}); do not retry — persistent account/provider state\n`);
+        } else {
+          stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
+        }
       }
     }
     stdout.write(`[cdp] first returned: ${summary.firstReturned ?? "none"}\n`);
@@ -1254,6 +1334,7 @@ async function handleTrio({ options, prompt, attachedFiles, mode, geminiMode, ha
   return {
     code: fanout.state === "completed" ? 0 : 1,
     result: { ...fanout, parentTaskId: requestId, comparisonPath, firstReturned: summary.firstReturned },
+    ...(fanout.state === "completed" ? {} : { error: fanoutFailureError(fanout) }),
   };
 }
 
@@ -1284,7 +1365,22 @@ async function handleFanoutRetry({ options, prompt, home, geminiMode, deps, stdo
   await stageFanoutResults({ fanout, options, home, deps, stderr });
   await cleanupFanoutResults({ fanout, options, home, deps, stderr });
   await printFanout({ fanout, options, stdout });
-  return { code: result.status === "completed" ? 0 : 1, result };
+  return {
+    code: result.status === "completed" ? 0 : 1,
+    result,
+    // Round 59 (F14): a failed retry must reach the debug log (see
+    // turnFailureError above). The envelope carries the restriction
+    // summary on result.restriction, which restrictionSummary reads as
+    // evidence (signal/title/url).
+    ...(result.status === "completed" ? {} : {
+      error: turnFailureError({
+        provider: result.provider,
+        status: result.status,
+        reason: result.reason,
+        evidence: result.restriction ?? result.evidence ?? null,
+      }),
+    }),
+  };
 }
 
 // R34/W3: attach the submission diagnosis to a SUBMISSION_NOT_CONFIRMED
@@ -2005,6 +2101,12 @@ async function handleAsk(argv, deps, extra = {}) {
     }
   }
 
+  // Round 59 (F14): the restriction summary for this turn (null unless the
+  // reason is a restriction signal). It rides the JSON output top-level
+  // and the human-readable block below; the existing one-line reason is
+  // kept (it is the failure contract).
+  const restriction = restrictionSummary({ provider: result.provider, reason: result.reason, evidence: result.evidence });
+
   if (stagedResult) {
     const firstNonEmptyLine = rawText.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) || "";
     const summary = firstNonEmptyLine.length > 200 ? `${firstNonEmptyLine.slice(0, 200)}...` : firstNonEmptyLine;
@@ -2017,6 +2119,7 @@ async function handleAsk(argv, deps, extra = {}) {
         summary,
         textBytes,
         staged: stagedResult,
+        ...(restriction ? { restriction } : {}),
       };
       await writeJson(stdout, jsonOutput);
     } else {
@@ -2031,7 +2134,7 @@ async function handleAsk(argv, deps, extra = {}) {
       }
     }
   } else if (options.json) {
-    await writeJson(stdout, result);
+    await writeJson(stdout, restriction ? { ...result, restriction } : result);
   } else {
     const elapsedSec = (elapsedMs / 1000).toFixed(1);
     stdout.write(`[cdp] provider=${provider} status=${result.status} elapsed=${elapsedSec}s\n`);
@@ -2039,6 +2142,7 @@ async function handleAsk(argv, deps, extra = {}) {
       stdout.write(`${result.text}${result.text.endsWith("\n") ? "" : "\n"}`);
     } else if (result.status !== "completed" && result.reason) {
       stderr.write(`[cdp] reason: ${result.reason}\n`);
+      for (const line of formatRestrictionLines(restriction)) stderr.write(`${line}\n`);
     }
   }
 
@@ -2056,7 +2160,20 @@ async function handleAsk(argv, deps, extra = {}) {
     stderr.write("[cdp] warning: prompt was already sent; do not resend\n");
   }
 
-  return { code: result.status === "completed" ? 0 : 1, result };
+  return {
+    code: result.status === "completed" ? 0 : 1,
+    result,
+    // Round 59 (F14): a failed turn must reach the debug log (see
+    // turnFailureError above — a returned turn failure carried no error).
+    ...(result.status === "completed" ? {} : {
+      error: turnFailureError({
+        provider: result.provider,
+        status: result.status,
+        reason: result.reason,
+        evidence: result.evidence,
+      }),
+    }),
+  };
 }
 
 // F3: extract FILE: blocks from a saved provider answer to disk, with
