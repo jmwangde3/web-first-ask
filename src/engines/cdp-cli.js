@@ -1024,7 +1024,7 @@ async function stageFanoutResults({ fanout, options, home, deps, stderr }) {
 // cleanup failure never fails the ask — the answers are already in hand.
 // Deletes run sequentially, one provider at a time, so only one browser
 // recovery happens at once.
-async function cleanupFanoutResults({ fanout, options, home, deps, stderr }) {
+async function cleanupFanoutResults({ fanout, options, mode = "background", home, deps, stderr }) {
   if (options["no-cleanup"]) return;
   const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
   for (const result of fanout.results) {
@@ -1037,6 +1037,7 @@ async function cleanupFanoutResults({ fanout, options, home, deps, stderr }) {
         home,
         provider: result.provider,
         conversationUrl: result.conversationUrl,
+        ...(mode === "visible" ? { activateTabForDelete: true } : {}),
         ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
         ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
         ...(deps.driver ? { driver: deps.driver } : {}),
@@ -1119,7 +1120,7 @@ async function runFanoutOnce({ options, prompt, attachedFiles, mode, geminiMode,
   // R43/item 2: target binding of each child's final turn.
   await bindFanoutChildTargets({ results: fanout.results, home, deps });
   await stageFanoutResults({ fanout, options, home, deps, stderr });
-  await cleanupFanoutResults({ fanout, options, home, deps, stderr });
+  await cleanupFanoutResults({ fanout, options, mode, home, deps, stderr });
   return fanout;
 }
 
@@ -1832,6 +1833,7 @@ async function handleAsk(argv, deps) {
         home,
         provider,
         conversationUrl: turn.conversationUrl,
+        ...(result.mode === "visible" ? { activateTabForDelete: true } : {}),
         ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
         ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
         ...(deps.driver ? { driver: deps.driver } : {}),

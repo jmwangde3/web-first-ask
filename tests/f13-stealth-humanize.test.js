@@ -12,11 +12,12 @@ import {
   dispatchTrustedClick,
   ensureIsolatedWorld,
   evaluatePage,
+  moveMouseTo,
   randomPointInRect,
   resolveHostTimezone,
   shouldOverrideTimezone,
 } from "../src/browser/humanize.js";
-import { runCdpCleanup } from "../src/engines/cdp-cleanup.js";
+import { makeDeleteConversation, runCdpCleanup } from "../src/engines/cdp-cleanup.js";
 
 // --- Chrome launch flags ---
 // R14 item 1 (2026-11-27, round 14): the four background anti-throttling
@@ -333,4 +334,94 @@ test("F13 inter-batch pause: cleanup waits 10-20s between sessions and 4-6s betw
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+async function runTwoPhaseDelete({ activateTabForDelete = false } = {}) {
+  const calls = [];
+  const rect = { x: 100, y: 200, width: 60, height: 30 };
+  const cdp = {
+    send: async (method, params, sessionId) => {
+      calls.push({ method, params, sessionId });
+      if (method !== "Runtime.evaluate") return {};
+
+      let value = { success: true };
+      if (params.expression === "RECT") {
+        value = { success: true, rect };
+      } else if (params.expression === "PHASE1") {
+        value = {
+          success: true,
+          rect,
+          preClickMenuToken: "menu-token",
+          menuButton: { tag: "button" },
+          visibilityState: "visible",
+          hasFocus: true,
+          readyState: "complete",
+        };
+      } else if (params.expression === "HOVER") {
+        value = { success: true, readyState: "complete", hovered: true };
+      } else if (params.expression === "PHASE2") {
+        value = { success: true, menuSeenAt: Date.now() };
+      }
+      return { result: { value } };
+    },
+  };
+  const driver = {
+    openTab: async () => ({
+      targetId: "delete-target",
+      sessionId: "delete-session",
+    }),
+    activateTab: async (_cdp, targetId) => {
+      calls.push({ method: "Target.activateTarget", params: { targetId } });
+    },
+    moveMouseTo,
+    dispatchTrustedClick,
+  };
+  const adapter = {
+    buildDeleteButtonRectJs: () => "RECT",
+    buildDeleteMenuButtonJs: () => "PHASE1",
+    buildDeleteHoverCheckJs: () => "HOVER",
+    buildDeleteMenuPollJs: () => "PHASE2",
+    buildDeleteConversationJs: () => "LEGACY",
+  };
+  const del = makeDeleteConversation({
+    cdp,
+    driver,
+    adapters: { chatgpt: adapter },
+    sleep: async () => {},
+    random: () => 0,
+    activateTabForDelete,
+  });
+  const result = await del({
+    provider: "chatgpt",
+    conversationUrl: "https://chatgpt.com/c/test",
+  });
+  await del.close();
+  return { result, calls };
+}
+
+test("P2 background cleanup: trusted deletion does not activate or foreground Chrome", async () => {
+  const { result, calls } = await runTwoPhaseDelete();
+  assert.equal(result.success, true);
+  assert.equal(calls.some((c) => c.method === "Target.activateTarget"), false);
+  assert.equal(calls.some((c) => c.method === "Page.bringToFront"), false);
+
+  const focusIndex = calls.findIndex((c) => c.method === "Emulation.setFocusEmulationEnabled");
+  const inputIndex = calls.findIndex((c) => c.method === "Input.dispatchMouseEvent");
+  assert.ok(focusIndex >= 0 && inputIndex > focusIndex);
+  assert.ok(calls.some((c) =>
+    c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed"
+  ));
+  assert.ok(calls.some((c) =>
+    c.method === "Input.dispatchMouseEvent" && c.params.type === "mouseReleased"
+  ));
+});
+
+test("P2 visible cleanup: existing target activation remains enabled", async () => {
+  const { result, calls } = await runTwoPhaseDelete({ activateTabForDelete: true });
+  assert.equal(result.success, true);
+
+  const activateIndex = calls.findIndex((c) => c.method === "Target.activateTarget");
+  const inputIndex = calls.findIndex((c) => c.method === "Input.dispatchMouseEvent");
+  assert.ok(activateIndex >= 0 && inputIndex > activateIndex);
+  assert.equal(calls.some((c) => c.method === "Emulation.setFocusEmulationEnabled"), false);
 });

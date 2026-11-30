@@ -938,11 +938,13 @@ async function handleBrokerAsk(argv, deps) {
     waited.turn.conversationUrl
   ) {
     const deleteFn = deps.deleteOneOffConversation || defaultDeleteOneOffConversation;
+    const cleanupMode = waited.turn.browser?.mode ?? waited.turn.mode ?? mode ?? "background";
     try {
       cleanup = await deleteFn({
         home,
         provider,
         conversationUrl: waited.turn.conversationUrl,
+        ...(cleanupMode === "visible" ? { activateTabForDelete: true } : {}),
         ...(deps.recoverBrowser ? { recover: deps.recoverBrowser } : {}),
         ...(deps.connectCdp ? { connect: deps.connectCdp } : {}),
         ...(deps.driver ? { driver: deps.driver } : {}),

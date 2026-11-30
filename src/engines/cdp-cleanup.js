@@ -84,7 +84,10 @@ const sameRect = (a, b) => Boolean(a && b)
 // inter-batch pause lives in runCdpCleanup, which closes the shared tab
 // between sessions. Callers must call `hook.close()` when done.
 // `hook.stats` reports { tabsOpened, navigations, deletes } for the run.
-export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultSleep, random = Math.random } = {}) {
+export function makeDeleteConversation({
+  cdp, driver, adapters, sleep = defaultSleep, random = Math.random,
+  activateTabForDelete = false,
+} = {}) {
   const stats = { tabsOpened: 0, navigations: 0, deletes: 0 };
   let tab = null; // { targetId, sessionId }
   let tabProvider = null;
@@ -497,19 +500,24 @@ export function makeDeleteConversation({ cdp, driver, adapters, sleep = defaultS
           let point = randomPointInRect(phase1.rect, random);
           if (point) {
             const trajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier";
-            // R21 item 2 — activate the delete tab to the foreground
-            // before the trusted click, once. del never activated the tab
-            // and openTab creates it in the background, so the click
-            // landed on a background tab in one-off runs while fan-out
-            // tabs happened to be foreground — the prime suspect for the
-            // r20 one-off/fan-out split. Same best-effort shape as the
-            // driver.js call sites (try { activate } catch {}): a failed
-            // activation is never a delete failure, so it is swallowed and
-            // the click still goes ahead. A driver without activateTab
-            // (older mocks) simply skips it.
-            if (typeof driver?.activateTab === "function" && tab?.targetId) {
+            // P2: background cleanup must never activate its target:
+            // Target.activateTarget can restore and foreground Chrome.
+            // Emulate page focus on the attached session instead. This
+            // preserves trusted CDP input without changing OS window focus.
+            if (activateTabForDelete === true
+              && typeof driver?.activateTab === "function" && tab?.targetId) {
               try {
                 await driver.activateTab(cdp, tab.targetId);
+              } catch {}
+            } else {
+              // Reapply after navigation, immediately before trusted input.
+              // attachTab also enables this; this is not window activation.
+              try {
+                await cdp.send(
+                  "Emulation.setFocusEmulationEnabled",
+                  { enabled: true },
+                  tab.sessionId,
+                );
               } catch {}
             }
             // R24 item 1 — hover + dwell before the trusted click. The
@@ -885,6 +893,7 @@ export async function deleteOneOffConversation({
   connect,
   driver,
   adapters,
+  activateTabForDelete = false,
   // R47 — opt-in plumbing for the --url path only: when set, a
   // browser-confirmed gone return also carries the browser-flow
   // evidence (the "/" landing and the tabs opened). Off by default,
@@ -928,7 +937,12 @@ export async function deleteOneOffConversation({
   let deleteConversation = null;
   try {
     cdp = await connectFn(recovery.chrome.port);
-    deleteConversation = makeDeleteConversation({ cdp, driver: driverImpl, adapters: adaptersImpl });
+    deleteConversation = makeDeleteConversation({
+      cdp,
+      driver: driverImpl,
+      adapters: adaptersImpl,
+      activateTabForDelete,
+    });
     const outcome = await deleteConversation({ provider, conversationUrl });
     // R46/item 12 — a --url delete that succeeds, or a browser-confirmed
     // gone, leaves a tombstone the next --url run can consult: the R45
