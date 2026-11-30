@@ -31,13 +31,17 @@ test("F13 launch: --restore-last-session gone, kept switches stay", () => {
     const args = buildChromeArgs({ userDataDir: "/tmp/profile", mode });
     for (const flag of [
       "--restore-last-session",
+      // Round 61 (D17): the AutomationControlled flag is REMOVED —
+      // RESONEO Oct 2026 BotGuard 2x2: outcomes follow the NATIVE
+      // webdriver value, the flag itself doesn't distinguish, and a
+      // fixed-port launch reports webdriver false without it.
+      "--disable-blink-features=AutomationControlled",
     ]) {
       assert.ok(!args.includes(flag), `${mode} must not include ${flag}`);
     }
     for (const flag of [
       "--no-first-run",
       "--no-default-browser-check",
-      "--disable-blink-features=AutomationControlled",
       "--disable-session-crashed-bubble",
       "--hide-crash-restore-bubble",
       "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",

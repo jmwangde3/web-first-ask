@@ -145,7 +145,7 @@ test("cdp ask with existing orphan returns 409 previously_submitted_uncertain wi
   assert.equal(runnerCalls, 1);
 });
 
-test("cdp ask allows same-provider parallel execution for different conversations while serializing same conversation", async (t) => {
+test("cdp ask serializes same-provider turns (round 61, D17) while running different providers in parallel", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-cdp-parallel-"));
   let currentActive = 0;
   let maxObservedActive = 0;
@@ -168,20 +168,31 @@ test("cdp ask allows same-provider parallel execution for different conversation
     await rm(home, { recursive: true, force: true });
   });
 
+  const ask = (provider, prompt, conversationId) => runCdpCommand(
+    ["ask", "--provider", provider, "--prompt", prompt, "--conversation-id", conversationId, "--json"],
+    { home, stdout: createMockStream(), stderr: createMockStream() },
+  );
+
+  // Round 61 (D17): at most ONE in-flight turn per provider (the repo
+  // AGENTS.md phase-one rule, now enforced by the scheduler defaults).
+  // Two distinct chatgpt conversations no longer run in parallel — the
+  // second queues and drains after the first — but both still complete.
   const [r1, r2] = await Promise.all([
-    runCdpCommand(["ask", "--provider", "chatgpt", "--prompt", "p1", "--conversation-id", "c1", "--json"], {
-      home,
-      stdout: createMockStream(),
-      stderr: createMockStream(),
-    }),
-    runCdpCommand(["ask", "--provider", "chatgpt", "--prompt", "p2", "--conversation-id", "c2", "--json"], {
-      home,
-      stdout: createMockStream(),
-      stderr: createMockStream(),
-    }),
+    ask("chatgpt", "p1", "c1"),
+    ask("chatgpt", "p2", "c2"),
   ]);
 
   assert.equal(r1.code, 0);
   assert.equal(r2.code, 0);
-  assert.equal(maxObservedActive, 2, "two distinct chatgpt conversations should run in parallel");
+  assert.equal(maxObservedActive, 1, "same-provider turns must serialize (round 61, D17)");
+
+  // Different providers still run in parallel (at most two across providers).
+  maxObservedActive = 0;
+  const [r3, r4] = await Promise.all([
+    ask("chatgpt", "p3", "c3"),
+    ask("gemini", "p4", "g1"),
+  ]);
+  assert.equal(r3.code, 0);
+  assert.equal(r4.code, 0);
+  assert.equal(maxObservedActive, 2, "different providers should run in parallel");
 });

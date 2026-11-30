@@ -9,6 +9,7 @@ import { PROVIDER_RESTRICTION_REASONS } from "../constants.js";
 import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
+import { dispatchTrustedClick } from "../browser/humanize.js";
 import { WfaError } from "../errors.js";
 import { sha256, sleep as defaultSleep, uuid } from "../util.js";
 import { archiveRepository, createGitBundle, createTextBundle } from "../repository-archive.js";
@@ -296,7 +297,25 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
 // unconfirmed with aria-pressed correct still reports success, with
 // placeholderVerified false) — this function only relays that outcome
 // and re-checks the mode.
-export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
+//
+// Round 61 (D17): trusted-first toggle. When the adapter offers
+// buildTaskModeRectJs, the switch is pressed with a real
+// Input.dispatchMouseEvent (isTrusted: true) instead of the in-page
+// button.click() (isTrusted: false). The probe reports the current
+// pressed state, so a page already in the wanted mode is never clicked
+// ("already"); a trusted click that flips the mode is confirmed by a
+// state re-read. Any probe/click/confirm failure falls back to the
+// in-page toggle below (mechanism "js-fallback") — that JS is
+// state-aware (it re-checks before clicking), so a trusted click that
+// already flipped the mode is never double-clicked. The mechanism is
+// recorded as modeClickMechanism ("trusted" | "js-fallback" |
+// "already" | "unsupported") so live verification can tell them apart.
+// The trusted path uses trajectory "direct": the engine holds no prior
+// mouse position to curve from (no `from` exists this early in the
+// turn); the isTrusted event itself is the improvement over .click().
+export async function applyGeminiMode(cdp, sessionId, adapter, mode, {
+  dispatchClick = dispatchTrustedClick,
+} = {}) {
   if (mode !== "task" && mode !== "chat") {
     throw new WfaError("INVALID_ARGUMENT", `Invalid gemini mode: ${mode}. Must be chat or task.`);
   }
@@ -304,7 +323,49 @@ export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
     throw new WfaError("GEMINI_MODE_FAILED", "A CDP client and session are required to select the Gemini mode");
   }
   if (typeof adapter?.buildTaskModeJs !== "function") {
-    return { applied: false, mode, step: "unsupported", reason: "adapter_mode_not_supported" };
+    return { applied: false, mode, step: "unsupported", reason: "adapter_mode_not_supported", modeClickMechanism: "unsupported" };
+  }
+  if (typeof adapter?.buildTaskModeRectJs === "function" && typeof dispatchClick === "function") {
+    try {
+      const rectRes = await cdp.send("Runtime.evaluate", {
+        expression: adapter.buildTaskModeRectJs(),
+        returnByValue: true,
+      }, sessionId);
+      const rect = rectRes?.result?.value;
+      if (rect?.center && Number.isFinite(rect.center.x) && Number.isFinite(rect.center.y)) {
+        const wantedPressed = mode === "task";
+        if (rect.pressed === wantedPressed) {
+          return {
+            applied: false, already: true, mode, step: "already",
+            typedBeforeClick: null, placeholderVerified: false, placeholder: null,
+            modeClickMechanism: "already",
+          };
+        }
+        await dispatchClick(cdp, sessionId, rect.center, { trajectory: "direct" });
+        if (typeof adapter.buildGeminiModeStateJs === "function") {
+          const stateRes = await cdp.send("Runtime.evaluate", {
+            expression: adapter.buildGeminiModeStateJs(),
+            returnByValue: true,
+          }, sessionId);
+          const state = stateRes?.result?.value;
+          if (state && typeof state.mode === "string" && state.mode === mode) {
+            const placeholder = typeof state.placeholder === "string" ? state.placeholder : null;
+            const taskPlaceholders = Array.isArray(adapter.taskModePlaceholderTexts)
+              ? adapter.taskModePlaceholderTexts : [];
+            return {
+              applied: true, already: false, mode, step: "clicked",
+              typedBeforeClick: null,
+              placeholderVerified: mode === "task" && typeof placeholder === "string" &&
+                taskPlaceholders.some((want) => placeholder.includes(want)),
+              placeholder,
+              modeClickMechanism: "trusted",
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to the in-page toggle below.
+    }
   }
   const toggleRes = await cdp.send("Runtime.evaluate", {
     expression: adapter.buildTaskModeJs(mode),
@@ -347,6 +408,7 @@ export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
     // false/null when the adapter did not report one).
     placeholderVerified: toggle.placeholderVerified === true,
     placeholder: typeof toggle.placeholder === "string" ? toggle.placeholder : null,
+    modeClickMechanism: "js-fallback",
   };
 }
 
@@ -519,6 +581,32 @@ function isSameConversationUrl(provider, actualUrl, expectedUrl) {
   }
 }
 
+// Round 61 (D17): per-provider in-flight slot. The turn lock is keyed
+// per conversation, so it never stops two NEW conversations on the same
+// provider starting in the same second. The slot reuses the same bakery
+// lock with one fixed conversation id per provider, so at most one turn
+// per provider can hold it at a time — across processes, not just
+// in-process. Contenders wait at most PROVIDER_SLOT_TIMEOUT_MS, then
+// fail fast with PROVIDER_TURN_IN_FLIGHT (never queue behind a
+// minutes-long turn).
+export const PROVIDER_SLOT_CONVERSATION_ID = "__wfa_provider_slot__";
+export const PROVIDER_SLOT_TIMEOUT_MS = 2000;
+
+// Round 61 (D17): fail-closed reasons. A turn that ends with one of
+// these stopped before submit because the provider UI itself failed
+// (mode toggle / upload preparation); starting another turn against the
+// same provider — a repo-fallback turn, or the next queued broker turn —
+// would hammer the same broken UI. See applyRepoFallback and the broker
+// drain (server.js).
+export const FAIL_CLOSED_REASONS = Object.freeze(new Set([
+  "gemini_mode_failed",
+  "attach_upload_failed",
+]));
+
+export function isFailClosedReason(reason) {
+  return FAIL_CLOSED_REASONS.has(String(reason ?? "").toLowerCase());
+}
+
 export async function runCdpTurn({
   provider,
   prompt,
@@ -670,6 +758,9 @@ export async function runCdpTurn({
   // "js-fallback"); carried into the terminal evidence the same way
   // as the ACK samples, so live verification can tell them apart.
   let submitClickMechanism = null;
+  // Round 61 (D17): which path pressed the upload trigger
+  // ("trusted" | "js-fallback" | "trusted_then_js_fallback" | "none").
+  let attachUploadClickMechanism = null;
   // R41/item 1b: which submit path submitTurn took ("click" |
   // "enter-fallback" | "enter"); carried the same way. The R40 live
   // double-turn question (userTurns=2, baseline 0, no retry) has
@@ -680,6 +771,9 @@ export async function runCdpTurn({
   let submitMethod = null;
   let typeRes = null;
   let turnLock = null;
+  // Round 61 (D17): the per-provider in-flight slot, held for the whole
+  // turn and released in the outer finally next to turnLock (see below).
+  let providerSlot = null;
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
   // unless provider is gemini and a mode was selected or observed).
   let geminiModeResult = null;
@@ -721,6 +815,7 @@ export async function runCdpTurn({
           typedBeforeClick: null,
           placeholderVerified: false,
           placeholder: null,
+          modeClickMechanism: null,
         })
       : null;
     const evidence = result.evidence;
@@ -752,6 +847,36 @@ export async function runCdpTurn({
         signal,
         now: deps.lockNow || deps.now,
       });
+    }
+
+    // Round 61 (D17): per-provider in-flight slot. The turn lock above
+    // is per conversation — anonymous turns get a UNIQUE key, so it
+    // never stops two NEW conversations on the same provider starting
+    // in the same second (that is how 4 Gemini Task sessions started
+    // in the same second on 2026-11-30). The slot is one bakery lock
+    // per provider (same acquireTurnLock, fixed slot conversation id),
+    // held for the whole turn. A contender fails fast with
+    // PROVIDER_TURN_IN_FLIGHT instead of queueing behind a
+    // minutes-long turn; the broker scheduler (queue.js) already queues
+    // per provider, so broker turns almost never trip this — it bites
+    // for direct CLI processes that bypass the broker.
+    if (!deps.skipTurnLock) {
+      const acquireFn = deps.acquireTurnLock || acquireTurnLock;
+      try {
+        providerSlot = await acquireFn(effectiveHome, normalizedProvider, {
+          turnId: requestId ?? normalizedConversationId,
+          conversationId: PROVIDER_SLOT_CONVERSATION_ID,
+          timeoutMs: PROVIDER_SLOT_TIMEOUT_MS,
+          sleep: sleepFn,
+          signal,
+          now: deps.lockNow || deps.now,
+        });
+      } catch (error) {
+        if (error?.code === "CONCURRENT_TURN_BUSY") {
+          throw new WfaError("PROVIDER_TURN_IN_FLIGHT", `Another turn for provider ${normalizedProvider} is already in flight; wait for it to finish before starting a new one. At most one in-flight turn per provider (round 61, D17).`);
+        }
+        throw error;
+      }
     }
 
     const recovery = await recover({
@@ -872,12 +997,14 @@ export async function runCdpTurn({
         anchorTargetId = anchor?.targetId ?? null;
       }
       // R37/item 4 (N2): a freshly launched background-mode Chrome is
-      // a real headful window (off-screen at -2000,-2000; windowsHide
-      // only applies to headless launches) and Windows may give it the
-      // foreground when it is created — R36 live saw the foreground pid
-      // change 35316 -> 29316. Minimize it as soon as the anchor tab
-      // exists, before any navigation: a minimized window cannot hold
-      // the foreground. Only when THIS turn launched the browser
+      // a real headful window (on-screen at 60-140, 40-100 since round
+      // 61 — the old off-screen -2000,-2000 position was itself a
+      // fingerprint; windowsHide only applies to headless launches) and
+      // Windows may give it the foreground when it is created — R36 live
+      // saw the foreground pid change 35316 -> 29316. Minimize it as soon
+      // as the anchor tab exists, before any navigation: a minimized
+      // window cannot hold the foreground. Only when THIS turn launched
+      // the browser
       // (SAFE_START) and the effective mode is background; ADOPT is
       // untouched (that window is already running). Best-effort: a
       // failed minimize must never fail the turn.
@@ -1061,7 +1188,10 @@ export async function runCdpTurn({
       if (Array.isArray(files) && files.length > 0) {
         const attachFn = driver.attachFiles || defaultDriver.attachFiles;
         try {
-          await attachFn(cdp, sessionId, adapter, files, { signal, sleep: sleepFn });
+          const attachResult = await attachFn(cdp, sessionId, adapter, files, { signal, sleep: sleepFn });
+          if (typeof attachResult?.uploadClickMechanism === "string") {
+            attachUploadClickMechanism = attachResult.uploadClickMechanism;
+          }
           // 多附件批量操作后注入 4-6s 批量节奏（三方裁决 2026-11-24），再进入输入。
           await (deps.pace || defaultPace)("batch", {
             sleep: sleepFn, signal,
@@ -1622,6 +1752,8 @@ export async function runCdpTurn({
           // submitTurn, so a later-delivered answer's wait is visible.
           ...(submitAckSamples ? { ackSamples: submitAckSamples } : {}),
           ...(submitClickMechanism ? { clickMechanism: submitClickMechanism } : {}),
+          // Round 61 (D17): which path pressed the upload trigger.
+          ...(attachUploadClickMechanism ? { uploadClickMechanism: attachUploadClickMechanism } : {}),
           ...(submitMethod ? { submitMethod } : {}),
           ...(conversationTurns !== null && conversationTurns >= 40
             ? {
@@ -1801,6 +1933,11 @@ export async function runCdpTurn({
     if (turnLock) {
       try {
         await turnLock.release();
+      } catch {}
+    }
+    if (providerSlot) {
+      try {
+        await providerSlot.release();
       } catch {}
     }
     try {
@@ -2052,7 +2189,7 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
 // repoFallback evidence. A fallback failure never loses the parent
 // answer: a throwing runner, an attempted-but-uncreated fallback turn,
 // or a detected-but-declined sentinel all keep the parent result.
-async function applyRepoFallback({
+export async function applyRepoFallback({
   result,
   provider,
   prompt,
@@ -2066,6 +2203,23 @@ async function applyRepoFallback({
   maybeRepoFallback,
 }) {
   if (typeof maybeRepoFallback !== "function") return result;
+  // Round 61 (D17): fail closed after a provider-UI failure. A turn
+  // that ended with GEMINI_MODE_FAILED / ATTACH_UPLOAD_FAILED stopped
+  // before submit because the provider UI itself failed; a fallback turn
+  // against the same provider would hammer the same broken UI. Do not
+  // start it — keep the parent result and record why. (The fallback's
+  // normal case, REPO_UNREADABLE, is a repo-side failure, not a
+  // provider-UI failure, so it is unaffected.)
+  if ((result?.status === "failed" || result?.status === "needs_human") &&
+      isFailClosedReason(result?.reason)) {
+    return {
+      ...result,
+      repoFallback: {
+        action: "none",
+        reason: `fail_closed_after_${String(result.reason).toLowerCase()}`,
+      },
+    };
+  }
   let outcome;
   try {
     outcome = await maybeRepoFallback({

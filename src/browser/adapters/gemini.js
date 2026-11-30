@@ -94,6 +94,42 @@ export const taskModePlaceholderTimeoutMs = 5000;
 // every outcome is a plain object so the engine can fail closed with a
 // distinct reason instead of guessing whether the click landed.
 // mode "chat" clicks back from Task; "task" clicks into Task.
+// Round 61 (D17): rect probe for the Task switch — the trusted-click
+// path (see applyGeminiMode in src/engines/cdp-engine.js). Returns the
+// switch's viewport centre plus its aria-pressed state WITHOUT clicking,
+// so the engine can deliver a real Input.dispatchMouseEvent
+// (isTrusted: true) instead of the in-page button.click() below
+// (isTrusted: false). Null when the control is absent or invisible.
+// The find logic mirrors buildTaskModeJs exactly (same selectors, same
+// label fallback) so the probe and the fallback click the same button.
+export function buildTaskModeRectJs() {
+  return `(async () => {
+  const labels = ${JSON.stringify(taskModeLabels)};
+  const findButton = () => {
+    const direct = document.querySelector(${JSON.stringify(taskModeSelector)});
+    if (direct) return direct;
+    const action = [...document.querySelectorAll(${JSON.stringify(taskModeActionSelector)})]
+      .find((el) => labels.includes((el.innerText || el.textContent || "").trim()));
+    if (action) return action;
+    return [...document.querySelectorAll(${JSON.stringify(taskModeLabelSelector)})]
+      .find((el) => labels.includes((el.innerText || el.textContent || "").trim())) || null;
+  };
+  const button = findButton();
+  if (!button || !button.isConnected) return null;
+  const style = window.getComputedStyle(button);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return null;
+  const rect = button.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  const pressed = button.getAttribute("aria-pressed");
+  return {
+    center: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+    width: rect.width,
+    height: rect.height,
+    pressed: pressed === "true" ? true : (pressed === "false" ? false : null),
+  };
+})()`;
+}
+
 export function buildTaskModeJs(mode, options = {}) {
   const wanted = mode === "task" ? "task" : "chat";
   const controlTimeoutMs = Number.isFinite(options.controlTimeoutMs)
@@ -276,7 +312,25 @@ export const uploadTriggerSelector = 'button[aria-label="Upload & tools"], butto
 export const uploadMenuItemSelector = '[role="menuitem"][aria-label^="Upload files"]';
 export const fileInputSelector = 'input[type="file"].hidden-file-input[accept^=".txt"]';
 
-export function buildUploadJs() {
+// Round 61 (D17): rect probe for the upload trigger — the trusted-click
+// path (see attachFiles in src/browser/driver.js). Returns the trigger's
+// viewport centre WITHOUT clicking, so the driver can deliver a real
+// Input.dispatchMouseEvent (isTrusted: true) instead of the in-page
+// trigger.click() below (isTrusted: false). Null when the trigger is
+// absent or invisible. Same selector + visibility rule as buildUploadJs.
+export function buildUploadRectJs() {
+  return `(() => {
+  const el = document.querySelector(${JSON.stringify(uploadTriggerSelector)});
+  if (!el || !el.isConnected) return null;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return null;
+  const rect = el.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  return { center: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, width: rect.width, height: rect.height };
+})()`;
+}
+
+export function buildUploadJs({ skipTriggerClick = false } = {}) {
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -302,7 +356,13 @@ export function buildUploadJs() {
   if (!trigger) {
     return { success: false, reason: "upload_trigger_not_found" };
   }
-  trigger.click();
+  // Round 61 (D17): skipTriggerClick means the driver already delivered
+  // a trusted click on this trigger (see buildUploadRectJs); clicking
+  // again would toggle the menu closed. Wait for the menu item the
+  // trusted click should have opened instead.
+  if (!${JSON.stringify(Boolean(skipTriggerClick))}) {
+    trigger.click();
+  }
 
   const menuItem = await waitFor(() => {
     const direct = document.querySelector(${JSON.stringify(uploadMenuItemSelector)});

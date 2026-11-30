@@ -131,6 +131,60 @@ function parseProcesses(output) {
 
 const projection = "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,@{Name='CreationDate';Expression={if ($_.CreationDate) {$_.CreationDate.ToString('o')} else {$null}}} | ConvertTo-Json -Compress -Depth 3";
 
+// Round 61 (D17): Win32 helpers for the background-mode window sink.
+// The window itself is positioned on-screen (launch.js jitter); the sink
+// pushes it to the bottom of the Z-order once after launch and hands
+// focus back to the window that was in front before Chrome started, so
+// the on-screen window never covers the user's work or steals focus.
+// Live verified on Windows 2026-12-01: the sink keeps fgBefore in front
+// and Target.activateTarget does not raise the sunk window. Both helpers
+// are best-effort (null/false on any failure, never throw); the caller
+// logs and continues with the window visible. Non-Windows: null.
+const WIN32_SINK_TYPE = `Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WfaWin32 {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+}
+"@`;
+
+export async function getForegroundWindowHwnd() {
+  if (process.platform !== "win32") return null;
+  const output = await runPowerShell(`${WIN32_SINK_TYPE}; [WfaWin32]::GetForegroundWindow().ToInt64()`);
+  const hwnd = output == null ? NaN : Number(output);
+  return Number.isSafeInteger(hwnd) && hwnd > 0 ? hwnd : null;
+}
+
+export async function sinkChromeWindowToBottom(pid, foregroundHwnd = null) {
+  if (process.platform !== "win32") return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { sunk: false, reason: "invalid_pid" };
+  const fg = Number.isSafeInteger(foregroundHwnd) && foregroundHwnd > 0 ? foregroundHwnd : 0;
+  const output = await runPowerShell(
+    `${WIN32_SINK_TYPE}; ` +
+    `$proc = Get-Process -Id ${pid} -ErrorAction Stop; ` +
+    `$hwnd = $proc.MainWindowHandle; ` +
+    `if ($hwnd -eq [IntPtr]::Zero) { '{"sunk":false,"reason":"no_main_window"}' } else { ` +
+    `$ok = [WfaWin32]::SetWindowPos($hwnd, [IntPtr]1, 0, 0, 0, 0, 0x0013); ` +
+    `$fgRestored = $false; ` +
+    `if (${fg} -gt 0) { $fgRestored = [WfaWin32]::SetForegroundWindow([IntPtr]${fg}); } ` +
+    `(@{sunk=[bool]$ok; fgRestored=[bool]$fgRestored} | ConvertTo-Json -Compress) }`
+  );
+  if (!output) return { sunk: false, reason: "powershell_failed" };
+  try {
+    const parsed = JSON.parse(output);
+    if (parsed && typeof parsed === "object") {
+      return {
+        sunk: parsed.sunk === true,
+        fgRestored: parsed.fgRestored === true,
+        ...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
+      };
+    }
+  } catch {}
+  return { sunk: false, reason: "unparseable_output" };
+}
+
 export async function queryProcess(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   const output = await runPowerShell(`Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction Stop | ${projection}`);

@@ -141,12 +141,15 @@ test("scheduler enforces conversation and global limits while allowing same-prov
   release(scheduler, y);
 });
 
-test("scheduler defaults to 4 per provider / 8 total (需求6), and scopes conversation lease by provider", () => {
-  // 需求6裁决：会话级互斥锁保证同会话串行、不同会话并行，默认并发 4/8；
-  // 与 server.js 统一，消除旧版 1/1 vs 4/8 的分裂。
+test("scheduler defaults to 1 per provider / 2 total (round 61, D17), and scopes conversation lease by provider", () => {
+  // Round 61 (D17): the repo AGENTS.md phase-one rule — one in-flight
+  // generation per provider, at most two across providers. The old 4/8
+  // defaults are what let 4 Gemini Task sessions start in the same
+  // second on 2026-11-30. Explicit limits below still exercise the
+  // 4/8 shape for the per-provider/global accounting.
   const defaults = createScheduler();
-  assert.equal(defaults.maxPerProvider, 4);
-  assert.equal(defaults.maxTotal, 8);
+  assert.equal(defaults.maxPerProvider, 1);
+  assert.equal(defaults.maxTotal, 2);
 
   const scheduler = createScheduler({ maxPerProvider: 4, maxTotal: 8 });
   assert.equal(scheduler.maxPerProvider, 4);

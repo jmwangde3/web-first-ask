@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import { acquireInstanceLock, clearBrokerRecord, writeBrokerRecord } from "./lifecycle.js";
-import { createScheduler, DEFAULT_MAX_PER_PROVIDER, DEFAULT_MAX_TOTAL, release, schedule, snapshot } from "./queue.js";
+import { createScheduler, DEFAULT_MAX_PER_PROVIDER, DEFAULT_MAX_TOTAL, markProviderFailClosed, release, schedule, snapshot } from "./queue.js";
 import { createTurn, publicView, TERMINAL_STATES, transition, TURN_STATES } from "./turns.js";
+// Round 61 (D17): the fail-closed reason set lives in the engine; the
+// engine does not import the server, so this is not a cycle.
+import { isFailClosedReason } from "../engines/cdp-engine.js";
 import * as defaultJournal from "./journal.js";
 import * as defaultResultStore from "./result-store.js";
 import * as defaultRequestStore from "./request-store.js";
@@ -244,6 +247,26 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     }));
   }
 
+  // Round 61 (D17): fail a QUEUED turn without starting it. finish()
+  // only acts on running turns, so the fail-closed path needs its own
+  // transition (queued -> failed is a valid edge in turns.js) plus the
+  // same snapshot/result persistence a finished turn gets. Returns false
+  // when the turn is no longer queued.
+  async function failQueuedTurn(turn, reason, evidence) {
+    const current = turns.get(turn.id);
+    if (!current || current.state !== "queued") return false;
+    turns.set(turn.id, transition(current, "failed", {
+      text: null,
+      reason,
+      evidence: evidence ?? null,
+      finishedAt: new Date().toISOString(),
+    }));
+    lastTerminalAt = Date.now();
+    await persistTurnSnapshot(turns.get(turn.id));
+    await persistTurnResult(turns.get(turn.id));
+    return true;
+  }
+
   async function persistTurnResult(turn) {
     if (!turn || (!TERMINAL_STATES.includes(turn.state) &&
         turn.state !== "needs_human" && turn.state !== "takeover")) {
@@ -267,6 +290,11 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     controllers.set(turn.id, controller);
     const task = (async () => {
       await Promise.resolve();
+      // Round 61 (D17): the reason that fail-closes the provider, if
+      // this turn ended with a provider-UI failure (mode toggle /
+      // upload preparation). Set in the try/catch below, acted on in
+      // the finally before drain() runs.
+      let failClosedReason = null;
       try {
         const result = await runner.run(running, controller.signal, {
           onProgress: (patch) => updateProgress(turn.id, patch),
@@ -303,10 +331,43 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
             result?.sendCommittedAt != null) {
           turns.set(turn.id, { ...current, sendCommittedAt: result.sendCommittedAt });
         }
+        // Round 61 (D17): a failed turn whose reason is a provider-UI
+        // failure fail-closes the provider — the next turn would hammer
+        // the same broken UI. The flag is set in the finally below.
+        if (next === "failed" && isFailClosedReason(result?.reason)) {
+          failClosedReason = String(result.reason).toLowerCase();
+        }
       } catch (error) {
         finish(turn.id, "failed", { reason: String(error?.code ?? "runner_error") });
         log("runner_failed", { turnId: turn.id, code: String(error?.code ?? "runner_error") });
+        if (isFailClosedReason(error?.code)) {
+          failClosedReason = String(error.code).toLowerCase();
+        }
       } finally {
+        // Round 61 (D17): fail closed BEFORE releasing this turn's slot
+        // and draining. Marking first makes schedule() refuse any later
+        // turn for this provider while the flag stands; the queued
+        // same-provider turns are failed here, in FIFO order, instead
+        // of starting against the broken provider UI. Other providers
+        // are unaffected. The flag is per broker process; restarting
+        // the broker clears it.
+        if (failClosedReason) {
+          markProviderFailClosed(scheduler, running.provider, {
+            triggerTurnId: turn.id,
+            triggerReason: failClosedReason,
+          });
+          log("provider_fail_closed", { turnId: turn.id, provider: running.provider, reason: failClosedReason });
+          for (const { id: queuedId } of snapshot(scheduler).queued) {
+            const queuedTurn = turns.get(queuedId);
+            if (!queuedTurn || queuedTurn.state !== "queued") continue;
+            if (String(queuedTurn.provider).toLowerCase() !== String(running.provider).toLowerCase()) continue;
+            release(scheduler, queuedTurn);
+            await failQueuedTurn(queuedTurn, "provider_fail_closed", {
+              failClosedBy: turn.id,
+              failClosedReason,
+            });
+          }
+        }
         // Release the scheduler slot as soon as the runner settles, so
         // /status never reports a stale runningTotal — but keep this task in
         // `active` (and its controller registered) until the persistence
@@ -335,7 +396,22 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         if (turn) release(scheduler, turn);
         continue;
       }
-      if (schedule(scheduler, turn).accepted) runTurn(turn);
+      const decision = schedule(scheduler, turn);
+      if (decision.accepted) {
+        runTurn(turn);
+        continue;
+      }
+      // Round 61 (D17): the provider fail-closed while this turn was
+      // queued — fail it now instead of leaving it queued forever
+      // (schedule() will never accept it while the flag stands).
+      if (decision.reason === "provider_fail_closed") {
+        release(scheduler, turn);
+        const entry = scheduler.failClosed?.get(String(turn.provider).toLowerCase());
+        failQueuedTurn(turn, "provider_fail_closed", {
+          failClosedBy: entry?.triggerTurnId ?? null,
+          failClosedReason: entry?.triggerReason ?? null,
+        }).catch(() => {});
+      }
     }
     trackIdle();
   }
@@ -450,7 +526,20 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       turns.set(turn.id, turn);
       await persistTurnSnapshot(turn);
       const decision = schedule(scheduler, turn);
-      if (decision.accepted) runTurn(turn);
+      if (decision.accepted) {
+        runTurn(turn);
+      } else if (decision.reason === "provider_fail_closed") {
+        // Round 61 (D17): the provider fail-closed — answer 202 with
+        // the failed state instead of leaving the turn queued until
+        // some later drain. schedule() already queued it, so release
+        // and fail it here; the 202 below reports the failed state.
+        release(scheduler, turn);
+        const entry = scheduler.failClosed?.get(String(turn.provider).toLowerCase());
+        await failQueuedTurn(turn, "provider_fail_closed", {
+          failClosedBy: entry?.triggerTurnId ?? null,
+          failClosedReason: entry?.triggerReason ?? null,
+        });
+      }
       trackIdle();
       send(res, 202, { id: turn.id, state: turns.get(turn.id).state, ...(turn.requestId !== null ? { requestId: turn.requestId } : {}) });
       return;

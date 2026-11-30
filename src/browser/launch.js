@@ -3,7 +3,54 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { queryProcess, resolveChromeExecutable, terminateProcessAndWait } from "./proc.js";
+import { createServer as createNetServer } from "node:net";
+import {
+  getForegroundWindowHwnd,
+  queryProcess,
+  resolveChromeExecutable,
+  sinkChromeWindowToBottom,
+  terminateProcessAndWait,
+} from "./proc.js";
+
+// Round 61 (2026-12-01): Chrome's DevTools port is FIXED, never 0.
+// Port 0 itself makes Blink treat the browser as automation-controlled
+// (navigator.webdriver becomes true — MDN; Evomi's navigator.cc quote),
+// so the old `--remote-debugging-port=0` was the reason the
+// AutomationControlled flag was load-bearing at all. With a fixed port
+// the native webdriver value is already false without the flag
+// (RESONEO Oct 2026 BotGuard 2x2: outcomes follow the NATIVE webdriver
+// value; "ordinary Chrome with a debugging port open: results"; live
+// verified on Windows 2026-12-01: fixed port 23498, no flag, no
+// --enable-automation -> webdriver false). Pick the first free port
+// from 9222 upward; NEVER fall back to 0.
+export const DEFAULT_DEBUG_PORT = 9222;
+export const MAX_DEBUG_PORT_ATTEMPTS = 32;
+
+export async function pickDebugPort({ start = DEFAULT_DEBUG_PORT, attempts = MAX_DEBUG_PORT_ATTEMPTS, createServer = createNetServer } = {}) {
+  const first = Number.isInteger(start) && start >= 1 && start <= 65535 ? start : DEFAULT_DEBUG_PORT;
+  const tries = Number.isInteger(attempts) && attempts >= 1 ? attempts : MAX_DEBUG_PORT_ATTEMPTS;
+  for (let i = 0; i < tries; i += 1) {
+    const port = first + i;
+    if (port > 65535) break;
+    const free = await new Promise((resolve) => {
+      let server;
+      try {
+        server = createServer();
+      } catch {
+        resolve(false);
+        return;
+      }
+      server.once("error", () => resolve(false));
+      server.listen(port, "127.0.0.1", () => {
+        server.close(() => resolve(true));
+      });
+    });
+    if (free) return port;
+  }
+  const exhausted = new Error(`No free fixed debug port in ${first}..${first + tries - 1}`);
+  exhausted.code = "PORT_EXHAUSTED";
+  throw exhausted;
+}
 
 export async function readDevToolsActivePort(profileDir, { timeoutMs = 20000 } = {}) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
@@ -54,10 +101,16 @@ export async function cdpProbe(port, { timeoutMs = 1500, attempts = 3 } = {}) {
   return { ok: false, error };
 }
 
-export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
+export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = DEFAULT_DEBUG_PORT, random = Math.random } = {}) {
+  if (!Number.isInteger(debugPort) || debugPort < 1 || debugPort > 65535) {
+    const error = new Error("INVALID_DEBUG_PORT");
+    error.code = "INVALID_DEBUG_PORT";
+    throw error;
+  }
   const args = [
     `--user-data-dir=${userDataDir}`,
-    "--remote-debugging-port=0",
+    // Round 61: a FIXED debug port, never 0 (see pickDebugPort above).
+    `--remote-debugging-port=${debugPort}`,
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
     // D10 (2026-11-26): `--restore-last-session` was removed. It was kept on the
@@ -78,11 +131,12 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     // window (3x `send_unconfirmed`, `userTurns` stuck at 0, editor still
     // holding the text), while the same tab activated to the foreground
     // completed in 35.8 s. Activation is not visibility — the default
-    // `background` mode parks the window off-screen (-2000,-2000), so the
-    // tab is occluded and backgrounded, and no tab activation inside that
-    // window makes Chrome treat it as visible. Without these switches
-    // the default mode is intermittently unusable, so do NOT remove them
-    // again without live evidence that background submits still execute.
+    // `background` mode sinks the window to the bottom of the Z-order
+    // (round 61), so the tab is occluded and backgrounded, and no tab
+    // activation inside that window makes Chrome treat it as visible.
+    // Without these switches the default mode is intermittently unusable,
+    // so do NOT remove them again without live evidence that background
+    // submits still execute.
     // Each switch covers a distinct throttling vector, so all four stay:
     // - --disable-renderer-backgrounding: the background tab's renderer
     //   process is not deprioritised/suspended, so its JS keeps running.
@@ -99,9 +153,18 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-background-networking",
-    // Cloudflare fingerprints the automation switch itself: both headless and a
-    // plain headful launch land on the interstitial. Keep it in every mode.
-    "--disable-blink-features=AutomationControlled",
+    // Round 61: the AutomationControlled flag is GONE (removed
+    // 2026-12-01). It existed only to hide navigator.webdriver, and its
+    // sole purpose — suppressing a spec-mandated automation disclosure —
+    // is the behaviour class the Gemini account restriction of
+    // 2026-11-30 cites ("attempts to bypass or circumvent abuse
+    // prevention measures"). RESONEO Oct 2026 BotGuard 2x2 (Chrome 153):
+    // outcomes follow the NATIVE webdriver value, the flag itself does
+    // not distinguish; and with the fixed debug port above the native
+    // value is already false without the flag (live verified on Windows
+    // 2026-12-01: fixed port 23498, no flag -> webdriver false). Do NOT
+    // re-add it, and do NOT compensate with stealth plugins, JS
+    // webdriver patches, or patched drivers.
     // Suppress the "Chrome didn't shut down correctly" crash-restore bubble.
     // Both switches are kept: Chrome silently ignores unknown/inapplicable ones,
     // so this is a zero-risk fallback across builds (verified on this machine).
@@ -111,13 +174,26 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
   if (mode === "headless") args.push("--headless=new");
-  // D8: background/headful windows start off-screen so a read-time tab
-  // activation (Target.activateTarget in src/browser/driver.js) does not
-  // have a visible window to steal. Whether Chrome also raises/focuses
-  // the window when a tab is activated is UNVERIFIED on Windows — no
-  // Page.bringToFront is used anywhere, and no focus behaviour may be
-  // claimed until that is checked live. See backlog D8.
-  if (mode === "background" || mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
+  // Round 61 (D17): background/headful windows start ON-SCREEN at a
+  // legal positive coordinate with a slight random jitter (x 60-140,
+  // y 40-100), never off-screen. The old --window-position=-2000,-2000
+  // was a fingerprint in itself: window.screenX/screenY === -2000 is
+  // readable from page JS and is a typical "hidden automation window"
+  // tell (RESONEO Oct 2026 BotGuard reads Screen geometry). The
+  // off-screen parking existed for D8 (so a read-time tab activation
+  // would not steal focus); that question is now ANSWERED live on
+  // Windows 2026-12-01 — Target.activateTarget does NOT raise/focus the
+  // window — and background mode sinks the window to the bottom of the
+  // Z-order after launch (see launchChrome), so the on-screen position
+  // no longer needs the off-screen hiding. visibilityState stays
+  // "hidden" for the sunk/occluded window: expected, not a failure —
+  // this fix addresses the coordinate fingerprint only.
+  if (mode === "background" || mode === "headful") {
+    const jitter = typeof random === "function" ? random : Math.random;
+    const x = 60 + Math.floor(Math.max(0, Math.min(1, jitter())) * 81);
+    const y = 40 + Math.floor(Math.max(0, Math.min(1, jitter())) * 61);
+    args.push("--window-size=1440,1200", `--window-position=${x},${y}`);
+  }
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");
   return args;
 }
@@ -130,12 +206,27 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
   const readActivePortFn = deps.readDevToolsActivePort || readDevToolsActivePort;
   const cdpProbeFn = deps.cdpProbe || cdpProbe;
   const terminateProcessFn = deps.terminateProcessAndWait || terminateProcessAndWait;
+  const pickDebugPortFn = deps.pickDebugPort || pickDebugPort;
+  const getForegroundWindowHwndFn = deps.getForegroundWindowHwnd || getForegroundWindowHwnd;
+  const sinkChromeWindowToBottomFn = deps.sinkChromeWindowToBottom || sinkChromeWindowToBottom;
   const executable = await resolveExecutable(chromePath);
   const userDataDir = path.resolve(profileDir);
   await mkdir(userDataDir, { recursive: true });
   // Avoid accepting an old port file from a previously terminated Chrome.
   await rm(path.join(userDataDir, "DevToolsActivePort"), { force: true });
-  const args = buildChromeArgs({ userDataDir, mode });
+  // Round 61: fixed debug port (never 0), picked before spawn.
+  const debugPort = await pickDebugPortFn();
+  // Round 61 (D17): capture the foreground window BEFORE Chrome starts,
+  // so the background-mode sink below can hand focus back to it.
+  let foregroundHwnd = null;
+  if (mode === "background") {
+    try {
+      foregroundHwnd = await getForegroundWindowHwndFn();
+    } catch {
+      foregroundHwnd = null;
+    }
+  }
+  const args = buildChromeArgs({ userDataDir, mode, debugPort });
 
   let child;
   let pid = null;
@@ -163,13 +254,34 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
     if (!active) throw new Error("CHROME_ACTIVE_PORT_TIMEOUT");
     const cdp = await cdpProbeFn(active.port);
     if (!cdp.ok) throw new Error(`CHROME_CDP_FAILED:${cdp.error}`);
+    // Round 61 (D17): one-time sink, background mode only, after a
+    // successful launch. Best-effort by design: a failed sink is logged
+    // in the result and the launch still succeeds with the window
+    // visible — NEVER silently fall back to the off-screen position.
+    // Live verified on Windows 2026-12-01: the sink keeps the
+    // pre-launch foreground window in front, and Target.activateTarget
+    // does not raise the sunk window or steal focus.
+    let windowSunk = false;
+    let sinkError = null;
+    if (mode === "background") {
+      try {
+        const sink = await sinkChromeWindowToBottomFn(pid, foregroundHwnd);
+        windowSunk = sink?.sunk === true;
+        if (!windowSunk) sinkError = sink?.reason ?? "sink_unavailable";
+      } catch (error) {
+        sinkError = error?.message ?? String(error);
+      }
+    }
     return {
       pid,
       creationDate: info.creationDate,
       executablePath: info.executablePath,
       actualDebugPort: active.port,
+      debugPort,
       wsPath: active.wsPath,
       userDataDir,
+      windowSunk,
+      ...(sinkError ? { sinkError } : {}),
     };
   } catch (cause) {
     if (Number.isSafeInteger(pid) && pid > 0) {

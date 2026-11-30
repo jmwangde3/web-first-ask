@@ -1241,9 +1241,21 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
   }
 
   // 2. 若 adapter 需要触发前端上传前置动作（例如 Gemini 展开菜单），先执行 buildUploadJs
+  // Round 61 (D17): trusted-first trigger. When the adapter offers
+  // buildUploadRectJs, the trigger is pressed with a real
+  // Input.dispatchMouseEvent (isTrusted: true) and the in-page JS runs
+  // with skipTriggerClick — clicking the trigger again would toggle the
+  // menu closed. The .click() path stays as the fallback: if the rect
+  // probe finds nothing, or the trusted path fails to prepare the UI,
+  // the plain buildUploadJs() runs once. The mechanism is recorded on
+  // the attach result and on the ATTACH_UPLOAD_FAILED diagnostics, so
+  // live verification can tell them apart. Trajectory is "direct": the
+  // attach step holds no prior mouse position to curve from.
+  let uploadClickMechanism = "none";
   if (typeof adapter.buildUploadJs === "function") {
-    const uploadJs = adapter.buildUploadJs();
-    if (uploadJs) {
+    const runUploadJs = async (skipTriggerClick) => {
+      const uploadJs = adapter.buildUploadJs({ skipTriggerClick });
+      if (!uploadJs) return null;
       const evalRes = await cdp.send("Runtime.evaluate", {
         expression: uploadJs,
         returnByValue: true,
@@ -1255,12 +1267,46 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
         err.code = "CANCELLED";
         throw err;
       }
-
-      const resVal = evalRes?.result?.value;
-      if (resVal && resVal.success === false) {
-        throw new WfaError("ATTACH_UPLOAD_FAILED", `Failed to prepare upload UI: ${resVal.reason || "unknown"}` +
-          (resVal.diagnostics ? ` diagnostics=${JSON.stringify(resVal.diagnostics)}` : ""));
+      return evalRes?.result?.value ?? null;
+    };
+    const failUpload = (resVal) => {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", `Failed to prepare upload UI: ${resVal?.reason || "unknown"}` +
+        (resVal?.diagnostics ? ` diagnostics=${JSON.stringify(resVal.diagnostics)}` : "") +
+        ` uploadClickMechanism=${uploadClickMechanism}`);
+    };
+    let triedTrusted = false;
+    if (typeof adapter.buildUploadRectJs === "function") {
+      try {
+        const rectRes = await cdp.send("Runtime.evaluate", {
+          expression: adapter.buildUploadRectJs(),
+          returnByValue: true,
+        }, sessionId);
+        const rect = rectRes?.result?.value;
+        if (rect?.center && Number.isFinite(rect.center.x) && Number.isFinite(rect.center.y)) {
+          await dispatchTrustedClick(cdp, sessionId, rect.center, { trajectory: "direct" });
+          triedTrusted = true;
+          uploadClickMechanism = "trusted";
+        }
+      } catch {
+        // Probe or click failed: fall through to the .click() path.
       }
+    }
+    if (triedTrusted) {
+      const resVal = await runUploadJs(true);
+      if (resVal && resVal.success === false) {
+        // Trusted path did not prepare the UI (stale rect, menu never
+        // opened): one retry with the plain .click() path. The waits
+        // inside runUploadJs already expired, so the menu is closed in
+        // this state and the retry's trigger click opens it instead of
+        // toggling it.
+        uploadClickMechanism = "trusted_then_js_fallback";
+        const retryVal = await runUploadJs(false);
+        if (retryVal && retryVal.success === false) failUpload(retryVal);
+      }
+    } else {
+      if (typeof adapter.buildUploadRectJs === "function") uploadClickMechanism = "js-fallback";
+      const resVal = await runUploadJs(false);
+      if (resVal && resVal.success === false) failUpload(resVal);
     }
   }
 
@@ -1597,6 +1643,10 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], {
     attached: absolutePaths,
     provider: adapter?.id || "unknown",
     skipped: [],
+    // Round 61 (D17): which path pressed the upload trigger ("trusted"
+    // | "js-fallback" | "trusted_then_js_fallback" | "none" — "none"
+    // when the adapter has no trigger to press).
+    uploadClickMechanism,
     // R40/item 1a — how long the attach waited for a matching file
     // input (0 when one was already present).
     inputWaitMs,

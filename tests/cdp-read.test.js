@@ -153,7 +153,13 @@ test("launchChrome detaches the process and unreferences the child", async () =>
 
     const args = buildChromeArgs({ userDataDir: profileDir, mode: "background" });
     assert.ok(args.includes("--window-size=1440,1200"));
-    assert.ok(args.includes("--window-position=-2000,-2000"));
+    // Round 61 (D17): the window is parked on-screen with jitter
+    // (x 60-140, y 40-100), never at -2000,-2000.
+    const positionArg = args.find((arg) => arg.startsWith("--window-position="));
+    assert.ok(positionArg, "background mode must set --window-position");
+    const [, x, y] = /^--window-position=(-?\d+),(-?\d+)$/.exec(positionArg);
+    assert.ok(Number(x) >= 60 && Number(x) <= 140, `window x must be 60-140, got ${x}`);
+    assert.ok(Number(y) >= 40 && Number(y) <= 100, `window y must be 40-100, got ${y}`);
     assert.ok(!args.some((arg) => arg.startsWith("--headless")));
   } finally {
     await rm(profileDir, { recursive: true, force: true });

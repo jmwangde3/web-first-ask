@@ -4,17 +4,49 @@ function invalid(message) {
   return error;
 }
 
-// 需求6裁决：CDP session 层每 turn 独立（target/session/WebSocket），配合会话级互斥锁，
-// 默认允许每 provider 4 路、全局 8 路并发；与 server.js 显式配置统一，消除 1/1 vs 4/8 分裂。
-export const DEFAULT_MAX_PER_PROVIDER = 4;
-export const DEFAULT_MAX_TOTAL = 8;
+// 需求6裁决：CDP session 层每 turn 独立（target/session/WebSocket），配合会话级互斥锁。
+// Round 61 (D17): ONE in-flight turn per provider, at most TWO across
+// providers — the repo AGENTS.md phase-one rule, and the same limits the
+// fan-out already enforces (FANOUT_MAX_PER_PROVIDER = 1,
+// FANOUT_MAX_TOTAL = 2). The old 4-per-provider / 8-total defaults are
+// what let 4 Gemini Task sessions start in the same second on
+// 2026-11-30, days before the account restriction. Turns past the limit
+// stay queued (provider_busy) — never failed — and drain() starts them
+// when a slot frees.
+export const DEFAULT_MAX_PER_PROVIDER = 1;
+export const DEFAULT_MAX_TOTAL = 2;
 
 export function createScheduler({ maxPerProvider = DEFAULT_MAX_PER_PROVIDER, maxTotal = DEFAULT_MAX_TOTAL, now = () => Date.now() } = {}) {
   if (!Number.isInteger(maxPerProvider) || maxPerProvider < 1 ||
       !Number.isInteger(maxTotal) || maxTotal < 1 || typeof now !== "function") {
     throw invalid("Invalid scheduler limits");
   }
-  return { maxPerProvider, maxTotal, now, running: new Map(), queued: new Map() };
+  return { maxPerProvider, maxTotal, now, running: new Map(), queued: new Map(), failClosed: new Map() };
+}
+
+// Round 61 (D17): fail closed after a provider-UI failure
+// (GEMINI_MODE_FAILED / ATTACH_UPLOAD_FAILED — see isFailClosedReason in
+// src/engines/cdp-engine.js). Queued turns for the provider must not
+// start: the provider UI is broken for this account right now, and
+// starting the next turn would hammer it. The flag is per broker
+// process; restarting the broker clears it. info carries the triggering
+// turn id + reason for the record.
+export function markProviderFailClosed(scheduler, provider, info = {}) {
+  if (!scheduler || typeof scheduler !== "object" || !(scheduler.failClosed instanceof Map)) return false;
+  const key = String(provider || "").toLowerCase();
+  if (!key) return false;
+  if (scheduler.failClosed.has(key)) return false;
+  scheduler.failClosed.set(key, {
+    provider: key,
+    triggerTurnId: info.triggerTurnId ?? null,
+    triggerReason: info.triggerReason ?? null,
+    at: info.at ?? new Date().toISOString(),
+  });
+  return true;
+}
+
+export function isProviderFailClosed(scheduler, provider) {
+  return Boolean(scheduler?.failClosed?.has(String(provider || "").toLowerCase()));
 }
 
 export function schedule(scheduler, turn) {
@@ -31,6 +63,12 @@ export function schedule(scheduler, turn) {
   let reason = null;
   if (active.some(item => item.conversationKey === conversationKey)) {
     reason = "conversation_busy";
+  } else if (scheduler.failClosed?.has(String(turn.provider).toLowerCase())) {
+    // Round 61 (D17): fail closed — never start a queued turn for a
+    // provider whose last turn ended with a provider-UI failure. The
+    // caller (server drain) finishes the turn as failed instead of
+    // leaving it queued forever.
+    reason = "provider_fail_closed";
   } else if (active.filter(item => item.provider === turn.provider).length >= scheduler.maxPerProvider) {
     reason = "provider_busy";
   } else if (active.length >= scheduler.maxTotal) {
@@ -67,5 +105,7 @@ export function snapshot(scheduler) {
     runningByProvider,
     runningTotal: scheduler.running.size,
     queued: [...scheduler.queued.values()].map(item => ({ ...item })),
+    // Round 61 (D17): providers fail-closed after a provider-UI failure.
+    failClosed: [...(scheduler.failClosed?.values() ?? [])].map(item => ({ ...item })),
   };
 }

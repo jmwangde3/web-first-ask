@@ -32,7 +32,24 @@ export const fileInputSelector = 'input[type="file"][aria-label="附加文件"],
 // aria-label="Add files and more"。若找不到触发器，回退到静态 input
 // （trigger_not_found），不破坏其他 UI 形态。
 export const uploadTriggerSelector = 'button[aria-label="添加文件等内容"], button[aria-label="Add files and more"]';
-export function buildUploadJs() {
+// Round 61 (D17): rect probe for the upload trigger — the trusted-click
+// path (see attachFiles in src/browser/driver.js). Returns the trigger's
+// viewport centre WITHOUT clicking, so the driver can deliver a real
+// Input.dispatchMouseEvent (isTrusted: true) instead of the in-page
+// trigger.click() below (isTrusted: false). Null when the trigger is
+// absent or invisible. Same selector + visibility rule as buildUploadJs.
+export function buildUploadRectJs() {
+  return `(() => {
+  const el = document.querySelector(${JSON.stringify(uploadTriggerSelector)});
+  if (!el || !el.isConnected) return null;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return null;
+  const rect = el.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  return { center: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, width: rect.width, height: rect.height };
+})()`;
+}
+export function buildUploadJs({ skipTriggerClick = false } = {}) {
   return `(async () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isVisible = (el) => {
@@ -82,7 +99,13 @@ export function buildUploadJs() {
   if (!trigger) {
     return { success: true, step: "trigger_not_found" };
   }
-  trigger.click();
+  // Round 61 (D17): skipTriggerClick means the driver already delivered
+  // a trusted click on this trigger (see buildUploadRectJs); clicking
+  // again would toggle the menu closed. Wait for the input the trusted
+  // click should have enabled instead.
+  if (!${JSON.stringify(Boolean(skipTriggerClick))}) {
+    trigger.click();
+  }
   let menuItemClicked = false;
   const enabledAfterTrigger = await waitFor(inputEnabled, 2000);
   if (enabledAfterTrigger) {
