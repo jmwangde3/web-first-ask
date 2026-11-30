@@ -111,6 +111,18 @@ test("F1 hotfix (neon align): cdp-cli parses --gemini-mode task as value flag an
         text: "task ok",
         conversationUrl: "https://gemini.google.com/app/task1",
       }),
+      // Round 63: the ask flow auto-deletes the one-off session after a
+      // completed turn. Without this mock the real deleteOneOffConversation
+      // runs (default recoverBrowser → real Chrome) and the test hangs on
+      // the DevToolsActivePort wait — round-62 live: timed out after
+      // 20000 ms. The cleanup is not what this test exercises, so it is
+      // stubbed to the real success shape.
+      deleteOneOffConversation: async () => ({
+        status: "deleted",
+        provider: "gemini",
+        conversationUrl: "https://gemini.google.com/app/task1",
+        menuOpenMs: null,
+      }),
     },
   );
 

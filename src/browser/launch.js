@@ -1,6 +1,7 @@
 
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createServer as createNetServer } from "node:net";
@@ -101,7 +102,12 @@ export async function cdpProbe(port, { timeoutMs = 1500, attempts = 3 } = {}) {
   return { ok: false, error };
 }
 
-export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = DEFAULT_DEBUG_PORT, random = Math.random } = {}) {
+export function windowPositionForProfile(userDataDir) {
+  const digest = createHash("sha256").update(path.resolve(userDataDir ?? "")).digest();
+  return { x: 60 + (digest[0] % 81), y: 40 + (digest[1] % 61) };
+}
+
+export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = DEFAULT_DEBUG_PORT } = {}) {
   if (!Number.isInteger(debugPort) || debugPort < 1 || debugPort > 65535) {
     const error = new Error("INVALID_DEBUG_PORT");
     error.code = "INVALID_DEBUG_PORT";
@@ -174,24 +180,20 @@ export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = DE
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
   if (mode === "headless") args.push("--headless=new");
-  // Round 61 (D17): background/headful windows start ON-SCREEN at a
-  // legal positive coordinate with a slight random jitter (x 60-140,
-  // y 40-100), never off-screen. The old --window-position=-2000,-2000
-  // was a fingerprint in itself: window.screenX/screenY === -2000 is
-  // readable from page JS and is a typical "hidden automation window"
-  // tell (RESONEO Oct 2026 BotGuard reads Screen geometry). The
-  // off-screen parking existed for D8 (so a read-time tab activation
-  // would not steal focus); that question is now ANSWERED live on
-  // Windows 2026-12-01 — Target.activateTarget does NOT raise/focus the
-  // window — and background mode sinks the window to the bottom of the
-  // Z-order after launch (see launchChrome), so the on-screen position
-  // no longer needs the off-screen hiding. visibilityState stays
-  // "hidden" for the sunk/occluded window: expected, not a failure —
-  // this fix addresses the coordinate fingerprint only.
+  // Round 63 (2026-12-01, user decision 2026-12-01 02:44 JST: "这轮先做完，
+  // 下轮再改"): the window position is picked ONCE per profile and kept
+  // fixed. Round 61 used a per-launch jitter (x 60-140, y 40-100
+  // re-rolled every launch), but a real user's window position is stable
+  // — Chrome restores the last position and it only changes when the user
+  // moves the window — so per-launch jitter is itself abnormal. Derive
+  // the position deterministically from the resolved profile path
+  // (SHA-256, first two bytes mapped into the same 60-140 / 40-100
+  // range): the same profile on the same machine gets the same position
+  // on every launch, different profiles/machines get different
+  // positions — cross-machine diversity without cross-visit variance.
+  // No state file, no race: the position is a pure function of the path.
   if (mode === "background" || mode === "headful") {
-    const jitter = typeof random === "function" ? random : Math.random;
-    const x = 60 + Math.floor(Math.max(0, Math.min(1, jitter())) * 81);
-    const y = 40 + Math.floor(Math.max(0, Math.min(1, jitter())) * 61);
+    const { x, y } = windowPositionForProfile(userDataDir);
     args.push("--window-size=1440,1200", `--window-position=${x},${y}`);
   }
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");
@@ -250,9 +252,49 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
       }
     }
     if (!info) throw new Error("CHROME_PROCESS_METADATA_UNAVAILABLE");
-    const active = await readActivePortFn(userDataDir, { timeoutMs: Math.max(0, deadline - Date.now()) });
-    if (!active) throw new Error("CHROME_ACTIVE_PORT_TIMEOUT");
-    const cdp = await cdpProbeFn(active.port);
+    // Round 63 (D18): Chrome 158 does not write DevToolsActivePort for an
+    // explicit non-zero --remote-debugging-port (round-62 live
+    // verification 2026-12-01: the port IS listening, the file never
+    // appears, launch timed out after 16.2 s with
+    // CHROME_ACTIVE_PORT_TIMEOUT). The debug port is already known — it
+    // was picked before spawn — so wait on the live endpoint, not on the
+    // file: poll http://127.0.0.1:<debugPort>/json/version for
+    // webSocketDebuggerUrl (cdpProbe), and keep the file as a fallback
+    // signal for Chrome builds that do write it. Whichever signal wins,
+    // the ws path is known; when the probe wins, write the
+    // DevToolsActivePort file ourselves (port + ws path) so the existing
+    // file readers (recovery, broker client, cdp.js findDevToolsPort)
+    // keep finding this browser. The fixed-port design is unchanged:
+    // never port 0, collision fallback to the next fixed port.
+    let active = null;
+    let probe = null;
+    while (Date.now() < deadline && !active && !probe?.ok) {
+      active = await readActivePortFn(userDataDir, { timeoutMs: 0 });
+      if (active) break;
+      const attempt = await cdpProbeFn(debugPort, { timeoutMs: 500, attempts: 1 });
+      if (attempt.ok) probe = attempt;
+      if (!active && !probe) await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+    }
+    if (!active && !probe) throw new Error("CHROME_ACTIVE_PORT_TIMEOUT");
+    let actualDebugPort;
+    let wsPath;
+    let startupSignal;
+    if (active) {
+      actualDebugPort = active.port;
+      wsPath = active.wsPath;
+      startupSignal = "port-file";
+    } else {
+      actualDebugPort = debugPort;
+      wsPath = new URL(probe.webSocketDebuggerUrl).pathname;
+      startupSignal = "cdp-probe";
+      try {
+        await writeFile(path.join(userDataDir, "DevToolsActivePort"), `${actualDebugPort}\n${wsPath}\n`, "utf8");
+      } catch {
+        // Best-effort: the launch already succeeded; the file only helps
+        // the file-based readers find this browser later.
+      }
+    }
+    const cdp = probe ?? await cdpProbeFn(active.port);
     if (!cdp.ok) throw new Error(`CHROME_CDP_FAILED:${cdp.error}`);
     // Round 61 (D17): one-time sink, background mode only, after a
     // successful launch. Best-effort by design: a failed sink is logged
@@ -276,9 +318,10 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
       pid,
       creationDate: info.creationDate,
       executablePath: info.executablePath,
-      actualDebugPort: active.port,
+      actualDebugPort,
       debugPort,
-      wsPath: active.wsPath,
+      wsPath,
+      startupSignal,
       userDataDir,
       windowSunk,
       ...(sinkError ? { sinkError } : {}),

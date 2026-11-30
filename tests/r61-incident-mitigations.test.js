@@ -42,27 +42,52 @@ test("r61: buildChromeArgs rejects port 0 and invalid ports", () => {
   assert.ok(args.includes("--remote-debugging-port=23498"));
 });
 
-test("r61: buildChromeArgs parks the window on-screen with jitter, never off-screen", () => {
-  for (let i = 0; i < 20; i += 1) {
-    for (const mode of ["background", "headful"]) {
-      const args = buildChromeArgs({ userDataDir: "/tmp/profile", mode });
-      const positionArg = args.find((arg) => arg.startsWith("--window-position="));
-      assert.ok(positionArg, `${mode} must set --window-position`);
-      const [, x, y] = /^--window-position=(-?\d+),(-?\d+)$/.exec(positionArg);
-      assert.ok(Number(x) >= 60 && Number(x) <= 140, `window x must be 60-140, got ${x}`);
-      assert.ok(Number(y) >= 40 && Number(y) <= 100, `window y must be 40-100, got ${y}`);
+test("r61: buildChromeArgs parks the window on-screen at a fixed per-profile position, never off-screen", () => {
+  // Round 63: pick-once-keep-fixed — the same profile gets the same
+  // position on every call (a real user's window position is stable);
+  // different profiles get independently derived in-range positions.
+  // Per-launch jitter (round 61) is itself abnormal and is gone.
+  const positionOf = (args) => {
+    const positionArg = args.find((arg) => arg.startsWith("--window-position="));
+    assert.ok(positionArg, "must set --window-position");
+    const [, x, y] = /^--window-position=(-?\d+),(-?\d+)$/.exec(positionArg);
+    return { x: Number(x), y: Number(y) };
+  };
+  for (const mode of ["background", "headful"]) {
+    const first = positionOf(buildChromeArgs({ userDataDir: "/tmp/profile", mode }));
+    assert.ok(first.x >= 60 && first.x <= 140, `window x must be 60-140, got ${first.x}`);
+    assert.ok(first.y >= 40 && first.y <= 100, `window y must be 40-100, got ${first.y}`);
+    for (let i = 0; i < 20; i += 1) {
+      assert.deepEqual(
+        positionOf(buildChromeArgs({ userDataDir: "/tmp/profile", mode })),
+        first,
+        `${mode} must keep the same position for the same profile`,
+      );
     }
   }
+  const seen = new Set();
+  for (let i = 0; i < 50; i += 1) {
+    const { x, y } = positionOf(buildChromeArgs({ userDataDir: `/tmp/profile-${i}`, mode: "background" }));
+    assert.ok(x >= 60 && x <= 140, `window x must be 60-140, got ${x}`);
+    assert.ok(y >= 40 && y <= 100, `window y must be 40-100, got ${y}`);
+    seen.add(`${x},${y}`);
+  }
+  assert.ok(seen.size > 1, "different profiles must not all collapse to one position");
 });
 
 test("r61: pickDebugPort falls back to the next free fixed port, never 0", async () => {
-  assert.equal(await pickDebugPort(), 9222);
-  // A createServer that refuses 9222 (already bound) pushes the pick to 9223.
+  // Port-agnostic (round 63): the machine's 9222 may be held by another
+  // process (round-62 live: WorkBuddy.exe PID 7956 held 9222), so no
+  // assertion may assume a specific real port is free. The fallback
+  // logic is exercised with an injected createServer below, and with a
+  // real bind in the next test.
+  const start = 41111;
+  // A createServer that refuses the start port pushes the pick to start+1.
   const refusingServer = () => {
     const server = createNetServer();
     const originalListen = server.listen.bind(server);
     server.listen = (port, host, callback) => {
-      if (port === 9222) {
+      if (port === start) {
         queueMicrotask(() => server.emit("error", Object.assign(new Error("EADDRINUSE"), { code: "EADDRINUSE" })));
         return server;
       }
@@ -70,7 +95,7 @@ test("r61: pickDebugPort falls back to the next free fixed port, never 0", async
     };
     return server;
   };
-  assert.equal(await pickDebugPort({ createServer: refusingServer }), 9223);
+  assert.equal(await pickDebugPort({ start, createServer: refusingServer }), start + 1);
   // Exhaustion never falls back to 0: every port refused rejects.
   const alwaysRefusing = () => {
     const server = createNetServer();
@@ -87,13 +112,18 @@ test("r61: pickDebugPort falls back to the next free fixed port, never 0", async
 });
 
 test("r61: pickDebugPort skips a port that is really bound", async (t) => {
+  // Port-agnostic (round 63): bind an OS-assigned port instead of 9222.
   const server = createNetServer();
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(9222, "127.0.0.1", resolve);
+    server.listen(0, "127.0.0.1", resolve);
   });
+  const boundPort = server.address().port;
   t.after(() => new Promise((resolve) => server.close(resolve)));
-  assert.equal(await pickDebugPort(), 9223);
+  const picked = await pickDebugPort({ start: boundPort });
+  assert.ok(picked > boundPort, `pick must skip the bound port ${boundPort}, got ${picked}`);
+  assert.ok(picked < boundPort + 32, `pick must land within the scan window, got ${picked}`);
+  assert.notEqual(picked, 0, "pick must never be port 0");
 });
 
 function makeFakeChild(pid = 43210) {
