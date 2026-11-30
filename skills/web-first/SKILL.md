@@ -21,7 +21,7 @@ When the user names `wfa` (or delegates to ChatGPT / Gemini / Claude via browser
 ## Hard Rules
 
 - **Debug mode is ON by default**: whenever `wfa` fails or behaves unexpectedly, record **only how to reproduce it** via `wfa cdp log-issue --repro "<steps>"` (saved to `<wfa-home>/debug-issues.md`; failed commands are also auto-logged unless `--no-debug` / `WFA_DEBUG=0`). **Do not attempt to fix or modify `wfa` itself.**
-- For any task that modifies code, **always attach a repository bundle** (`--code-task` or `--file <git-bundle|zip>`) and instruct the provider to run `git apply --check` and full `npm test` (see `docs/provider-capabilities.md`).
+- For any task that modifies code—**including same-conversation (`--conversation-id`) follow-ups for incremental fixes whenever local `HEAD` has moved**—**always attach a fresh repository bundle** (`--code-task` or `--file <git-bundle|zip>`) rather than pasting only a GitHub URL/commit, and instruct the provider to run `git apply --check` and full `npm test` (see `docs/provider-capabilities.md`).
 - Submit once; poll by returned `taskId`.
 - `read` is strictly read-only (no typing, clicking, submitting, closing tabs, deleting conversations, or retrying).
 - If a provider asks about local context, the local agent answers it first; if a decision is uncertain, ask the user instead of guessing.

@@ -10,5 +10,5 @@
 
 ## 默认代码修改契约
 
-- 凡涉及**修改代码**的任务，必须直接向 provider 提供代码包（`git bundle` 或带 `.git` 的源码 zip，可使用 `wfa cdp ask --code-task` 自动打包附加），并在提示词中明确指定让 provider 运行 `git apply --check` 和完整 `npm test`。
+- 凡涉及**修改代码**的任务（含同对话 `--conversation-id` 下本地 `HEAD` 已更新后的增量修复追问），必须直接向 provider 提供**最新**代码包（`wfa cdp ask --code-task` 自动打包 `.zip` 附带 `repo.bundle`，不得仅贴 GitHub URL/commit），并在提示词中明确指定让 provider 运行 `git apply --check` 和完整 `npm test`。
 - ChatGPT 具备 Node `22.16.0` + Git `2.47.3`，适合作为代码补丁的主验证与 `npm test` 执行环境；Gemini Chat 模式仅适合出 `diff -u` 补丁，无法跑 `npm test`。

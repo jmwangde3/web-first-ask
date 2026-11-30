@@ -3,11 +3,11 @@
 This is the **wfa-side** list: defects in the native CDP engine (`wfa cdp`), the broker (`wfa broker`) and the
 provider adapters. Upstream ask-bridge defects (U1–U19) live in [`known-issues.md`](known-issues.md).
 
-Branch state: **`neon` @ `500db76` + patches 28–30** (2026-11-28), Node.js >= 22.15, zero runtime dependencies.
+Branch state: **`neon` @ `308bdcf` + patch 34** (2026-11-30, 599/599 tests green), Node.js >= 22.15, zero runtime dependencies.
 Requirements baseline lives in [`requirements.md`](requirements.md); verified provider sandbox runtimes live in
 [`provider-capabilities.md`](provider-capabilities.md).
 
-## Status summary on `neon` (2026-11-28)
+## Status summary on `neon` (2026-11-30)
 
 | ID | Summary | Status on `neon` | Notes |
 |---|---|---|---|
@@ -32,11 +32,11 @@ Requirements baseline lives in [`requirements.md`](requirements.md); verified pr
 | **F6** | Configurable human-like pacing & burst-density guard | **Unit pass (`0fc8a08`, patch 21); live pending** | 1-2 s `casual`, 4-6 s `batch`, 60-180 s `batch_pause`, plus per-provider 5-min sliding-window density guard (`density-guard.js`, default 12/5min) |
 | **F7** | Clean up `wfa`-created conversations | **Live pass + hardened (`500db76`, patch 28)** | One-shot `--cleanup` default ON (`23`), ChatGPT lazy-loaded sidebar bounded scroll (`27`, 8/8 older sessions live pass), Gemini `/u/<n>/app/<id>` + zh-CN/sidebar-row fallback & menu-open retry (`28`), persistent deleted-URL ledger `cleanup-deleted.json` (`28`), and pre-submit failed tab close (`28`) |
 | **F8** | `REPO_UNREADABLE` fallback & `--code-task` | **ChatGPT live pass (`0f33f71`)** | `--fallback-bundle` + `--code-task` wraps `repo.bundle` inside `.zip` (`23`) with `git apply --check` / `npm test` directive; ChatGPT 2/2 live pass |
-| **F9** | Skill slimming | **Static pass** | `skills/web-first/SKILL.md` <= 120 lines; includes Q&A, code-bundle, and debug repro-only rules |
+| **F9** | Skill slimming | **Static pass (patch 34)** | `skills/web-first/SKILL.md` (28 lines <= 120); includes Q&A, fresh code-bundle on same-conversation follow-ups, and debug repro-only rules |
 | **F10** | Humanized keystroke timing & curved mouse trajectories | **Live pass (`bc0c273`)** | `src/browser/humanize.js`: cubic-Bezier/Fitts' law mouse paths in `humanClickAt` + char-by-char typing for short single-line prompts (<=120 chars; long prompts paste in bulk) |
 | **F11** | Default-ON debug issue logging & repro-only Skill rule | **Live verified (`66461bc`)** | Default ON (`--no-debug` / `WFA_DEBUG=0` opt-out); `debug-issues.md` 512 KB `.1` rotation; `wfa cdp log-issue` |
 | **F12** | Bilingual EN/ZH web UI support | **Live pass (`c14af7b`) + zh-CN send fix (`b2815a9`)** | ChatGPT & Gemini EN/ZH uploads, mode switch, login probe, and Gemini zh-CN `发送` button |
-| **F13** | Stealth & humanization hardening | **Unit pass (`0fc8a08`, patch 21); live pending** | Auto-detect `Asia/Tokyo` timezone, launch arg subtraction, CDP `Input.dispatchMouseEvent`, `Page.createIsolatedWorld`, inter-batch pauses, sliding-window burst-density guard |
+| **F13** | Stealth & humanization hardening | **Live pass (`308bdcf`, patches 31–33)** | Patches 31–33 hardened W1 multi-line/URL prompt verify, W7 `doctor` without `ask-bridge`, W4 dead-PID `broker.json` cleanup, W8 orphan-aware turn reconcile, fan-out per-provider `--request-id` & `safeToResend`, shifted send-button rect recheck, slow-vs-stuck send diagnostics, Windows lock/ledger rename retries, landing-URL read guard (#5), and stale deleted-tab reload/cleanup (#15) |
 
 Everything below was reproduced on a real Chrome with logged-in ChatGPT and Gemini accounts unless marked
 otherwise. Items marked *(unverified)* were reported but not re-confirmed with a controlled experiment.
