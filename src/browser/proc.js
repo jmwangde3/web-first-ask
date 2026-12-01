@@ -94,6 +94,33 @@ export function matchCommandLineUserDataDir(commandLine, profileDir) {
   return actual ? (actual === expected ? "match" : "mismatch") : "unknown";
 }
 
+// Round 67 (D20): the debug port a running Chrome was launched with,
+// read from its own command line. The recovery table uses it to discover
+// a browser whose DevToolsActivePort file is stale or missing (Chrome
+// 158 does not write the file for a fixed non-zero port — D18 — and a
+// manually launched Chrome may never have had a wfa-written file at
+// all). Port 0 is never a usable answer: it means "Chrome picked one",
+// so the caller falls back to the file. Unparseable input returns null
+// (never throws); a second --remote-debugging-port value is ignored —
+// the first one wins, matching how Chrome reads its own flags.
+export function debugPortFromCommandLine(commandLine) {
+  if (typeof commandLine !== "string" || !commandLine.trim() || commandLine.length >= 32000) return null;
+  const args = splitCommandLine(commandLine);
+  if (!args) return null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (/^--remote-debugging-port=/i.test(arg)) {
+      const port = Number(arg.slice(arg.indexOf("=") + 1));
+      return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+    }
+    if (/^--remote-debugging-port$/i.test(arg)) {
+      const port = Number(args[i + 1]);
+      return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+    }
+  }
+  return null;
+}
+
 async function runPowerShell(expression) {
   if (process.platform !== "win32") return null;
   try {

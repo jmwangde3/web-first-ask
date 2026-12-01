@@ -448,7 +448,6 @@ function isLoginProbeLoggedOut(provider, val) {
 
 async function handleLogin(argv, deps) {
   const stdout = deps.stdout || process.stdout;
-  const stderr = deps.stderr || process.stderr;
   const { options } = parseArgs(argv);
 
   if (options.help) {
@@ -709,22 +708,17 @@ async function handleLogin(argv, deps) {
     if (loggedIn) {
       await sleepFn(1500);
 
-      const readRecord = deps.readBrokerRecord || readBrokerRecord;
-      const checkInstanceAlive = deps.isInstanceAlive || isInstanceAlive;
-      let skipClose = false;
-      try {
-        const record = await readRecord(home);
-        if (record && await checkInstanceAlive(record)) {
-          stderr.write("[cdp] a broker is running; leaving the browser open. Run `wfa broker stop` to release it.\n");
-          skipClose = true;
-        }
-      } catch {}
-
-      if (!skipClose) {
-        await Promise.race([
-          cdp.send("Browser.close").catch(() => {}),
-          sleepFn(5000),
-        ]);
+      // Round 67 (D20): login NEVER closes the browser. The browser is
+      // a long-lived managed resource (requirements §三.3: never close
+      // it casually — later commands ADOPT it from the lock), and the
+      // login process exiting does not kill it (Chrome is spawned
+      // detached + unref'd). The old code sent Browser.close here unless
+      // a broker was running — the broker did nothing but suppress this
+      // close, which is exactly why the desktop script needed a resident
+      // broker to keep the browser open after login. No broker is needed
+      // for that anymore; `wfa broker stop` never touches the browser.
+      if (!options.json) {
+        stdout.write("[cdp] browser left running; later runs reuse it (no broker needed)\n");
       }
 
       if (options.json) {

@@ -978,7 +978,7 @@ test("wfa cdp login: recovery failure (non-RECOVERY_REQUIRED) throws CHROME_STAR
   assert.deepEqual(res.error?.details, evidenceObj);
 });
 
-test("wfa cdp login: probe returns false for two polls then true with user - exits 0, prints user, sends Browser.close once", async () => {
+test("wfa cdp login: probe returns false for two polls then true with user - exits 0, prints user, never sends Browser.close", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let pollCount = 0;
@@ -1014,8 +1014,11 @@ test("wfa cdp login: probe returns false for two polls then true with user - exi
 
   assert.equal(res.code, 0);
   assert.equal(pollCount, 3);
-  assert.equal(browserCloseCount, 1, "Browser.close was sent exactly once");
+  // Round 67 (D20): login never closes the browser — no broker is
+  // needed to keep it open after login succeeds.
+  assert.equal(browserCloseCount, 0, "Browser.close must never be sent");
   assert.match(stdout.output, /a@b\.c/);
+  assert.match(stdout.output, /browser left running/);
   assert.equal(res.result.user, "a@b.c");
 });
 
@@ -1057,9 +1060,10 @@ test("wfa cdp login: probe returns false forever with tiny timeout - exits 1, no
   assert.match(stdout.output, /login not detected within 1s/);
 });
 
-test("wfa cdp login: Browser.close rejects - still exits 0", async () => {
+test("wfa cdp login: success with no broker running - exits 0, never sends Browser.close", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
+  let browserCloseCount = 0;
 
   const mockCdp = {
     send: async (method) => {
@@ -1067,7 +1071,8 @@ test("wfa cdp login: Browser.close rejects - still exits 0", async () => {
         return { result: { value: { loggedIn: true, user: "a@b.c", title: "ChatGPT" } } };
       }
       if (method === "Browser.close") {
-        throw new Error("Connection reset by peer");
+        browserCloseCount++;
+        return {};
       }
       return {};
     },
@@ -1085,11 +1090,16 @@ test("wfa cdp login: Browser.close rejects - still exits 0", async () => {
   });
 
   assert.equal(res.code, 0);
+  // Round 67 (D20): the old code closed the browser here unless a
+  // broker was running; that close is gone, so no broker record is
+  // consulted at all and the browser stays open.
+  assert.equal(browserCloseCount, 0, "Browser.close must never be sent");
   assert.match(stdout.output, /logged in as a@b\.c/);
+  assert.match(stdout.output, /browser left running/);
   assert.match(stdout.output, /session persisted in the profile; later runs reuse the same profile/);
 });
 
-test("wfa cdp login: exits 0 even when Browser.close never resolves", async () => {
+test("wfa cdp login: exits 0 and never sends Browser.close even when it would hang", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let browserCloseSent = 0;
@@ -1119,7 +1129,10 @@ test("wfa cdp login: exits 0 even when Browser.close never resolves", async () =
   });
 
   assert.equal(res.code, 0);
-  assert.equal(browserCloseSent, 1, "Browser.close was sent exactly once");
+  // Round 67 (D20): if the code ever sent Browser.close again, this
+  // test would hang on the never-resolving promise — the count pins
+  // the removal.
+  assert.equal(browserCloseSent, 0, "Browser.close must never be sent");
   assert.match(stdout.output, /hang@b\.c/);
   assert.match(stdout.output, /session persisted in the profile; later runs reuse the same profile/);
 });
@@ -1235,7 +1248,8 @@ test("wfa cdp login: Gemini login where only signed-in selector matches - exits 
   });
 
   assert.equal(res.code, 0);
-  assert.equal(browserCloseSent, true);
+  // Round 67 (D20): login never closes the browser.
+  assert.equal(browserCloseSent, false, "Browser.close must never be sent");
   assert.equal(evaluateParams?.awaitPromise, true);
   assert.match(stdout.output, /logged in \(gemini\)/);
 });
@@ -1293,7 +1307,7 @@ test("wfa cdp login: Gemini login where both selectors match - exits 1 (signed-o
   assert.match(stdout.output, /login not detected within 1s/);
 });
 
-test("wfa cdp login: off-origin ticks for two polls then on-origin success - exits 0, Browser.close sent once, prints user, never navigates without opt-in", async () => {
+test("wfa cdp login: off-origin ticks for two polls then on-origin success - exits 0, never sends Browser.close, prints user, never navigates without opt-in", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let pollCount = 0;
@@ -1353,7 +1367,8 @@ test("wfa cdp login: off-origin ticks for two polls then on-origin success - exi
   });
 
   assert.equal(res.code, 0);
-  assert.equal(browserCloseCount, 1, "Browser.close sent once");
+  // Round 67 (D20): login never closes the browser.
+  assert.equal(browserCloseCount, 0, "Browser.close must never be sent");
   assert.equal(navigateCount, 0, "D12: no redirect without --recover-off-origin");
   assert.match(stdout.output, /a@b\.c/);
   assert.match(stdout.output, /waiting for the redirect to finish \(on auth\.openai\.com\)/);
@@ -1567,7 +1582,7 @@ test("wfa cdp login: on-origin false forever with 1s timeout - exit 1, no Browse
   assert.match(stdout.output, /login not detected within 1s/);
 });
 
-test("wfa cdp login: live broker record - exit 0, stderr mentions broker, Browser.close not sent", async () => {
+test("wfa cdp login: live broker record - exit 0, never sends Browser.close, broker record is irrelevant", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let browserCloseSent = false;
@@ -1609,12 +1624,14 @@ test("wfa cdp login: live broker record - exit 0, stderr mentions broker, Browse
   });
 
   assert.equal(res.code, 0);
-  assert.equal(browserCloseSent, false, "Browser.close must NOT be sent when broker is live");
-  assert.match(stderr.output, /a broker is running; leaving the browser open/);
+  // Round 67 (D20): the broker record no longer gates anything — login
+  // never closes the browser, broker or no broker.
+  assert.equal(browserCloseSent, false, "Browser.close must never be sent");
+  assert.match(stdout.output, /browser left running/);
   assert.match(stdout.output, /logged in as a@b\.c/);
 });
 
-test("wfa cdp login: dead broker record - Browser.close sent", async () => {
+test("wfa cdp login: dead broker record - exit 0, never sends Browser.close", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
   let browserCloseSent = false;
@@ -1656,7 +1673,10 @@ test("wfa cdp login: dead broker record - Browser.close sent", async () => {
   });
 
   assert.equal(res.code, 0);
-  assert.equal(browserCloseSent, true, "Browser.close must be sent when broker is dead");
+  // Round 67 (D20): a dead broker record used to mean "close the
+  // browser"; now the browser stays open regardless.
+  assert.equal(browserCloseSent, false, "Browser.close must never be sent");
+  assert.match(stdout.output, /browser left running/);
   assert.match(stdout.output, /logged in as a@b\.c/);
 });
 

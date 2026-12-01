@@ -7,8 +7,9 @@ import { getBrowserPaths, getWfaVersion } from "./paths.js";
 import { archiveLock, readLock, writeLockAtomic } from "./lock.js";
 import { cdpProbe, launchChrome, readDevToolsActivePort } from "./launch.js";
 import {
-  findProfileOwner, getListeningPid, isPidAlive, matchCommandLineUserDataDir,
-  normalizeFsPath, probeProfileLock, queryProcess, terminateProcessAndWait,
+  debugPortFromCommandLine, findProfileOwner, getListeningPid, isPidAlive,
+  matchCommandLineUserDataDir, normalizeFsPath, probeProfileLock, queryProcess,
+  terminateProcessAndWait,
 } from "./proc.js";
 
 function newEvidence(lockResult, hasUncollectedWork) {
@@ -26,6 +27,11 @@ function newEvidence(lockResult, hasUncollectedWork) {
     cdp: null,
     hasUncollectedWork: typeof hasUncollectedWork === "boolean" ? hasUncollectedWork : true,
     assumedUncollectedWork: typeof hasUncollectedWork !== "boolean",
+    // Round 67 (D20): set only when the decision table adopts a browser
+    // it discovered from the profile owner (stale/missing lock, or a
+    // stale DevToolsActivePort file) instead of from the lock.
+    discoveredPid: null,
+    discoveredPort: null,
   };
 }
 
@@ -45,8 +51,8 @@ function identity(processInfo, lock, profileDir) {
   };
 }
 
-function result(action, reason, evidence, lock, killPid = null) {
-  return { action, reason, killPid, evidence, lock };
+function result(action, reason, evidence, lock, killPid = null, owner = null) {
+  return { action, reason, killPid, evidence, lock, owner };
 }
 
 // Probes are awaited in decision-table order. No time, file or random inputs are read here.
@@ -91,15 +97,65 @@ export async function decideBrowserRecovery(input = {}) {
     return { connected: evidence.cdp?.ok === true };
   };
 
+  // Round 67 (D20): discover a live browser from the profile owner when
+  // the lock cannot vouch for it (missing/stale lock) or the
+  // DevToolsActivePort file is stale. The owner is found by
+  // findProfileOwner, which already filters on --user-data-dir, so the
+  // command line is the managed profile's by construction; the debug
+  // port comes from that same command line. Only an UNAMBIGUOUS owner
+  // whose port answers cdpProbe with a valid Chrome response — with the
+  // listener pid matching the owner — is adoptable. Anything else
+  // returns { owner: null } and the caller keeps its original
+  // RECOVERY_REQUIRED reason; a probe failure is returned as { failure }
+  // like every other probe step. A known owner (already fetched by
+  // profile()) can be passed in to avoid a second probe call.
+  const discoverOwner = async (knownOwner = undefined) => {
+    const found = knownOwner !== undefined
+      ? { value: knownOwner }
+      : await call("findProfileOwner", input.profileDir);
+    if (found.failure) return found;
+    const owner = found.value;
+    if (!owner || owner.ambiguous === true) return { owner: null };
+    const port = debugPortFromCommandLine(owner.commandLine);
+    if (!port) return { owner: null };
+    const checked = await call("cdpProbe", port, { timeoutMs: 1500, attempts: 3 });
+    if (checked.failure) return checked;
+    if (!checked.value?.ok) return { owner: null };
+    const listening = await call("getListeningPid", port);
+    if (listening.failure) return listening;
+    if (listening.value != null && listening.value !== owner.pid) return { owner: null };
+    let wsPath = null;
+    try {
+      wsPath = new URL(checked.value.webSocketDebuggerUrl).pathname;
+    } catch {
+      return { owner: null };
+    }
+    if (!wsPath) return { owner: null };
+    evidence.discoveredPid = owner.pid;
+    evidence.discoveredPort = port;
+    evidence.profileOwnerPid = owner.pid;
+    evidence.cdp = checked.value;
+    evidence.activePort = port;
+    return { owner: {
+      pid: owner.pid, creationDate: owner.creationDate,
+      executablePath: owner.executablePath, commandLine: owner.commandLine,
+      port, wsPath,
+    } };
+  };
+
   if (lockResult.status === "corrupt" || !["ok", "missing"].includes(lockResult.status)) {
     return result("RECOVERY_REQUIRED", "lock_corrupt", evidence, lock);
   }
   if (lockResult.status === "missing") {
     const found = await profile();
     if (found.failure) return found.failure;
-    return free(found.owner)
-      ? result("SAFE_START", "no_lock_profile_free", evidence, lock)
-      : result("RECOVERY_REQUIRED", "no_lock_profile_held", evidence, lock);
+    if (free(found.owner)) return result("SAFE_START", "no_lock_profile_free", evidence, lock);
+    // Round 67 (D20): a missing lock with a live profile owner is not
+    // a human decision anymore — discover the owner and adopt it.
+    const discovered = await discoverOwner(found.owner);
+    if (discovered.failure) return discovered.failure;
+    if (discovered.owner) return result("ADOPT", "discovered_profile_owner", evidence, lock, null, discovered.owner);
+    return result("RECOVERY_REQUIRED", "no_lock_profile_held", evidence, lock);
   }
   if (!lock || !["launching", "ready"].includes(evidence.phase)) {
     return result("RECOVERY_REQUIRED", "lock_corrupt", evidence, lock);
@@ -142,9 +198,13 @@ export async function decideBrowserRecovery(input = {}) {
   if (!evidence.pidAlive) {
     const found = await profile();
     if (found.failure) return found.failure;
-    return free(found.owner)
-      ? result("SAFE_START", "lock_pid_dead_profile_free", evidence, lock)
-      : result("RECOVERY_REQUIRED", "lock_pid_dead_profile_held", evidence, lock);
+    if (free(found.owner)) return result("SAFE_START", "lock_pid_dead_profile_free", evidence, lock);
+    // Round 67 (D20): the lock's pid is dead but another Chrome holds
+    // the profile — discover it instead of demanding a human decision.
+    const discovered = await discoverOwner(found.owner);
+    if (discovered.failure) return discovered.failure;
+    if (discovered.owner) return result("ADOPT", "discovered_profile_owner", evidence, lock, null, discovered.owner);
+    return result("RECOVERY_REQUIRED", "lock_pid_dead_profile_held", evidence, lock);
   }
   const queried = await call("queryProcess", lock.chromePid);
   if (queried.failure) return queried.failure;
@@ -157,13 +217,24 @@ export async function decideBrowserRecovery(input = {}) {
   if (!checked.valid) {
     const found = await profile();
     if (found.failure) return found.failure;
-    return free(found.owner)
-      ? result("SAFE_START", "identity_mismatch_profile_free", evidence, lock)
-      : result("RECOVERY_REQUIRED", "identity_mismatch_profile_held", evidence, lock);
+    if (free(found.owner)) return result("SAFE_START", "identity_mismatch_profile_free", evidence, lock);
+    // Round 67 (D20): the lock's identity no longer matches, but a live
+    // Chrome holds the profile — discover it instead of failing closed.
+    const discovered = await discoverOwner(found.owner);
+    if (discovered.failure) return discovered.failure;
+    if (discovered.owner) return result("ADOPT", "discovered_profile_owner", evidence, lock, null, discovered.owner);
+    return result("RECOVERY_REQUIRED", "identity_mismatch_profile_held", evidence, lock);
   }
   const cdp = await inspectCdp();
   if (cdp.failure) return cdp.failure;
   if (!cdp.connected) {
+    // Round 67 (D20): the DevToolsActivePort file may be stale (the D19
+    // supplementary verification had to archive one by hand) while the
+    // browser itself is alive on another port — try the profile owner's
+    // command-line port before concluding the browser is gone.
+    const discovered = await discoverOwner();
+    if (discovered.failure) return discovered.failure;
+    if (discovered.owner) return result("ADOPT", "discovered_profile_owner", evidence, lock, null, discovered.owner);
     return evidence.hasUncollectedWork
       ? result("RECOVERY_REQUIRED", "cdp_unreachable_has_work", evidence, lock)
       : result("SAFE_START", "cdp_unreachable_no_work", evidence, lock, lock.chromePid);
@@ -236,6 +307,43 @@ export async function recoverBrowser(options = {}) {
       brokerPid: process.pid, brokerInstanceId: randomUUID(), brokerStartedAt: new Date().toISOString(),
     };
     if (decision.action === "ADOPT") {
+      // Round 67 (D20): a discovery ADOPT carries the verified owner
+      // (decision.owner) instead of relying on the lock or the
+      // DevToolsActivePort file — the lock may be missing and the file
+      // stale. Re-verify the owner before writing the lock: same pid,
+      // same creation date, still alive, command line still matching
+      // the managed profile. The fresh cdpProbe also supplies the ws
+      // path (the file may not have it).
+      if (decision.owner) {
+        const claimed = decision.owner;
+        const fresh = await tools.queryProcess(claimed.pid);
+        const alive = fresh != null && await tools.isPidAlive(claimed.pid);
+        const sameCreation = fresh != null &&
+          Math.abs(Date.parse(fresh.creationDate) - Date.parse(claimed.creationDate)) <= 2000;
+        const cmdMatch = fresh != null &&
+          matchCommandLineUserDataDir(fresh.commandLine, paths.profileDir) === "match";
+        if (!alive || !sameCreation || !cmdMatch || !fresh.executablePath) {
+          return required("adopt_owner_lost");
+        }
+        const probe = await tools.cdpProbe(claimed.port, { timeoutMs: 1500, attempts: 3 });
+        if (!probe?.ok) return required("adopt_missing_active_port");
+        let wsPath;
+        try {
+          wsPath = new URL(probe.webSocketDebuggerUrl).pathname;
+        } catch {
+          return required("adopt_missing_active_port");
+        }
+        const repaired = {
+          schema: 1, phase: "ready", ...broker, chromeLaunchId: randomUUID(),
+          chromePid: claimed.pid, chromeStartedAt: claimed.creationDate,
+          chromePath: fresh.executablePath, userDataDir: path.resolve(paths.profileDir),
+          requestedDebugPort: claimed.port, actualDebugPort: claimed.port,
+          wfaVersion: getWfaVersion(),
+        };
+        await tools.writeLockAtomic(paths.lock, repaired);
+        return { action: "ADOPT", reason: decision.reason, evidence, paths,
+          chrome: { pid: claimed.pid, port: claimed.port, wsPath, userDataDir: paths.profileDir } };
+      }
       const active = await tools.readDevToolsActivePort(paths.profileDir, { timeoutMs: 3000 });
       if (!active) return required("adopt_missing_active_port");
       let owner = null;

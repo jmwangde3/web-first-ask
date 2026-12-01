@@ -120,7 +120,11 @@ test("R34/W5 login background + gemini logged-in probe does not fast-fail (exits
   assert.equal(res.code, 0);
   assert.equal(res.result.status, "completed");
   assert.match(stdout.output, /logged in \(gemini\)/);
-  assert.equal(counts().browserCloseSent, true);
+  // Round 67 (D20): login NEVER sends Browser.close on success, in any
+  // mode — the browser is a long-lived managed resource and stays open
+  // without a resident broker. The old assertion (true) encoded the
+  // broker-gated close that round 67 removed from handleLogin.
+  assert.equal(counts().browserCloseSent, false);
 });
 
 test("R34/W5 login background + chatgpt logged-out probe fails fast with plain message (1 poll)", async () => {
