@@ -445,6 +445,7 @@ export async function enableTempChat(cdp, sessionId, adapter, {
 export async function waitForEditor(cdp, sessionId, adapter, {
   timeoutMs = 60000,
   pollIntervalMs = 200,
+  loginSettleMs = 2000,
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   signal,
@@ -471,6 +472,8 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   let consecutiveChallenged = 0;
   let consecutiveLimits = 0;
   let consecutiveRestricted = 0;
+  let consecutiveLoggedOut = 0;
+  let lastLoggedOut = false;
 
   const challengePattern = challengePatternFor(adapter);
   // D15: the provider usage-limits page (observed: Gemini "查看服务使用限制").
@@ -590,9 +593,63 @@ export async function waitForEditor(cdp, sessionId, adapter, {
         } else {
           consecutiveLimits = 0;
         }
+
+        // Round 75: login-wall fast-fail. The engine's loggedOut check
+        // (cdp-engine.js) only runs after the editor is found, so on a
+        // logged-out page waitForEditor burns the whole hardTimeoutMs
+        // (900 s, round-74 report §4.2) and fails EDITOR_NOT_FOUND —
+        // the loggedOut check is never reached. Reuse the adapter's own
+        // loggedOut computation — evaluate its buildReadStateJs
+        // expression and read the loggedOut field — not a second
+        // detector. Deliberately NOT readTurnState: that helper parks
+        // a challenged tab as a side effect, and parking inside this
+        // loop would blank the page before the challenge check above
+        // reaches its 2-poll threshold. Runs AFTER the
+        // challenge/restriction/limits checks so those keep their
+        // existing reasons, and only on a poll that matched none of
+        // them; armed only after loginSettleMs so a slow-mounting
+        // editor never false-positives on a transient loggedOut
+        // reading. Adapters without buildReadStateJs (test legacy
+        // adapters) keep the old behaviour — no login probe, no
+        // fast-fail.
+        if (
+          !isPollChallenged &&
+          !restrictionUrlPattern.test(val.url || "") &&
+          !limitsPattern.test(val.title || "") &&
+          now() - startTime >= loginSettleMs &&
+          typeof adapter?.buildReadStateJs === "function"
+        ) {
+          let isLoggedOut = false;
+          try {
+            const stateRes = await evaluatePage(cdp, sessionId, {
+              expression: adapter.buildReadStateJs(),
+              returnByValue: true,
+            });
+            const rawState = stateRes?.result?.value;
+            const parsedState = typeof rawState === "string" ? JSON.parse(rawState) : rawState;
+            isLoggedOut = parsedState?.loggedOut === true && parsedState?.hasChallenge !== true;
+          } catch {}
+          if (isLoggedOut) {
+            consecutiveLoggedOut += 1;
+            lastLoggedOut = true;
+            if (consecutiveLoggedOut >= 2) {
+              const err = new WfaError(
+                "LOGIN_REQUIRED",
+                `Login required for ${adapter.id} (title: "${lastTitle}")`,
+                { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, loggedOut: true, bodyLength: lastBodyLength } }
+              );
+              err.title = lastTitle;
+              err.url = lastUrl;
+              throw err;
+            }
+          } else {
+            consecutiveLoggedOut = 0;
+            lastLoggedOut = false;
+          }
+        }
       }
     } catch (err) {
-      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "PROVIDER_LIMITS_PAGE" || err?.code === "PROVIDER_RESTRICTED") throw err;
+      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "PROVIDER_LIMITS_PAGE" || err?.code === "PROVIDER_RESTRICTED" || err?.code === "LOGIN_REQUIRED") throw err;
     }
     await sleep(pollIntervalMs);
   }
@@ -623,6 +680,23 @@ export async function waitForEditor(cdp, sessionId, adapter, {
       "PROVIDER_RESTRICTED",
       `Provider account restricted for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
       { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, signal: "account_restriction", bodyLength: lastBodyLength } }
+    );
+    err.title = lastTitle;
+    err.url = lastUrl;
+    throw err;
+  }
+
+  // Round 75: same backstop as the restriction check above — a page
+  // that reported loggedOut on a settled poll when the loop ended is
+  // a login wall, not a missing editor. Only reachable when the
+  // in-loop counter never reached 2 (a flapping loggedOut signal);
+  // the common path throws from inside the loop long before the
+  // timeout.
+  if (lastLoggedOut) {
+    const err = new WfaError(
+      "LOGIN_REQUIRED",
+      `Login required for ${adapter.id} (title: "${lastTitle}")`,
+      { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, loggedOut: true, bodyLength: lastBodyLength } }
     );
     err.title = lastTitle;
     err.url = lastUrl;
@@ -3232,6 +3306,7 @@ export function classifyRunError(error) {
 
   if (
     code === "HUMAN_VERIFICATION_REQUIRED" ||
+    code === "LOGIN_REQUIRED" ||
     code === "SEND_BUTTON_MISSING" ||
     code === "SEND_BUTTON_DISABLED" ||
     code === "SEND_BUTTON_AMBIGUOUS" ||
