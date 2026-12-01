@@ -70,6 +70,8 @@
 
 3. **单 Chrome、单 Profile、多标签复用**：不同 provider 共用同一个 Chrome 窗口与同一套 Profile，不同会话使用独立标签页；避免频繁开关 Chrome，确认拿到结果前不随意关闭，需要人工干预时保留窗口；人工登录与二次验证过程不得被自动跳转打断。
 
+   *第 67 轮修正（D20，2026-12-01）：浏览器是常驻的受管资源，不随任何单个命令的进程结束而关闭——`wfa cdp login` 成功后不再发 `Browser.close`（旧代码只在有 broker 运行时才跳过关闭，broker 本身并不维持浏览器存活；桌面脚本因此不再需要 `broker start --detach`，`wfa broker stop` 也从不触碰浏览器）。锁过期/缺失、或 `DevToolsActivePort` 文件过期时，recovery 不再直接要求人工处置——改为从 profile 占用者发现浏览器：取占用进程命令行里的 `--remote-debugging-port`，探针验证（`cdpProbe` + 监听 pid 须与占用者一致）后 ADOPT 并修复/对齐锁。Fail-closed 边界不变：占用者不唯一、命令行无端口或端口为 0、探针不通、监听 pid 不符、锁损坏时，仍要求人工处置，不猜测。*
+
 4. **隐私与环境一致性**：
 
    * 开启 WebRTC 防泄漏，避免暴露真实/局域网 IP；

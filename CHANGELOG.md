@@ -86,6 +86,13 @@ Fix round 65 (2026-12-01 — background minimize removed, D19; r63 smoke cleanup
 - F10 input-event trace (diagnostic, opt-in): with `WFA_INPUT_TRACE=1`, a turn installs an input-event listener on the work tab's session right after `openTab` (before navigation) and reads the samples back into the turn evidence (`evidence.inputTrace`: per-char keydown, mouse trajectory sampled 1-in-5, capped). Off by default; best-effort, never fails the turn. It also covers the `send_unconfirmed` path, so those samples can settle the ACK question.
 - Requirements, backlog (new D19 item; D18 → closed live round 64), Skill updated in the same round. CLI help unchanged (no new flags; the `/status` addition is JSON-only). F13 stays held; no `--lang` option added (pending user decision); no Gemini live verification of any kind (standing no-probing rule); rounds 57+59+61+63+65 are verified together in round 66.
 
+Fix round 67 (2026-12-01 — browser lifecycle + adoptability, D20):
+
+- `wfa cdp login` never closes the browser on success anymore: the old broker-gated `Browser.close` is deleted from the login flow. Chrome is spawned detached + unref'd and survives the login process exiting; the broker's presence only ever suppressed the close, which is why the desktop script needed a resident broker. On success the command prints that the browser stays open and later runs reuse it (no broker needed). `wfa broker stop` never touches the browser.
+- Recovery now discovers a running profile owner and adopts it: when the lock is missing/stale and the profile is held, or the `DevToolsActivePort` file port is stale, the decision table takes the owner from `findProfileOwner`, reads the debug port from the owner's command line, verifies it with a CDP probe + listener-pid check, and ADOPTs (`discovered_profile_owner`), repairing the lock from the owner. Fail-closed: ambiguous owner, no/non-zero port, unanswering port, listener mismatch, or a corrupt lock all keep the original `RECOVERY_REQUIRED` — discovery never guesses.
+- Desktop script revised (`fresh_WFA-CDP-Chrome.cmd`, delivered with the round): drops `broker start --detach` and the ping wait; same `WFA_HOME`/`NODE`/`WFA` paths and failure diagnostics.
+- Requirements, backlog (new D20 item + round-67 record), Skill updated in the same round. CLI help unchanged (no help text described the close). F13 stays held; no `--lang` option added (pending user decision); no Gemini live verification of any kind (standing no-probing rule); round 67 is verified live in round 68.
+
 Fix round 61 (2026-12-01 — Gemini account-restriction incident mitigations, D17):
 
 - The AutomationControlled flag is removed; Chrome launches on a fixed debug

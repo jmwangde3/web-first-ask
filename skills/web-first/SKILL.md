@@ -24,6 +24,11 @@ Use WFA when the user explicitly names it or delegates a question or task to Cha
 - One in-flight turn per provider, at most two across providers (round 61, D17): the broker scheduler queues turns past the limit, never fails them. A direct turn that finds the provider slot busy fails fast with `PROVIDER_TURN_IN_FLIGHT` — wait for the running turn instead of retrying immediately. Verify the limits from `wfa broker status --json` (`scheduler.maxPerProvider` / `maxTotal`, round 65).
 - `BROKER_LOCKED`: another broker still owns the instance lock (e.g. just after `wfa broker stop`); wait a few seconds and retry. It is not `BROKER_TIMEOUT`.
 
+## Browser lifecycle
+
+- The managed browser is long-lived: `wfa cdp login` never closes it, and it stays open after the login command exits — no broker needs to keep running for that. Later commands reuse it from the lock (round 67, D20).
+- A Chrome opened manually against the managed profile is discovered and adopted: recovery reads the debug port from the profile owner's command line, verifies it, and repairs the lock. A stale or missing lock no longer needs manual handling — unless the owner is ambiguous, has no usable port, or the lock itself is corrupt, in which case wfa still fails closed and asks a human.
+
 ## States
 
 | State | Action |
