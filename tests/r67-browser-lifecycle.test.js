@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 import { debugPortFromCommandLine } from "../src/browser/proc.js";
 import { decideBrowserRecovery, recoverBrowser } from "../src/browser/recovery.js";
 import { getWfaVersion } from "../src/browser/paths.js";
@@ -138,7 +139,12 @@ test("recoverBrowser: missing lock + held profile + discoverable owner adopts an
   assert.equal(ctx.writes[0].chromePath, owner.executablePath);
   assert.equal(ctx.writes[0].requestedDebugPort, 9223);
   assert.equal(ctx.writes[0].actualDebugPort, 9223);
-  assert.equal(ctx.writes[0].userDataDir, profileDir);
+  // Round 69: the repaired lock stores the RESOLVED profile dir
+  // (recovery.js writes path.resolve(paths.profileDir)). On POSIX the
+  // resolved form equals the literal; on Windows it gains the drive
+  // letter (round 68: 'H:\tmp\wfa-fake\chrome-profile'), so assert
+  // against path.resolve(profileDir), not the raw fixture literal.
+  assert.equal(ctx.writes[0].userDataDir, path.resolve(profileDir));
   assert.equal(ctx.writes[0].wfaVersion, getWfaVersion());
 });
 
