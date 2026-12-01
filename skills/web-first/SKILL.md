@@ -21,7 +21,7 @@ Use WFA when the user explicitly names it or delegates a question or task to Cha
 - `provider_restricted`: the provider showed an account-restriction signal (e.g. an account-restriction redirect); wfa stops before submit and reports it at once. Do not resend — it is persistent account state, not a transient failure.
 - Restriction rule (any provider, any signal): `provider_limits_page`, `provider_restricted`, `provider_rate_limited`, `human_verification_required` all mean the same thing — stop immediately, never retry, never resend, and surface the restriction to the user at once (provider, signal, evidence title/URL). A fan-out sibling continues only if unaffected, and the restriction is flagged at the top of the overall result. `login_required` is not a restriction — log in, then retry.
 - Fail-closed after a provider-UI failure (round 61, D17): a turn ending `gemini_mode_failed` or `attach_upload_failed` stops the batch — no repo-fallback turn starts, queued same-provider turns fail with `provider_fail_closed`, and later turns for that provider are failed at submission. Other providers are unaffected. Restarting the broker clears the fail-closed flag.
-- One in-flight turn per provider, at most two across providers (round 61, D17): the broker scheduler queues turns past the limit, never fails them. A direct turn that finds the provider slot busy fails fast with `PROVIDER_TURN_IN_FLIGHT` — wait for the running turn instead of retrying immediately.
+- One in-flight turn per provider, at most two across providers (round 61, D17): the broker scheduler queues turns past the limit, never fails them. A direct turn that finds the provider slot busy fails fast with `PROVIDER_TURN_IN_FLIGHT` — wait for the running turn instead of retrying immediately. Verify the limits from `wfa broker status --json` (`scheduler.maxPerProvider` / `maxTotal`, round 65).
 - `BROKER_LOCKED`: another broker still owns the instance lock (e.g. just after `wfa broker stop`); wait a few seconds and retry. It is not `BROKER_TIMEOUT`.
 
 ## States
@@ -44,5 +44,6 @@ A `--wait` timeout only ends the current observation window. It never means the 
 - Preserve the provider's answer faithfully. Separate any requested independent analysis from the provider's original answer.
 - Never write provider-generated code into the repository yourself.
 - If `wfa` itself fails or misbehaves, only record how to reproduce it (`wfa debug repro --task-id <id> --step "..."`). Never modify or fix `wfa` itself. Failures are also recorded automatically in the default-ON debug log (`<WFA_HOME>/debug.log`; opt out with `--no-debug-log` or `WFA_DEBUG_LOG=0`); concurrent appends are serialized through the store lock, so no entry is lost.
+- Input-event evidence (round 65, F10, diagnostic only): with `WFA_INPUT_TRACE=1`, a turn records per-char keydown and mouse samples from the work tab into the turn evidence (`evidence.inputTrace`) — use it when a send went unconfirmed and you need to know whether the keystrokes and the click actually reached the page. Off by default; never on for routine turns.
 
 Full command reference: `README.md`; `wfa cdp --help`.

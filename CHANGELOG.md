@@ -77,6 +77,15 @@ Fix round 63 (2026-12-01 — fixed-port cold start, D18; window position pick-on
   verification of any kind until the account is clearly recovered (standing
   no-probing rule); rounds 57+59+61+63 are verified together in round 64.
 
+Fix round 65 (2026-12-01 — background minimize removed, D19; r63 smoke cleanup EBUSY retry; lock `requestedDebugPort`; scheduler limits in `/status`; F10 input trace):
+
+- Background mode no longer minimizes the window (D19, round-64 live FAIL 1): the R37 minimize put `screenX/screenY` at -25600 during the turn, so the provider page still saw off-screen coordinates — the very fingerprint the round-61/63 on-screen window goal was meant to remove. The minimize block and its window lookup are deleted from `runCdpTurn`; foreground protection is now the round-61 sink's job alone (HWND_BOTTOM + focus restore, live-verified on Windows). The window stays at its fixed per-profile position even if the sink fails. ADOPT was never minimized and still is not. The login-flow window move (`cdp-cli.js`, to 100,100 `normal`) is untouched.
+- The r63 real-Chrome smoke test's teardown retries the profile removal with backoff (round-64 live FAIL 2): on Windows a Chrome child can still hold `en-US-10-2.bdic` after the main pid exits, so an immediate `rm` fails EBUSY. 8 attempts over ~3.9 s for EPERM/EBUSY/EACCES; the retry lives in the test teardown, not in `terminateProcessAndWait`.
+- `browser.lock` no longer reports `requestedDebugPort: 0` after a launch: the ready lock now carries the port `launchChrome` actually picked (`debugPort`, falling back to `actualDebugPort`); adopting a browser repairs a stored 0 to the actual port. The launching-phase write stays 0 — the port is picked after that write.
+- `/status` now exposes the scheduler limits (`scheduler.maxPerProvider` / `maxTotal`, 1/2 by default), so pacing is verifiable from the status alone instead of reading the source constants.
+- F10 input-event trace (diagnostic, opt-in): with `WFA_INPUT_TRACE=1`, a turn installs an input-event listener on the work tab's session right after `openTab` (before navigation) and reads the samples back into the turn evidence (`evidence.inputTrace`: per-char keydown, mouse trajectory sampled 1-in-5, capped). Off by default; best-effort, never fails the turn. It also covers the `send_unconfirmed` path, so those samples can settle the ACK question.
+- Requirements, backlog (new D19 item; D18 → closed live round 64), Skill updated in the same round. CLI help unchanged (no new flags; the `/status` addition is JSON-only). F13 stays held; no `--lang` option added (pending user decision); no Gemini live verification of any kind (standing no-probing rule); rounds 57+59+61+63+65 are verified together in round 66.
+
 Fix round 61 (2026-12-01 — Gemini account-restriction incident mitigations, D17):
 
 - The AutomationControlled flag is removed; Chrome launches on a fixed debug

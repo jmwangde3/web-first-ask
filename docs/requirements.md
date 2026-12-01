@@ -34,6 +34,8 @@
 
    *第 61 轮修正（D17，2026-12-01）：上述"4+4 同时运行"对**在途生成**不再成立。2026-11-30 同一秒内起了 4 个 Gemini Task 会话，几天内第二次触发 Google 账号级风控；broker 调度器默认 4/8 与仓库 AGENTS.md 一期规则（每 provider 最多 1 个在途生成，全局最多 2 个）直接冲突。现行规则：在途生成每 provider 最多 1 个、全局最多 2 个（broker 调度器默认值与 fan-out 上限一致）；超限的 turn 排队等待，不失败。不同会话仍可并行排队，同会话严格串行。*
 
+   *第 65 轮补充（2026-12-01）：这两个上限现在也出现在 `/status` 里（`scheduler.maxPerProvider` / `maxTotal`），限流不用再读源码常量确认。*
+
 3. **同 provider 新会话错峰**：同一 provider 并发发起新会话时，必须强制随机间隔 **3–5 秒**，模拟真人操作节奏，避免同时触发风控。
 
 4. **代码仓库读取与改代码规则**：
@@ -58,11 +60,13 @@
 
    *第 63 轮修正（D18，2026-12-01）：Chrome 158 对显式非零调试端口不写 `DevToolsActivePort` 文件（第 62 轮真机验证：端口在监听，文件始终不出现，第 61 轮启动因此超时失败），启动不再只等这个文件——改为轮询 `http://127.0.0.1:<port>/json/version` 拿 `webSocketDebuggerUrl`（文件仍作为备用信号），探针成功后自行把该文件写一份（端口 + ws 路径），使 recovery、broker client、`findDevToolsPort` 等读文件方继续工作。固定端口设计不变，永不回落到端口 0。*
 
-2. **双模式与前台无干扰**：支持后台/无干扰模式（不得抢占前台焦点、不得干扰桌面工作或全屏游戏）与前台可见模式（便于调试或人工审阅/接管）。ChatGPT 永远是 headful-hidden（后台 = 有界面、最小化/移出屏幕、绝不抢占前台），不提供 ChatGPT headless——标准 headless 会被 Cloudflare 拦截；`--mode headless` 对 ChatGPT 自动降级为后台模式，并在结果里如实报告（`browser.modeRequested` / `modeDowngradeReason`）。Headless 只用于 Gemini。
+2. **双模式与前台无干扰**：支持后台/无干扰模式（不得抢占前台焦点、不得干扰桌面工作或全屏游戏）与前台可见模式（便于调试或人工审阅/接管）。ChatGPT 永远是 headful-hidden（后台 = 有界面、屏内固定位置、沉底、绝不抢占前台），不提供 ChatGPT headless——标准 headless 会被 Cloudflare 拦截；`--mode headless` 对 ChatGPT 自动降级为后台模式，并在结果里如实报告（`browser.modeRequested` / `modeDowngradeReason`）。Headless 只用于 Gemini。
 
    *第 61 轮修正（D17，2026-12-01）：后台模式不再把窗口移到屏幕外。旧的 `--window-position=-2000,-2000` 本身就是一个指纹（`screenX/screenY === -2000`）；现在后台/headful 窗口以合法屏内坐标启动（x 60–140、y 40–100），启动成功后仅在后台模式下一次性把窗口沉到底部（Windows `SetWindowPos` HWND_BOTTOM，并把焦点还给启动前的前台窗口；`Target.activateTarget` 不会把沉底窗口重新抬起，2026-12-01 Windows 真机已验证）。沉底失败只记日志、窗口保持可见继续跑，永不悄悄回落到 -2000。注意：沉底窗口的 `visibilityState` 仍为 `"hidden"`，这是预期现象，不是失败；本次修正只解决坐标指纹，不解决"隐藏标签页交互"本身。*
 
    *第 63 轮修正（2026-12-01，用户决定 2026-12-01 02:44 JST）：窗口坐标一次定好、之后固定——由 profile 路径的 SHA-256 哈希确定（同一 profile、同一机器每次启动同一个坐标；不同 profile/机器坐标不同）。第 61 轮的每次启动重抖是反常的：真实用户的窗口坐标是稳定的，Chrome 会恢复上次位置，只有用户移动窗口时才变。沉底行为不变。*
+
+   *第 65 轮修正（D19，2026-12-01）：后台模式不再最小化窗口。第 37 轮的最小化（SAFE_START + 后台，anchor 存在后立即最小化，防新建窗口抢前台）与第 61/63 轮的屏内目标冲突——第 64 轮真机验证：turn 进行中 screenX/screenY = -25600，provider 页面看到的仍是屏外坐标，正是 D17 ① 要消除的指纹。前台保护现由第 61 轮的沉底（HWND_BOTTOM + 焦点恢复）单独负责；沉底失败时窗口保持在屏内固定位置继续跑（第 61 轮已接受的设计）。ADOPT 从不最小化，仍不触碰。*
 
 3. **单 Chrome、单 Profile、多标签复用**：不同 provider 共用同一个 Chrome 窗口与同一套 Profile，不同会话使用独立标签页；避免频繁开关 Chrome，确认拿到结果前不随意关闭，需要人工干预时保留窗口；人工登录与二次验证过程不得被自动跳转打断。
 
@@ -81,6 +85,8 @@
    * 关键交互尽量模拟真实用户操作而非明显脚本痕迹（逐字拟人打字可选开启、默认关闭；完整鼠标移动曲线默认开启）。
 
    *第 61 轮修正（D17，2026-12-01）：关键点击优先用真实输入事件（`Input.dispatchMouseEvent`，`isTrusted: true`）——Gemini 模式切换与上传/附件触发按钮；`.click()` 保留为最后兜底，并记录实际走的路径（`modeClickMechanism` / `uploadClickMechanism`）。provider 界面本身失败（`gemini_mode_failed` / `attach_upload_failed`）后整批停手：不再启动同一 provider 的下一 turn（fan-out 的仓库回退不启动；broker 排队的同 provider turn 以 `provider_fail_closed` 失败；之后提交的同 provider turn 在提交时即失败），其他 provider 不受影响。*
+
+   *第 65 轮补充（F10，2026-12-01）：输入事件可取证——`WFA_INPUT_TRACE=1` 时 turn 在工作标签页上装一个输入事件监听（逐字符 keydown、鼠标移动/按下/抬起，`Page.addScriptToEvaluateOnNewDocument` + 当前文档注入），提交后把样本读回终态证据（`evidence.inputTrace`，含 counts 与事件数组，鼠标轨迹采样 1/5、上限 500）。默认关闭，仅供诊断（例如 send 未确认时确认按键与点击是否真的到达了页面）。*
 
 6. **中英文界面兼容**：ChatGPT 与 Gemini 的核心功能（收发、停止、读回答、上传附件、模式切换、登录识别、删除会话）需同时支持中文和英文网页界面。
 
