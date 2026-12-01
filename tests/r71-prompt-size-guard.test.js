@@ -78,7 +78,7 @@ test("r71 prompt guard: an oversized prompt converts to an attached file and is 
     assert.equal(res.code, 0);
     assert.equal(convertedContent, bigPrompt);
     assert.equal(seenPayload.prompt, "Read the full prompt in the attached file prompt-PLACEHOLDER and respond directly to all instructions inside it.".replace("prompt-PLACEHOLDER", path.basename(seenPayload.files[0])));
-    assert.match(seenPayload.files[0], /tmp-prompts\/prompt-\d+-[0-9a-f]+\.txt$/);
+    assert.match(seenPayload.files[0].split(path.sep).join("/"), /tmp-prompts\/prompt-\d+-[0-9a-f]+\.txt$/);
     const parsed = JSON.parse(stdout.output);
     assert.equal(parsed.promptConvertedToFile.promptBytes, 500);
     assert.equal(parsed.promptConvertedToFile.maxPromptBytes, 100);

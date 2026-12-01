@@ -27,6 +27,12 @@ const RECLAIM_CLAIM_STALE_MS = 5000;
 const RECLAIM_ATTEMPTS = 3;
 const RELEASE_GRACE_MS = 1500;
 
+// Locks this process currently holds, by lock path. withLock consults it
+// before deciding a lock file is stale: a file whose owner pid is our own
+// pid is only a leftover when the path is NOT in this set — a concurrent
+// withLock in this process genuinely holds it, and the set says so.
+const heldStoreLocks = new Set();
+
 let warnedSlowStore = false;
 
 async function lockOwner(lockPath) {
@@ -135,11 +141,13 @@ export class Store {
     while (!handle) {
       try {
         handle = await open(this.paths.lock, "wx", 0o600);
+        heldStoreLocks.add(this.paths.lock);
         try {
           await handle.writeFile(JSON.stringify({
             pid: process.pid, host: os.hostname(), createdAt: Date.now(), token,
           }));
         } catch (error) {
+          heldStoreLocks.delete(this.paths.lock);
           await handle.close().catch(() => {});
           handle = null;
           await unlink(this.paths.lock).catch(() => {});
@@ -166,6 +174,20 @@ export class Store {
         }
         const owner = await lockOwner(this.paths.lock);
         const knownLocalPid = owner?.host === os.hostname() && Number.isInteger(owner.pid);
+        // Round 73: a lock file whose owner pid is our own pid is a
+        // leftover from our own earlier release when this process is not
+        // holding the lock now — the release only waits RELEASE_GRACE_MS
+        // for the unlink, and on Windows a filter driver / AV can hold
+        // the file longer (see the header comment: 15–30 s writes), so
+        // the file can outlive the release. A genuinely-held lock in
+        // this process is in heldStoreLocks, so it is never mistaken
+        // for a leftover. Remove the stale file and retry the exclusive
+        // create at once; if the unlink itself fails, fall through to
+        // the normal wait below.
+        if (knownLocalPid && owner?.pid === process.pid && !heldStoreLocks.has(this.paths.lock)) {
+          const removed = await unlink(this.paths.lock).then(() => true, () => false);
+          if (removed) continue;
+        }
         // Never reclaim a lock held by a live PID, even when it is old.
         // Doing so would weaken mutual exclusion during long transactions.
         const deadOwner = knownLocalPid && !pidAlive(owner.pid);
@@ -195,6 +217,7 @@ export class Store {
       if ((await lockOwner(this.paths.lock))?.token === token) {
         await within(unlink(this.paths.lock), RELEASE_GRACE_MS);
       }
+      heldStoreLocks.delete(this.paths.lock);
     }
   }
 

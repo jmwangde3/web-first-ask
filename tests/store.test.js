@@ -164,3 +164,58 @@ await store.transaction(async () => {
     await rm(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+// Round 73: the release only waits RELEASE_GRACE_MS for the unlink, and on
+// Windows a filter driver / AV can hold the file longer — the lock file is
+// then left behind with this process's own pid as owner. The next acquire
+// in the same process must recognize it as a leftover (this process is not
+// holding the lock now) instead of waiting the full budget on a live pid.
+// Reproduces the round-72 full-run flake: tests/r71-engine.test.js test 1
+// left last-turn.lock behind and tests 2–7 each waited out the 20 s test
+// timeout on it ("waiting for the task-store lock .../last-turn.lock",
+// six notes in full-test.log:1561–1571).
+test("withLock reclaims a stale lock file left by our own earlier release", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-store-"));
+  try {
+    const store = new Store(home);
+    await writeFile(store.paths.lock, JSON.stringify({
+      pid: process.pid, host: os.hostname(), createdAt: Date.now(), token: "stale-release",
+    }));
+    const started = Date.now();
+    const value = await store.withLock(async () => "recovered", 2000);
+    assert.equal(value, "recovered");
+    assert.ok(Date.now() - started < 1000, "a stale own-pid lock must not cost the wait budget");
+    await assert.rejects(() => readFile(store.paths.lock), /ENOENT/);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+// The other side of the round-73 fix: a lock genuinely held by a concurrent
+// withLock in this process must still be waited on, never reclaimed — the
+// in-memory held set is what distinguishes it from the leftover above.
+test("withLock never reclaims a lock genuinely held by this process", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-store-"));
+  try {
+    const store = new Store(home);
+    let release;
+    let acquired;
+    const acquiredPromise = new Promise((resolve) => { acquired = resolve; });
+    const holding = store.withLock(async () => {
+      acquired();
+      await new Promise((resolve) => { release = resolve; });
+      return "held";
+    });
+    // Wait until the first holder is inside the critical section: without
+    // this the second acquire can win the race and the test proves nothing.
+    await acquiredPromise;
+    await assert.rejects(
+      store.withLock(async () => "second", 1000),
+      (error) => error?.code === "STORE_LOCK_TIMEOUT",
+    );
+    release();
+    assert.equal(await holding, "held");
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
