@@ -251,7 +251,7 @@ async function handleOpen(argv, deps = {}) {
 
   const home = deps.home || getHomeDir();
   if (provider === "gemini" || (explicitUrl && /gemini\.google\.com/i.test(explicitUrl))) {
-    const q = await readGeminiQuarantine(home).catch(() => null);
+    const q = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
     if (q) {
       const halted = {
         status: "halted",
@@ -266,7 +266,7 @@ async function handleOpen(argv, deps = {}) {
     }
   }
   if (provider || explicitUrl) {
-    const activeRiskHalt = await readRiskHalt(home).catch(() => null);
+    const activeRiskHalt = await readRiskHalt(home).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
     if (activeRiskHalt) {
       const halted = {
         status: "halted",
@@ -373,7 +373,7 @@ async function handleLogin(argv, deps) {
   }
 
   const loginHome = deps.home || getHomeDir();
-  const activeRiskHalt = await readRiskHalt(loginHome).catch(() => null);
+  const activeRiskHalt = await readRiskHalt(loginHome).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
   if (activeRiskHalt) {
     const halted = {
       status: "halted",
@@ -389,7 +389,7 @@ async function handleLogin(argv, deps) {
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "chatgpt";
   if (provider === "gemini") {
-    const q = await readGeminiQuarantine(loginHome).catch(() => null);
+    const q = await readGeminiQuarantine(loginHome).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
     if (q) {
       const halted = {
         status: "halted",
@@ -910,7 +910,7 @@ async function handleAsk(argv, deps) {
   if (options.file) {
     const rawFiles = Array.isArray(options.file) ? options.file : [options.file];
     const expanded = await expandAttachmentInputs({ files: rawFiles, cwd: process.cwd() });
-    attachedFiles = expanded.files || [];
+    attachedFiles = [...(expanded.files || []), ...(expanded.images || [])];
   }
   if (options["code-task"]) {
     const workspaceRoot = options.workspace ? path.resolve(String(options.workspace)) : (deps.cwd || process.cwd());
@@ -1684,7 +1684,7 @@ async function handleCleanup(argv, deps = {}) {
     return { code: 0 };
   }
 
-  const activeRiskHalt = await readRiskHalt(home).catch(() => null);
+  const activeRiskHalt = await readRiskHalt(home).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
   if (activeRiskHalt) {
     const halted = {
       status: "halted",
@@ -1779,8 +1779,18 @@ async function handleCleanup(argv, deps = {}) {
     const cleaned = [];
     const actionable = [];
     let bulkAbortedByRisk = null;
+    const activeGeminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
     for (const rec of batchSlice) {
       const prov = rec.provider ? String(rec.provider).toLowerCase() : null;
+      if (prov === "gemini" && activeGeminiQuarantine) {
+        skipped.push({
+          turnId: rec.turnId || rec.id || null,
+          provider: prov,
+          url: rec.conversationUrl || null,
+          reason: "gemini_quarantined",
+        });
+        continue;
+      }
       const adapter = prov ? ((deps.adapters && deps.adapters[prov]) || DEFAULT_ADAPTERS[prov]) : null;
       if (!adapter || typeof adapter.buildDeleteConversationJs !== "function") {
         cleaned.push({
@@ -1837,12 +1847,12 @@ async function handleCleanup(argv, deps = {}) {
             }
           }
           try {
-            const expr = adapter.buildDeleteConversationJs(rec.conversationUrl);
-            const evalRes = await cdp.send("Runtime.evaluate", {
-              expression: expr,
-              awaitPromise: true,
-              returnByValue: true,
-            }, tab.sessionId);
+            const execDelete = typeof driver.executeDeleteConversation === "function"
+              ? driver.executeDeleteConversation
+              : defaultDriver.executeDeleteConversation;
+            const evalRes = await execDelete(cdp, tab.sessionId, adapter, rec.conversationUrl, {
+              targetId: tab?.targetId || null,
+            });
             const parsed = parseDeleteEvalResult(evalRes);
             if (parsed.status === "deleted") {
               const shouldPersist = Boolean(deps.cleanupLedger?.recordDeletedUrl || deps.home || !deps.resultStore);
@@ -1933,6 +1943,21 @@ async function handleCleanup(argv, deps = {}) {
   if (!provider || !DEFAULT_ADAPTERS[provider]) {
     throw new WfaError("INVALID_ARGUMENT", "Option --provider must be chatgpt, gemini, or claude.");
   }
+  if (provider === "gemini") {
+    const q = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    if (q) {
+      const halted = {
+        status: "halted",
+        abortedReason: "gemini_quarantined",
+        riskControlDetected: true,
+        stopImmediately: true,
+        geminiQuarantine: q,
+      };
+      (deps.stderr || process.stderr).write(`[wfa][STOP] Gemini quarantine is active (${q.reason}). Refusing to open Gemini tab for cleanup.\n`);
+      if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}\n`);
+      return { code: 1, result: halted };
+    }
+  }
   if (!targetUrl) {
     throw new WfaError("INVALID_ARGUMENT", "Conversation URL is missing for cleanup.");
   }
@@ -1975,12 +2000,12 @@ async function handleCleanup(argv, deps = {}) {
   try {
     cdp = await connectFn(rec.chrome.port);
     tab = await driver.openTab(cdp, targetUrl, { timeoutMs: 15000 });
-    const expr = adapter.buildDeleteConversationJs(targetUrl);
-    const evalRes = await cdp.send("Runtime.evaluate", {
-      expression: expr,
-      awaitPromise: true,
-      returnByValue: true,
-    }, tab.sessionId);
+    const execDelete = typeof driver.executeDeleteConversation === "function"
+      ? driver.executeDeleteConversation
+      : defaultDriver.executeDeleteConversation;
+    const evalRes = await execDelete(cdp, tab.sessionId, adapter, targetUrl, {
+      targetId: tab?.targetId || null,
+    });
     const parsed = parseDeleteEvalResult(evalRes);
     if (parsed.status === "deleted") {
       const shouldPersist = Boolean(deps.cleanupLedger?.recordDeletedUrl || deps.home || !deps.resultStore);

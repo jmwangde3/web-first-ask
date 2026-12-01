@@ -159,8 +159,8 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let idleTimer;
   let closePromise;
   let closing = false;
-  let riskHalt = await readRiskHalt(home).catch(() => null);
-  let geminiQuarantine = await readGeminiQuarantine(home).catch(() => null);
+  let riskHalt = await readRiskHalt(home).catch((err) => ({ schema: 1, active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+  let geminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
   let idleSince = Date.now();
   let idleTriggered = false;
   let boundPort = null;
@@ -384,10 +384,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     const pathname = url.pathname;
     if (req.method === "GET" && pathname === "/status") {
       if (!riskHalt) {
-        riskHalt = await readRiskHalt(home).catch(() => null);
+        riskHalt = await readRiskHalt(home).catch((err) => ({ schema: 1, active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
       }
       if (!geminiQuarantine) {
-        geminiQuarantine = await readGeminiQuarantine(home).catch(() => null);
+        geminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
       }
       const state = snapshot(scheduler);
       const orphanedTurns = await journal.listOrphans(home).catch(() => []);
@@ -430,7 +430,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     }
     if (req.method === "POST" && pathname === "/turns") {
       if (!riskHalt) {
-        riskHalt = await readRiskHalt(home).catch(() => null);
+        riskHalt = await readRiskHalt(home).catch((err) => ({ schema: 1, active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
       }
       if (riskHalt) {
         send(res, 423, {
@@ -446,7 +446,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       const body = await parseBody(req);
       if (String(body?.provider || "").toLowerCase() === "gemini") {
         if (!geminiQuarantine) {
-          geminiQuarantine = await readGeminiQuarantine(home).catch(() => null);
+          geminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
         }
         if (geminiQuarantine) {
           send(res, 423, {

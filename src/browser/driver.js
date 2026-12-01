@@ -1064,6 +1064,7 @@ export function buildChatgptPhotoMenuProbeJs() {
 }
 
 export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, filePaths, {
+  targetId = null,
   signal,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   chooserTimeoutMs = 5000,
@@ -1098,17 +1099,18 @@ export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, file
       })()`,
       returnByValue: true,
     }, sessionId);
+    if (targetId) {
+      // Activate the tab inside the (sunk) Chrome window first so Radix trigger
+      // clicks work on background-created tabs without stealing OS foreground focus.
+      await cdp.send("Target.activateTarget", { targetId }).catch(() => {});
+    }
     diagnostics.trigger = trigRes?.result?.value || null;
     if (diagnostics.trigger?.count !== 1 || !Number.isFinite(diagnostics.trigger.x)) {
       throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger is missing or ambiguous");
     }
     await humanClickAt(cdp, sessionId, diagnostics.trigger.x, diagnostics.trigger.y, { sleep, curved: true });
 
-    let chooser = await Promise.race([
-      waiter.promise,
-      sleep(Math.min(300, chooserTimeoutMs)).then(() => null),
-    ]);
-    if (!chooser) {
+    const pollPhotoMenu = async () => {
       const maxPolls = Math.max(1, Math.ceil(menuWaitMs / Math.max(1, menuPollIntervalMs)));
       for (let i = 0; i < maxPolls; i += 1) {
         const mRes = await cdp.send("Runtime.evaluate", {
@@ -1119,7 +1121,31 @@ export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, file
         if ((diagnostics.menu?.matchCount || 0) > 0) break;
         if (i + 1 < maxPolls) await sleep(menuPollIntervalMs);
       }
+    };
+
+    let chooser = await Promise.race([
+      waiter.promise,
+      sleep(Math.min(300, chooserTimeoutMs)).then(() => null),
+    ]);
+    if (!chooser) {
+      await pollPhotoMenu();
       if (waiter.settled) chooser = waiter.value;
+      // Fallback: if tab was still hidden/unfocused and Radix menu did not open,
+      // bring the page to front and retry clicking the trigger once.
+      if (!chooser && !(diagnostics.menu?.matchCount > 0)) {
+        diagnostics.bringToFrontRetried = true;
+        await cdp.send("Page.bringToFront", {}, sessionId).catch(() => {});
+        await sleep(120);
+        await humanClickAt(cdp, sessionId, diagnostics.trigger.x, diagnostics.trigger.y, { sleep, curved: true });
+        chooser = await Promise.race([
+          waiter.promise,
+          sleep(Math.min(300, chooserTimeoutMs)).then(() => null),
+        ]);
+        if (!chooser) {
+          await pollPhotoMenu();
+          if (waiter.settled) chooser = waiter.value;
+        }
+      }
       if (!chooser && diagnostics.menu?.matchCount > 1) {
         throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo menu has multiple matching actions");
       }
@@ -1248,23 +1274,30 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
       inputDesc: null,
     };
 
+    let pathsForDomInject = absolutePaths;
     const before = await sampleTabState();
     trace.beforeUrl = before?.url ?? null;
     trace.beforeReadyState = before?.readyState ?? null;
     trace.beforeChipCount = before?.chipCount ?? null;
 
+    const imagePaths = absolutePaths.filter((fp) => IMAGE_EXTENSION_PATTERN.test(fp));
+    const docPaths = absolutePaths.filter((fp) => !IMAGE_EXTENSION_PATTERN.test(fp));
     const useChatgptPhotoChooser = Boolean(
       adapter?.id === "chatgpt"
-      && absolutePaths.some((fp) => IMAGE_EXTENSION_PATTERN.test(fp))
+      && imagePaths.length > 0
       && cdp?.ws
       && (typeof cdp.ws.addEventListener === "function" || typeof cdp.ws.on === "function")
     );
     if (useChatgptPhotoChooser) {
-      const chooserEvidence = await prepareChatgptImageFileInput(cdp, sessionId, adapter, absolutePaths, { signal, sleep });
-      trace.uploadClickPath = "file_chooser_opened";
+      const chooserEvidence = await prepareChatgptImageFileInput(cdp, sessionId, adapter, imagePaths, { targetId, signal, sleep });
+      trace.uploadClickPath = docPaths.length > 0 ? "file_chooser_opened+doc_input" : "file_chooser_opened";
       trace.fileChooserEvidence = chooserEvidence;
       trace.backendNodeId = chooserEvidence.backendNodeId;
-      return trace;
+      if (docPaths.length === 0) {
+        return trace;
+      }
+      // For mixed TXT+PNG batches, continue below to inject docPaths only.
+      pathsForDomInject = docPaths;
     }
 
     // 2. 若 adapter 需要触发前端上传前置动作（例如 Gemini / ChatGPT 展开菜单），
@@ -1389,7 +1422,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     try {
       if (fileNodeId) {
         trace.setFileReturn = await cdp.send("DOM.setFileInputFiles", {
-          files: absolutePaths,
+          files: pathsForDomInject,
           nodeId: fileNodeId,
         }, sessionId);
       } else {
@@ -2088,6 +2121,48 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
 
     await sleep(pollIntervalMs);
   }
+}
+
+
+export async function executeDeleteConversation(cdp, sessionId, adapter, targetUrl, {
+  targetId = null,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  const expr = adapter.buildDeleteConversationJs(targetUrl);
+  const evalRes = await cdp.send("Runtime.evaluate", {
+    expression: expr,
+    awaitPromise: true,
+    returnByValue: true,
+  }, sessionId);
+  const val = evalRes?.result?.value;
+  if (val && (val.success === true || val.deleted === true)) {
+    return evalRes;
+  }
+  const retryableReason = val && val.success === false
+    && (val.reason === "delete_menu_item_not_found" || val.reason === "current_session_link_not_found");
+  if (!retryableReason) {
+    return evalRes;
+  }
+  if (targetId) {
+    await activateTarget(cdp, targetId).catch(() => {});
+  }
+  await cdp.send("Page.bringToFront", {}, sessionId).catch(() => {});
+  await sleep(250);
+  if (
+    val.reason === "delete_menu_item_not_found"
+    && val.menuBtnCoords
+    && Number.isFinite(val.menuBtnCoords.x)
+    && Number.isFinite(val.menuBtnCoords.y)
+  ) {
+    await humanClickAt(cdp, sessionId, val.menuBtnCoords.x, val.menuBtnCoords.y, { curved: false }).catch(() => {});
+    await sleep(250);
+  }
+  const retryExpr = adapter.buildDeleteConversationJs(targetUrl);
+  return cdp.send("Runtime.evaluate", {
+    expression: retryExpr,
+    awaitPromise: true,
+    returnByValue: true,
+  }, sessionId);
 }
 
 export function classifyRunError(error) {

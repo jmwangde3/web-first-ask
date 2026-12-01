@@ -72,7 +72,7 @@ export function buildUploadJs() {
 
 
 // 附件成功判据（2026-11-24 真机）：setFileInputFiles 后 React 读文件进 state 并清空
-// input.files；composer 出现 class 含 composer-attachment 的 chip，innerText 含文件名。
+// input.files；composer 出现 class 含 composer-attachment 的 chip，文档类 innerText 含文件名，图片缩略图卡文件名在 aria-label / img[alt]。
 // 用 chip 判成功，input.files 仅诊断（清空后恒为 0，不可作判据）。
 export const attachmentChipSelector = '[class*="composer-attachment"], [data-testid*="composer-attachment"]';
 export function buildAttachmentVerifyJs(fileNames) {
@@ -99,7 +99,34 @@ export function buildAttachmentVerifyJs(fileNames) {
     .map((line) => line.split(String.fromCharCode(13)).join("").trim().replace(dedupRe, ""))
     .join(String.fromCharCode(10))
     .toLowerCase();
-  const texts = chips.map((el) => String((el && (el.innerText || el.textContent)) || "").trim());
+  const extractChipText = (el) => {
+    if (!el) return "";
+    const parts = [];
+    const seen = new Set();
+    const push = (val) => {
+      const s = String(val || "").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        parts.push(s);
+      }
+    };
+    push(el.innerText || el.textContent);
+    if (typeof el.getAttribute === "function") {
+      push(el.getAttribute("aria-label"));
+      push(el.getAttribute("title"));
+    }
+    if (typeof el.querySelectorAll === "function") {
+      for (const img of el.querySelectorAll("img[alt]")) {
+        if (img && typeof img.getAttribute === "function") push(img.getAttribute("alt"));
+        else if (img && img.alt) push(img.alt);
+      }
+      for (const labeled of el.querySelectorAll("[aria-label]")) {
+        if (labeled && typeof labeled.getAttribute === "function") push(labeled.getAttribute("aria-label"));
+      }
+    }
+    return parts.join(String.fromCharCode(10));
+  };
+  const texts = chips.map(extractChipText);
   const normTexts = texts.map(stripDedup);
   const matched = bases.map((b) => {
     const nb = stripDedup(b);
@@ -117,6 +144,7 @@ export function buildAttachmentVerifyJs(fileNames) {
     present: chips.length > 0 && matched.every(Boolean) && sendReady,
     matched,
     chipCount: chips.length,
+    imageChipCount: chips.filter((el) => typeof el.querySelector === "function" && Boolean(el.querySelector("img"))).length,
     chipTexts: texts.slice(0, 10),
     inputFiles: input && input.files ? [...input.files].map((f) => f.name) : [],
     inputDesc: input ? {
@@ -463,20 +491,38 @@ export function buildDeleteConversationJs(targetUrl, {
     };
 
     const overallDeadline = Date.now() + cfg.totalLinkTimeoutMs;
+    if (getSidebarLinks().filter(isVisible).length === 0) {
+      const openBtn = document.querySelector(
+        'button[data-testid="open-sidebar-button"], button[aria-label*="Open sidebar" i], button[aria-label*="打开侧边栏"], button[aria-label*="開啟側邊欄"]'
+      );
+      if (openBtn && isVisible(openBtn) && typeof openBtn.click === "function") {
+        try { openBtn.click(); } catch (e) {}
+        await sleep(300);
+      }
+    }
     let link = await waitFor(findCurrentLink, Math.min(cfg.initialWaitMs, cfg.totalLinkTimeoutMs), cfg.pollIntervalMs);
     let scrolledSteps = 0;
     let scrollerFound = false;
 
     if (!link) {
       let noGrowthStreak = 0;
+      const seenHrefs = new Set(
+        getSidebarLinks()
+          .map((a) => (a && typeof a.getAttribute === "function" ? String(a.getAttribute("href") || "") : ""))
+          .filter(Boolean)
+      );
       while (!link && scrolledSteps < cfg.maxScrollSteps && Date.now() < overallDeadline) {
         const scroller = findSidebarScroller();
         if (!scroller) break;
         scrollerFound = true;
         const prevCount = getSidebarLinks().length;
         const prevHeight = Number(scroller.scrollHeight) || 0;
+        const clientH = Number(scroller.clientHeight) || 0;
+        const prevTop = Number(scroller.scrollTop) || 0;
+        const stepPx = Math.max(200, Math.floor((clientH || 600) * 0.8));
+        const maxTop = Math.max(0, prevHeight - clientH);
         scrolledSteps += 1;
-        scroller.scrollTop = prevHeight;
+        scroller.scrollTop = prevTop < maxTop ? Math.min(maxTop, prevTop + stepPx) : prevHeight;
         if (typeof scroller.dispatchEvent === "function") {
           try { scroller.dispatchEvent(new Event("scroll")); } catch (e) {}
         }
@@ -485,9 +531,18 @@ export function buildDeleteConversationJs(targetUrl, {
         while (Date.now() < stepDeadline) {
           link = findCurrentLink();
           if (link) break;
-          const curCount = getSidebarLinks().length;
+          const curLinks = getSidebarLinks();
+          const curCount = curLinks.length;
           const curHeight = Number(scroller.scrollHeight) || 0;
-          if (curCount > prevCount || curHeight > prevHeight) {
+          let hasNewHref = false;
+          for (const a of curLinks) {
+            const h = a && typeof a.getAttribute === "function" ? String(a.getAttribute("href") || "") : "";
+            if (h && !seenHrefs.has(h)) {
+              seenHrefs.add(h);
+              hasNewHref = true;
+            }
+          }
+          if (curCount > prevCount || curHeight > prevHeight || hasNewHref) {
             grew = true;
             await sleep(cfg.pollIntervalMs);
             link = findCurrentLink();
@@ -516,6 +571,14 @@ export function buildDeleteConversationJs(targetUrl, {
     }
     if (typeof link.scrollIntoView === "function") {
       try { link.scrollIntoView({ block: "center", inline: "nearest" }); } catch (e) {}
+    }
+    const hoverTargets = [link, link.parentElement].filter(Boolean);
+    for (const ht of hoverTargets) {
+      if (typeof ht.dispatchEvent === "function") {
+        for (const evName of ["pointerover", "mouseenter", "mouseover"]) {
+          try { ht.dispatchEvent(new Event(evName, { bubbles: true, cancelable: true })); } catch (e) {}
+        }
+      }
     }
     const menuBtn = await waitFor(() => {
       let node = link.parentElement;
@@ -566,7 +629,13 @@ export function buildDeleteConversationJs(targetUrl, {
         deleteItem = await waitFor(findDeleteItem, cfg.menuWaitMs - cfg.menuRetryMs, cfg.pollIntervalMs);
       }
     }
-    if (!deleteItem) return { success: false, reason: "delete_menu_item_not_found", scrolledSteps, menuRetried };
+    if (!deleteItem) {
+      const mr = typeof menuBtn.getBoundingClientRect === "function" ? menuBtn.getBoundingClientRect() : null;
+      const menuBtnCoords = mr && mr.width > 0 && mr.height > 0
+        ? { x: Math.round((Number(mr.left) || 0) + mr.width / 2), y: Math.round((Number(mr.top) || 0) + mr.height / 2) }
+        : null;
+      return { success: false, reason: "delete_menu_item_not_found", scrolledSteps, menuRetried, menuBtnCoords };
+    }
     deleteItem.click();
     const confirmBtn = await waitFor(() => {
       const dialogs = [...document.querySelectorAll('div[role="dialog"][aria-modal="true"], [aria-modal="true"]')].filter((d) => {

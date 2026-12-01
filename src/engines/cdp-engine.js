@@ -91,19 +91,16 @@ async function performSessionCleanup({
       return { status: "skipped", reason: "aborted", url: cleanupTargetUrl };
     }
 
-    const script = typeof adapter.buildDeleteConversationJs === "function"
-      ? adapter.buildDeleteConversationJs(cleanupTargetUrl)
-      : null;
-
-    if (!script) {
+    if (typeof adapter.buildDeleteConversationJs !== "function") {
       return { status: "skipped", reason: "adapter_delete_not_supported", url: cleanupTargetUrl };
     }
 
-    const evalResult = await cdp.send("Runtime.evaluate", {
-      expression: script,
-      awaitPromise: true,
-      returnByValue: true,
-    }, cleanupTab.sessionId);
+    const execDelete = typeof driver.executeDeleteConversation === "function"
+      ? driver.executeDeleteConversation
+      : defaultDriver.executeDeleteConversation;
+    const evalResult = await execDelete(cdp, cleanupTab.sessionId, adapter, cleanupTargetUrl, {
+      targetId: cleanupTab?.targetId || null,
+    });
 
     const res = evalResult?.result?.value;
     if (res && res.success) {
@@ -298,6 +295,7 @@ export async function runCdpTurn({
   let turnLock = null;
   let networkMonitor = null;
   let networkRateLimitHit = null;
+  let waitAbortController = null;
 
   const withTerminalStatus = (result) => {
     if (!result || typeof result !== "object") return result;
@@ -486,7 +484,12 @@ export async function runCdpTurn({
             cdp,
             provider: normalizedProvider,
             onRestriction: (info) => {
-              if (!networkRateLimitHit) networkRateLimitHit = info;
+              if (!networkRateLimitHit) {
+                networkRateLimitHit = info;
+                if (waitAbortController && !waitAbortController.signal.aborted) {
+                  waitAbortController.abort();
+                }
+              }
             },
           });
           await networkMonitor.attach(sessionId);
@@ -805,17 +808,55 @@ export async function runCdpTurn({
         throw err;
       }
 
-      const completion = await driver.waitForCompletion(cdp, sessionId, adapter, {
-        baselineUserTurns,
-        baselineAnswerTurns,
-        baselineAnswerText,
-        baselineUrl: conversationUrl || "",
-        settleMs,
-        stallTimeoutMs,
-        hardTimeoutMs,
-        sleep: sleepFn,
-        signal,
-      });
+      waitAbortController = new AbortController();
+      const onParentAbort = () => waitAbortController.abort();
+      if (signal) {
+        if (signal.aborted) waitAbortController.abort();
+        else signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      if (networkRateLimitHit) waitAbortController.abort();
+      let completion;
+      try {
+        completion = await driver.waitForCompletion(cdp, sessionId, adapter, {
+          baselineUserTurns,
+          baselineAnswerTurns,
+          baselineAnswerText,
+          baselineUrl: conversationUrl || "",
+          settleMs,
+          stallTimeoutMs,
+          hardTimeoutMs,
+          sleep: sleepFn,
+          signal: waitAbortController.signal,
+        });
+      } catch (waitErr) {
+        if (networkRateLimitHit && !signal?.aborted) {
+          return withTerminalStatus({
+            status: "needs_human",
+            text: "",
+            reason: "provider_rate_limited",
+            evidence: {
+              adapter: adapter.id,
+              networkRestriction: networkRateLimitHit,
+              riskControlDetected: true,
+              stopImmediately: true,
+              userAlert: `Provider ${adapter.id} returned HTTP 429 during generation; stop immediately and report to user.`,
+            },
+            conversationUrl,
+            ...(submittedAt != null ? { sendCommittedAt: submittedAt } : {}),
+            browser: {
+              pid: recovery.chrome?.pid ?? null,
+              port: recovery.chrome?.port ?? null,
+              mode,
+              reused: recovery.action === "ADOPT",
+            },
+            elapsedMs: Date.now() - startTime,
+          });
+        }
+        throw waitErr;
+      } finally {
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+        waitAbortController = null;
+      }
       const completionInvalidated = isConversationInvalidated(
         classifyError,
         completion?.reason,
@@ -923,12 +964,12 @@ export async function runCdpTurn({
       } else if (cleanupCreated && createdByWfa && finalStatus === "completed" && !signal?.aborted && cdp) {
         if (typeof adapter.buildDeleteConversationJs === "function") {
           try {
-            const delExpr = adapter.buildDeleteConversationJs(conversationUrl);
-            const delRes = await cdp.send("Runtime.evaluate", {
-              expression: delExpr,
-              awaitPromise: true,
-              returnByValue: true,
-            }, sessionId);
+            const execDelete = typeof driver.executeDeleteConversation === "function"
+              ? driver.executeDeleteConversation
+              : defaultDriver.executeDeleteConversation;
+            const delRes = await execDelete(cdp, sessionId, adapter, conversationUrl, {
+              targetId: targetId || null,
+            });
             const delVal = delRes?.result?.value;
             const delOk = Boolean(delVal && (delVal.success === true || delVal.deleted === true));
             if (delOk) {

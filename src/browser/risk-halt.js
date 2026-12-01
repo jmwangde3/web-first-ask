@@ -28,14 +28,27 @@ export function getRiskHaltPath(home) {
 
 export async function readRiskHalt(home) {
   const filePath = getRiskHaltPath(home);
+  let raw;
   try {
-    const raw = await readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.active !== false) {
-      return parsed;
-    }
-  } catch {}
-  return null;
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const error = new Error("RISK_HALT_STATE_INVALID");
+    error.code = "RISK_HALT_STATE_INVALID";
+    throw error;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const error = new Error("RISK_HALT_STATE_INVALID");
+    error.code = "RISK_HALT_STATE_INVALID";
+    throw error;
+  }
+  return parsed.active === false ? null : parsed;
 }
 
 export async function writeRiskHalt(home, info = {}) {

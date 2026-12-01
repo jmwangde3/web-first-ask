@@ -635,7 +635,7 @@ async function handleBrokerAsk(argv, deps) {
         files: options.file,
         cwd: deps.cwd || process.cwd(),
       });
-      attachedFiles = expanded.files || [];
+      attachedFiles = [...(expanded.files || []), ...(expanded.images || [])];
     } catch (err) {
       stderr.write(`wfa: ${err?.code || "ATTACH_INVALID"}: ${err?.message || String(err)}\n`);
       return { code: 2 };

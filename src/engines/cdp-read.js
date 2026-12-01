@@ -1,5 +1,7 @@
 import { getHomeDir } from "../paths.js";
 import { WfaError } from "../errors.js";
+import { readRiskHalt } from "../browser/risk-halt.js";
+import { readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
 import { recoverBrowser as defaultRecoverBrowser } from "../browser/recovery.js";
 import { connectCdp as defaultConnectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
@@ -467,7 +469,26 @@ export async function readConversation({
       }
 
       if (!cdp && (conversationUrl || selectedTargetId)) {
-        const recovery = await recoverFn({
+        const activeHalt = await readRiskHalt(effectiveHome).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+  if (activeHalt) {
+    throw new WfaError(
+      "RISK_CONTROL_HALTED",
+      `Global risk-control halt is active (${activeHalt.provider || "unknown"}: ${activeHalt.reason || "risk_control_halted"}); refusing to touch browser during read.`,
+      { details: { riskControlDetected: true, stopImmediately: true, riskHalt: activeHalt } },
+    );
+  }
+  if (resolvedProvider === "gemini") {
+    const activeQ = await readGeminiQuarantine(effectiveHome).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    if (activeQ) {
+      throw new WfaError(
+        "GEMINI_QUARANTINED",
+        `Gemini quarantine is active (${activeQ.reason}); refusing to touch Gemini tab during read.`,
+        { details: { riskControlDetected: true, stopImmediately: true, geminiQuarantine: activeQ } },
+      );
+    }
+  }
+
+  const recovery = await recoverFn({
           home: effectiveHome,
           mode,
           ...(deps.chromePath ? { chromePath: deps.chromePath } : {}),
