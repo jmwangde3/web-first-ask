@@ -1,4 +1,4 @@
-// F13 (2026-11-27, round 13): stealth & humanization hardening.
+// F13 legacy input helpers remain covered; launch policy is now explicitly non-stealth.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -20,25 +20,24 @@ import {
 import { makeDeleteConversation, runCdpCleanup } from "../src/engines/cdp-cleanup.js";
 
 // --- Chrome launch flags ---
-// R14 item 1 (2026-11-27, round 14): the four background anti-throttling
-// switches are restored — round-13 live verification showed removing them
-// lets Chrome throttle background tabs and swallow submits, so they are
-// required in every mode. Their presence is asserted in
-// tests/r14-item1-background-throttling.test.js; only --restore-last-session
-// (D10) stays absent here.
-
-test("F13 launch: --restore-last-session gone, kept switches stay", () => {
+test("launch policy: CDP is explicit; stealth and anti-throttling switches stay absent", () => {
   for (const mode of ["background", "visible", "headless", "headful"]) {
     const args = buildChromeArgs({ userDataDir: "/tmp/profile", mode });
     for (const flag of [
       "--restore-last-session",
+      "--disable-blink-features=AutomationControlled",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-background-networking",
     ]) {
       assert.ok(!args.includes(flag), `${mode} must not include ${flag}`);
     }
     for (const flag of [
+      "--remote-debugging-port=0",
+      "--remote-debugging-address=127.0.0.1",
       "--no-first-run",
       "--no-default-browser-check",
-      "--disable-blink-features=AutomationControlled",
       "--disable-session-crashed-bubble",
       "--hide-crash-restore-bubble",
       "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",

@@ -13,11 +13,16 @@ import {
   createTurn,
   diagnoseBrokerUnreachable,
   getStatus,
+  acknowledgeProviderRestriction,
+  quarantineGemini,
+  releaseGeminiQuarantine,
   request,
   waitForTurn as clientWaitForTurn,
 } from "./client.js";
 import { TURN_STATES } from "./turns.js";
 import { clearBrokerRecord, readBrokerRecord } from "./lifecycle.js";
+import { readProviderStop } from "./provider-stop-store.js";
+import { readGeminiQuarantine, writeGeminiQuarantine, clearGeminiQuarantine, makeGeminiQuarantine } from "./gemini-quarantine-store.js";
 import * as defaultJournal from "./journal.js";
 import { loadConfig } from "../config.js";
 import { normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, buildCodeTaskReminder } from "../engines/cdp-engine.js";
@@ -93,6 +98,8 @@ Commands:
   wfa broker status [--json]
   wfa broker turns [--state <state>] [--json]
   wfa broker clear-orphan <turnId> [--json]
+  wfa broker acknowledge-restriction [--json]
+  wfa broker release-gemini-quarantine [--json]
   wfa broker stop [--json]
   wfa broker wait <id> [--timeout <s>] [--json]
   wfa broker ask --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
@@ -108,6 +115,16 @@ Options:
   --json                  Output machine-readable JSON
   --state <state>         Filter turns by state
   --timeout <s>           Timeout in seconds (default: 600 for wait/ask)
+
+Safety:
+  Any provider risk-control / account restriction halts all queued and running provider work.
+  Inspect the provider page and stopped turns before explicitly running:
+    wfa broker acknowledge-restriction
+  Gemini account-level restrictions also quarantine Gemini separately. The global acknowledgement does not release it.
+  Seed a local Gemini-only quarantine for an already-known account restriction (no Gemini request is sent):
+    wfa broker quarantine-gemini
+  Release Gemini only after explicit user approval:
+    wfa broker release-gemini-quarantine
   --provider <provider>   Provider: chatgpt, gemini, or claude
   --prompt <text>         Prompt text to submit
   --prompt-file <path>    Path to prompt file
@@ -338,12 +355,39 @@ async function handleStatus(argv, deps) {
   const record = await discover(home);
 
   if (!record) {
+    let providerStop = await readProviderStop(home).catch((error) => ({
+      provider: "unknown", reason: "provider_stop_state_unreadable",
+      detectedAt: null, message: String(error?.code ?? error?.message ?? "read_failed"),
+    }));
+    const geminiQuarantine = await readGeminiQuarantine(home).catch((error) => ({
+      provider: "gemini", reason: "gemini_quarantine_state_unreadable",
+      detectedAt: null, message: String(error?.code ?? error?.message ?? "read_failed"),
+    }));
+    if (!providerStop && geminiQuarantine?.globalStopPending === true) {
+      providerStop = {
+        provider: "gemini",
+        triggerTurnId: geminiQuarantine.triggerTurnId,
+        reason: geminiQuarantine.reason,
+        category: geminiQuarantine.category,
+        signal: "gemini_quarantine_recovered_global_stop",
+        detectedAt: geminiQuarantine.detectedAt,
+      };
+    }
     if (options.json) {
-      stdout.write(`${JSON.stringify({ running: false }, null, 2)}\n`);
+      stdout.write(`${JSON.stringify({ running: false, providerStop, geminiQuarantine }, null, 2)}\n`);
     } else {
       stdout.write("broker: not running\n");
+      if (providerStop) {
+        stderr.write(`[WFA SAFETY STOP] provider=${providerStop.provider} reason=${providerStop.reason} detectedAt=${providerStop.detectedAt || "unknown"}\n`);
+        stderr.write("The stop latch is persisted. Start/acknowledge only after inspecting the provider: wfa broker acknowledge-restriction\n");
+        if (providerStop.persistenceError) stderr.write(`[WFA SAFETY STOP] WARNING: stop state could not be read (${providerStop.message}).\n`);
+      }
+      if (geminiQuarantine) {
+        stderr.write(`[WFA GEMINI QUARANTINE] reason=${geminiQuarantine.reason} detectedAt=${geminiQuarantine.detectedAt || "unknown"}\n`);
+        stderr.write("Gemini remains blocked, including after global stop acknowledgement. Do not probe it; release only after explicit approval: wfa broker release-gemini-quarantine\n");
+      }
     }
-    return { code: 0 };
+    return { code: 0, providerStop, geminiQuarantine };
   }
 
   const getStatusFn = deps.getStatus || getStatus;
@@ -360,6 +404,18 @@ async function handleStatus(argv, deps) {
       }
       if (body.providers) {
         stdout.write(`running: chatgpt=${body.providers.chatgpt ?? 0} gemini=${body.providers.gemini ?? 0} claude=${body.providers.claude ?? 0}\n`);
+      }
+      const activeProviderStop = body.providerStop || body.providerStopPending;
+      if (activeProviderStop) {
+        stderr.write(`[WFA SAFETY STOP] provider=${activeProviderStop.provider} reason=${activeProviderStop.reason} detectedAt=${activeProviderStop.detectedAt}\n`);
+        stderr.write("All provider work is paused. Inspect the provider page and turns; acknowledge explicitly only when safe to resume: wfa broker acknowledge-restriction\n");
+        if (activeProviderStop.persistenceError) stderr.write(`[WFA SAFETY STOP] WARNING: stop persistence failed (${activeProviderStop.persistenceError}); keep this broker running until the state is repaired.\n`);
+        if (body.providerStopPending) stderr.write("[WFA SAFETY STOP] The durable stop record is still being committed; new work is already blocked.\n");
+      }
+      if (body.geminiQuarantine) {
+        stderr.write(`[WFA GEMINI QUARANTINE] reason=${body.geminiQuarantine.reason} detectedAt=${body.geminiQuarantine.detectedAt || "unknown"}\n`);
+        stderr.write("Gemini is blocked independently of the global stop. Release only after explicit approval: wfa broker release-gemini-quarantine\n");
+        if (body.geminiQuarantine.persistenceError) stderr.write(`[WFA GEMINI QUARANTINE] WARNING: quarantine persistence failed (${body.geminiQuarantine.persistenceError}).\n`);
       }
     }
     return { code: 0 };
@@ -422,6 +478,174 @@ async function handleTurns(argv, deps) {
   } catch (err) {
     stderr.write(`wfa: BROKER_UNREACHABLE: ${err?.message || String(err)}\n`);
     return { code: 1 };
+  }
+}
+
+async function handleAcknowledgeRestriction(argv, deps) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const home = deps.home || getHomeDir();
+  const { options } = parseArgs(argv);
+  if (options.help) {
+    stdout.write("Usage: wfa broker acknowledge-restriction [--json]\n\nExplicitly clear the persisted provider-restriction stop after you have inspected and resolved the provider issue.\n");
+    return { code: 0 };
+  }
+  const ensureFn = deps.ensureBroker || ensureBroker;
+  let record;
+  try {
+    record = await ensureFn({
+      home,
+      spawnBroker: () => spawnDetachedBroker({ home, mode: "background", deps, stdout }),
+    });
+  } catch (error) {
+    stderr.write(`wfa: ${error?.code || "BROKER_UNREACHABLE"}: ${error?.message || String(error)}\n`);
+    return { code: 1 };
+  }
+  const acknowledgeFn = deps.acknowledgeProviderRestriction || acknowledgeProviderRestriction;
+  try {
+    const response = await acknowledgeFn(record);
+    if (response?.status >= 400) {
+      const message = response?.json?.code || "PROVIDER_STOP_ACKNOWLEDGE_FAILED";
+      stderr.write(`wfa: ${message}\n`);
+      return { code: 1, error: response.json };
+    }
+    if (options.json) {
+      stdout.write(`${JSON.stringify(response?.json || { cleared: false }, null, 2)}\n`);
+    } else if (response?.json?.cleared) {
+      stdout.write("Provider restriction stop acknowledged. Previously halted turns will not be restarted.\n");
+      if (response?.json?.geminiQuarantine) {
+        stdout.write("Gemini remains separately quarantined. Other providers may run; Gemini remains blocked until the explicit release command.\n");
+      } else {
+        stdout.write("New WFA tasks may be submitted.\n");
+      }
+    } else {
+      stdout.write("No active provider restriction stop.\n");
+    }
+    return { code: 0, result: response?.json };
+  } catch (error) {
+    stderr.write(`wfa: BROKER_UNREACHABLE: ${error?.message || String(error)}\n`);
+    return { code: 1, error };
+  }
+}
+
+async function findExistingBrokerWithoutStarting(home, deps = {}) {
+  const discover = deps.discoverBroker || discoverBroker;
+  const record = await discover(home);
+  if (record) return record;
+  // A live but temporarily unreachable broker may still hold in-memory
+  // quarantine state. Never bypass it by writing only the disk copy.
+  const stored = await (deps.readBrokerRecord || readBrokerRecord)(home).catch((error) => {
+    throw new WfaError("BROKER_STATUS_UNAVAILABLE", `Cannot inspect the existing broker record: ${error?.code || error?.message || "unknown error"}`);
+  });
+  if (stored && (deps.isPidAlive || pidAlive)(stored.pid)) {
+    throw new WfaError("BROKER_STATUS_UNAVAILABLE", "A broker process is running but its status endpoint is unavailable; refusing a local-only state change.");
+  }
+  return null;
+}
+
+async function handleQuarantineGemini(argv, deps) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const home = deps.home || getHomeDir();
+  const { options, positional } = parseArgs(argv);
+  if (options.help) {
+    stdout.write("Usage: wfa broker quarantine-gemini [--json]\n\nPersist a Gemini-only account-restriction quarantine for an already-known incident. This command never starts a broker or Chrome and never opens Gemini or sends a provider request. It does not clear or acknowledge the global provider stop.\n");
+    return { code: 0 };
+  }
+  if (positional.length) {
+    stderr.write("wfa: INVALID_ARGUMENT: quarantine-gemini does not accept positional arguments\n");
+    return { code: 2 };
+  }
+  try {
+    const record = await findExistingBrokerWithoutStarting(home, deps);
+    let response;
+    if (record) {
+      const quarantineFn = deps.quarantineGemini || quarantineGemini;
+      response = await quarantineFn(record);
+      if (response?.status >= 400) {
+        const message = response?.json?.code || "GEMINI_QUARANTINE_CREATE_FAILED";
+        stderr.write(`wfa: ${message}\n`);
+        return { code: 1, error: response.json };
+      }
+      response = response?.json || { created: false };
+    } else {
+      const existing = await readGeminiQuarantine(home);
+      if (existing) {
+        response = { created: false, geminiQuarantine: existing };
+      } else {
+        const quarantine = makeGeminiQuarantine({
+          triggerTurnId: "manual-user-quarantine",
+          reason: "account_restricted",
+          category: "account_restriction",
+          signal: "user_declared_quarantine",
+          detectedAt: new Date().toISOString(),
+          globalStopPending: false,
+        });
+        response = { created: true, geminiQuarantine: await writeGeminiQuarantine(home, quarantine) };
+      }
+    }
+    if (options.json) {
+      stdout.write(`${JSON.stringify(response, null, 2)}\n`);
+    } else if (response.created) {
+      stdout.write("Gemini quarantine persisted locally. No broker or Chrome was started; no Gemini page was opened and no Gemini request was sent. The global provider-stop latch was not changed.\n");
+    } else {
+      stdout.write("Gemini is already quarantined. No broker or Chrome was started and no provider request was sent.\n");
+    }
+    return { code: 0, result: response };
+  } catch (error) {
+    stderr.write(`wfa: ${error?.code || "GEMINI_QUARANTINE_CREATE_FAILED"}: ${error?.message || String(error)}\n`);
+    return { code: 1, error };
+  }
+}
+
+async function handleReleaseGeminiQuarantine(argv, deps) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const home = deps.home || getHomeDir();
+  const { options, positional } = parseArgs(argv);
+  if (options.help) {
+    stdout.write("Usage: wfa broker release-gemini-quarantine [--json]\n\nExplicitly release the Gemini-only quarantine after the user has independently reviewed and resolved the Gemini account restriction. The global provider stop must be acknowledged separately first. This command never starts a broker or Chrome.\n");
+    return { code: 0 };
+  }
+  if (positional.length) {
+    stderr.write("wfa: INVALID_ARGUMENT: release-gemini-quarantine does not accept positional arguments\n");
+    return { code: 2 };
+  }
+  try {
+    const record = await findExistingBrokerWithoutStarting(home, deps);
+    let response;
+    if (record) {
+      const releaseFn = deps.releaseGeminiQuarantine || releaseGeminiQuarantine;
+      const result = await releaseFn(record);
+      if (result?.status >= 400) {
+        const message = result?.json?.code || "GEMINI_QUARANTINE_RELEASE_FAILED";
+        stderr.write(`wfa: ${message}\n`);
+        return { code: 1, error: result.json };
+      }
+      response = result?.json || { cleared: false };
+    } else {
+      const globalStop = await readProviderStop(home);
+      if (globalStop) {
+        throw new WfaError("PROVIDER_RESTRICTION_HALT_ACTIVE", "A global provider stop is still active. Acknowledge it separately before releasing the Gemini quarantine.");
+      }
+      const previous = await readGeminiQuarantine(home);
+      if (!previous) response = { cleared: false, geminiQuarantine: null };
+      else {
+        await clearGeminiQuarantine(home);
+        response = { cleared: true, previous };
+      }
+    }
+    if (options.json) {
+      stdout.write(`${JSON.stringify(response, null, 2)}\n`);
+    } else if (response.cleared) {
+      stdout.write("Gemini quarantine explicitly released. No broker or Chrome was started; the user must decide whether the account is ready.\n");
+    } else {
+      stdout.write("Gemini is not quarantined. No broker or Chrome was started.\n");
+    }
+    return { code: 0, result: response };
+  } catch (error) {
+    stderr.write(`wfa: ${error?.code || "GEMINI_QUARANTINE_RELEASE_FAILED"}: ${error?.message || String(error)}\n`);
+    return { code: 1, error };
   }
 }
 
@@ -590,6 +814,11 @@ async function waitForTurn({
   } else {
     const warning = turn.sendCommittedAt ? " (prompt was already sent; do not resend)" : "";
     stderr.write(`[broker] turn ${turnId} ended with state=${state} reason=${turn.reason || ""}${warning}\n`);
+    if (turn.evidence?.providerStop) {
+      const stop = turn.evidence.providerStop;
+      stderr.write(`[WFA SAFETY STOP] provider=${stop.provider} reason=${stop.reason} detectedAt=${stop.detectedAt}\n`);
+      stderr.write("All provider work was halted. Inspect the provider page and existing turns. Do not retry or resume until you explicitly acknowledge: wfa broker acknowledge-restriction\n");
+    }
   }
   return { code: 1, turn };
 }
@@ -895,6 +1124,8 @@ async function handleBrokerAsk(argv, deps) {
         ...(created?.hint ? { hint: created.hint } : {}),
         ...(created?.requestId ? { requestId: created.requestId } : {}),
         ...(created?.turnId ? { turnId: created.turnId } : {}),
+        ...(created?.providerStop ? { providerStop: created.providerStop } : {}),
+        ...(created?.geminiQuarantine ? { geminiQuarantine: created.geminiQuarantine } : {}),
       }, null, 2)}\n`);
     } else {
       const code = String(created?.error || created?.code || "BROKER_ERROR").toUpperCase();
@@ -1043,8 +1274,8 @@ export async function runBrokerCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["start", "status", "turns", "stop", "wait", "ask", "clear-orphan"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing broker subcommand "${subcmd || ""}". Usage: wfa broker <start|status|turns|stop|wait|ask|clear-orphan>\n`);
+  if (!subcmd || !["start", "status", "turns", "stop", "wait", "ask", "clear-orphan", "acknowledge-restriction", "quarantine-gemini", "release-gemini-quarantine"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing broker subcommand "${subcmd || ""}". Usage: wfa broker <start|status|turns|stop|wait|ask|clear-orphan|acknowledge-restriction|quarantine-gemini|release-gemini-quarantine>\n`);
     return { code: 2 };
   }
 
@@ -1053,6 +1284,9 @@ export async function runBrokerCommand(argv = [], deps = {}) {
     if (subcmd === "status") return await handleStatus(argv.slice(1), deps);
     if (subcmd === "turns") return await handleTurns(argv.slice(1), deps);
     if (subcmd === "stop") return await handleStop(argv.slice(1), deps);
+    if (subcmd === "acknowledge-restriction") return await handleAcknowledgeRestriction(argv.slice(1), deps);
+    if (subcmd === "quarantine-gemini") return await handleQuarantineGemini(argv.slice(1), deps);
+    if (subcmd === "release-gemini-quarantine") return await handleReleaseGeminiQuarantine(argv.slice(1), deps);
     if (subcmd === "wait") return await handleWait(argv.slice(1), deps);
     if (subcmd === "ask") return await handleBrokerAsk(argv.slice(1), deps);
     if (subcmd === "clear-orphan") return await handleClearOrphan(argv.slice(1), deps);

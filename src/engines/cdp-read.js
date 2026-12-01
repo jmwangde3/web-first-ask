@@ -9,11 +9,15 @@ import * as claudeAdapter from "../browser/adapters/claude.js";
 import * as defaultResultStore from "../broker/result-store.js";
 import * as defaultTurnStore from "../broker/turn-store.js";
 import * as defaultJournal from "../broker/journal.js";
+import { readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
+import { readProviderStop } from "../broker/provider-stop-store.js";
 import {
   diagnoseBrokerUnreachable,
   discoverBroker as defaultDiscoverBroker,
   getTurn as defaultGetTurn,
+  getStatus as getBrokerStatus,
 } from "../broker/client.js";
+import { readBrokerRecord } from "../broker/lifecycle.js";
 import { sleep as defaultSleep } from "../util.js";
 import { requireLiveTarget } from "../task-protocol.js";
 
@@ -34,6 +38,16 @@ const STALL_AFTER_MS = 30000;
 // action bar: ChatGPT renders user turns, then the answer shell / action
 // bar, then the body text (REPORT-7b9e1ceb path B).
 const REOPEN_SETTLE_TIMEOUT_MS = 10000;
+
+function isPidRunning(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
 // D4: a completed candidate must prove its text stable across two consecutive
 // samples. The action bar can appear a beat before the final text lands, so a
 // single sample can return only the first line(s) of a long answer as
@@ -423,6 +437,19 @@ export async function readConversation({
       throw coded("INVALID_ARGUMENT", `Task ${taskId} belongs to ${persistedTurnRecord.provider}, not ${resolvedProvider}`);
     }
 
+    const recordProvider = resolvedProvider || resultRecord?.provider || persistedTurnRecord?.provider || journalRecord?.provider;
+    const hasCompletedLocalAnswer = resultRecord?.state === "completed" &&
+      typeof resultRecord.text === "string" && resultRecord.text.trim();
+    if (String(recordProvider || "").toLowerCase() === "gemini" && !hasCompletedLocalAnswer) {
+      let quarantine;
+      try { quarantine = await readGeminiQuarantine(effectiveHome); } catch (error) {
+        throw coded("GEMINI_QUARANTINE_STATE_UNREADABLE", `Gemini read is blocked because quarantine state is unreadable: ${error?.code || error?.message || "unknown error"}`);
+      }
+      if (quarantine) {
+        throw coded("GEMINI_QUARANTINED", `Gemini is quarantined since ${quarantine.detectedAt || "unknown"}; provider-page reads are blocked until explicit release.`);
+      }
+    }
+
     if (resultRecord?.state === "completed" &&
         typeof resultRecord.text === "string" && resultRecord.text.trim()) {
       return directResult(resultRecord);
@@ -613,6 +640,17 @@ export async function readConversation({
   if (!resolvedProvider || !ADAPTERS[resolvedProvider]) {
     throw coded("INVALID_ARGUMENT", "Provider could not be resolved; supply --provider or a supported URL");
   }
+  const hasCompletedLocalAnswer = resultRecord?.state === "completed" &&
+    typeof resultRecord.text === "string" && resultRecord.text.trim();
+  if (resolvedProvider === "gemini" && !hasCompletedLocalAnswer) {
+    let quarantine;
+    try { quarantine = await readGeminiQuarantine(effectiveHome); } catch (error) {
+      throw coded("GEMINI_QUARANTINE_STATE_UNREADABLE", `Gemini read is blocked because quarantine state is unreadable: ${error?.code || error?.message || "unknown error"}`);
+    }
+    if (quarantine) {
+      throw coded("GEMINI_QUARANTINED", `Gemini is quarantined since ${quarantine.detectedAt || "unknown"}; provider-page reads are blocked until explicit release.`);
+    }
+  }
   const adapter = ADAPTERS[resolvedProvider];
   if (conversationUrl && !normalizeConversationUrl(conversationUrl, resolvedProvider)) {
     throw coded("INVALID_ARGUMENT", "Conversation URL does not match the selected provider");
@@ -711,6 +749,50 @@ export async function readConversation({
         if (terminalTurnResult.status === "needs_user" ||
             (terminalTurnResult.status === "stalled" && !conversationUrl && !selectedTargetId)) {
           return { ...terminalTurnResult, elapsedMs: nowFn() - startTime };
+        }
+      }
+
+      if (conversationUrl || selectedTargetId) {
+        let providerStop;
+        try {
+          providerStop = await readProviderStop(effectiveHome);
+        } catch (error) {
+          throw coded("PROVIDER_STOP_STATE_UNREADABLE", `Provider-page read is blocked because the global stop state is unreadable: ${error?.code || error?.message || "unknown error"}`);
+        }
+        let brokerRecordForStop;
+        try {
+          brokerRecordForStop = await readBrokerRecord(effectiveHome);
+        } catch (error) {
+          throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because the broker record cannot be read: ${error?.code || error?.message || "unknown error"}`);
+        }
+        if (!providerStop && brokerRecordForStop && isPidRunning(brokerRecordForStop.pid)) {
+          let brokerStatus;
+          try { brokerStatus = await getBrokerStatus(brokerRecordForStop); }
+          catch (error) {
+            throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because live broker status cannot be verified: ${error?.code || error?.message || "unknown error"}`);
+          }
+          if (brokerStatus?.status !== 200 || !brokerStatus.json || typeof brokerStatus.json !== "object") {
+            throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because live broker status is invalid (${brokerStatus?.status ?? "no status"}).`);
+          }
+          providerStop ||= brokerStatus.json.providerStop || null;
+          if (!providerStop && brokerStatus.json.geminiQuarantine?.globalStopPending === true) {
+            const quarantine = brokerStatus.json.geminiQuarantine;
+            providerStop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
+          }
+        }
+        if (!providerStop) {
+          try {
+            const quarantine = await readGeminiQuarantine(effectiveHome);
+            if (quarantine?.globalStopPending === true) {
+              providerStop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
+            }
+          } catch {
+            // Gemini-specific unreadable quarantine is enforced by the
+            // provider guard above; it does not imply a global stop.
+          }
+        }
+        if (providerStop) {
+          throw coded("PROVIDER_RESTRICTION_HALT", `Provider-page read is blocked: ${providerStop.provider || "unknown"} reported ${providerStop.reason || "a restriction"} at ${providerStop.detectedAt || "an unknown time"}. Inspect manually and acknowledge only after review.`);
         }
       }
 

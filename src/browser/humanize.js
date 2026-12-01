@@ -1,12 +1,6 @@
-// F13 (2026-11-27, round 13): stealth & humanization hardening helpers.
-//
-// Shared, dependency-free primitives so the behaviour stays testable:
-// every source of randomness is an injectable `random` function (a
-// seeded PRNG in tests, Math.random live), and no helper reads the real
-// clock except through an injected `sleep`. Nothing in this module
-// decides whether a send landed — the ACK / fail-closed rules in
-// driver.js are untouched; these helpers only change *how* the browser
-// is launched and *how* a click is delivered.
+// Legacy deterministic input helpers. Production send and cleanup paths use
+// direct CDP input only; human-like typing and curved cursor paths are not
+// enabled as a way to conceal automation or bypass provider abuse controls.
 
 export const TARGET_TIMEZONE = "Asia/Tokyo";
 
@@ -64,12 +58,9 @@ export function randomPointInRect(rect, random = Math.random) {
   return { x: Math.round(px * 10) / 10, y: Math.round(py * 10) / 10 };
 }
 
-// Trusted mouse move (R24 item 1): the move half of dispatchTrustedClick,
-// extracted so the delete hover can reuse the exact same Bezier/direct
-// path without a second copy of the trajectory code. Moves the mouse to
-// `point` (curved Bezier from `from` when trajectory is "bezier", else a
-// single mouseMoved) and never presses or releases — the caller decides
-// whether a click follows.
+// Legacy trusted-mouse move helper. Production callers use only the direct
+// path; the optional curved path is retained for compatibility tests and is
+// not part of WFA's provider interaction policy.
 export async function moveMouseTo(cdp, sessionId, point, {
   from = null,
   trajectory = "direct",
@@ -95,15 +86,10 @@ export async function moveMouseTo(cdp, sessionId, point, {
   return { x, y, method: "trusted-move", trajectory: trajectory === "bezier" && from ? "bezier" : "direct" };
 }
 
-// Trusted mouse click (F13): a real Input.dispatchMouseEvent sequence
-// — move, press, release — so the page sees isTrusted input events
-// instead of a synthetic .click() dispatched from JS. The caller has
-// already resolved the point (randomPointInRect); this only delivers it.
-//
-// F10 remains opt-in: with `trajectory: "bezier"` and a `from` point,
-// the mouse travels a curved cubic-Bezier path (Fitts' law duration).
-// The native submit path defaults to a direct trusted move; experiments
-// must opt in explicitly.
+// Trusted mouse click: a real Input.dispatchMouseEvent sequence — move,
+// press, release — so the page receives trusted input events. Production
+// callers use the direct path; legacy trajectory options are not used to
+// conceal automation or evade provider controls.
 export async function dispatchTrustedClick(cdp, sessionId, point, {
   from = null,
   trajectory = "direct",
@@ -125,9 +111,9 @@ export async function dispatchTrustedClick(cdp, sessionId, point, {
   return { x, y, method: "trusted-click", trajectory: trajectory === "bezier" && from ? "bezier" : "direct" };
 }
 
-// F10 — curved mouse trajectories (Fitts' law / Bezier path).
-//
-// A cubic Bezier from `from` to `to` with two control points placed
+// Legacy compatibility helper only; WFA production interaction does not
+// use curved cursor trajectories. A cubic Bezier from `from` to `to` with
+// two control points placed
 // off the straight line by randomized perpendicular offsets, so the
 // path curves instead of cutting straight across. Deterministic under
 // a seeded `random`.
@@ -154,8 +140,8 @@ export function computeBezierPath(from, to, { steps = 10, random = Math.random }
   return points;
 }
 
-// Fitts' law: movement time grows with distance and shrinks with
-// target size. a/b are the usual human constants (ms); the result is
+// Legacy compatibility helper only; not used by production interaction.
+// Movement time grows with distance and shrinks with target size; the result is
 // clamped so a click never waits more than ~0.9 s on the approach.
 export function fittsDuration(distancePx, targetWidthPx, { a = 60, b = 140 } = {}) {
   const distance = Math.max(0, Number(distancePx) || 0);
@@ -164,10 +150,8 @@ export function fittsDuration(distancePx, targetWidthPx, { a = 60, b = 140 } = {
   return Math.min(900, Math.max(80, Math.round(ms)));
 }
 
-// Random approach start for a Bezier click: 150–400 px away from the
-// target at a random angle, clamped to the viewport origin (the real
-// cursor position is not observable through CDP, so the approach
-// starts from a plausible elsewhere point).
+// Legacy compatibility helper only; production clicks do not use a
+// simulated cursor approach.
 export function randomApproachStart(point, random = Math.random) {
   const angle = random() * Math.PI * 2;
   const distance = 150 + random() * 250;
@@ -177,7 +161,7 @@ export function randomApproachStart(point, random = Math.random) {
   };
 }
 
-// F10 — humanized keystroke timing.
+// Legacy helper retained for isolated compatibility tests; not used by production sends.
 //
 // Per-character plan: hold duration (key down → up, 50–140 ms),
 // inter-key gap (30–160 ms), an occasional long pause (5%: +300–

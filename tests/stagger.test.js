@@ -46,7 +46,7 @@ test("stagger: concurrent sends wait after actual previous submit, not an old re
   assert.deepEqual(times, [19000, 23000, 27000]);
 });
 
-test("stagger: different providers do not share the gate; existing conversation bypasses it", async () => {
+test("stagger: different providers do not share the gate; existing conversations still share the provider gate", async () => {
   const c = clock();
   const entered = deferred();
   const done = deferred();
@@ -56,9 +56,10 @@ test("stagger: different providers do not share the gate; existing conversation 
   }, c);
   await entered.promise;
   assert.equal(await withSendSlot("gemini", () => c.now(), c), 10000);
-  assert.equal(await withSendSlot("chatgpt", () => c.now(), { ...c, isNewConversation: false }), 10000);
+  const existingConversation = withSendSlot("chatgpt", () => c.now(), { ...c, isNewConversation: false });
   done.resolve();
   await first;
+  assert.equal(await existingConversation, 14000);
 });
 
 test("stagger: cancelling a middle queued ticket never lets a successor overtake the active send", async () => {

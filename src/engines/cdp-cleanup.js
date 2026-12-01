@@ -7,7 +7,7 @@ import * as defaultDriver from "../browser/driver.js";
 // R20 item 2: pure geometry helpers for the trusted-click point (same as
 // the submit path); the CDP effect itself goes through the injected
 // driver.dispatchTrustedClick, never a direct import here.
-import { randomApproachStart, randomPointInRect } from "../browser/humanize.js";
+import { randomPointInRect } from "../browser/humanize.js";
 import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
@@ -491,15 +491,12 @@ export function makeDeleteConversation({
           }
         }
         if (phase1?.success) {
-          // R19 live proved synthetic events (even the full pointer/mouse
-          // sequence) cannot open the Radix menu; the trusted CDP mouse
-          // click is the only verified interaction. Point and trajectory
-          // follow the submit path exactly: a randomised point inside the
-          // button rect (randomPointInRect) with a curved Bezier approach
-          // (randomApproachStart), same WFA_MOUSE_TRAJECTORY kill-switch.
+          // R19 live proved synthetic events cannot open the Radix menu;
+          // use a normal direct CDP mouse click. Do not synthesize curved,
+          // human-like trajectories to conceal automation.
           let point = randomPointInRect(phase1.rect, random);
           if (point) {
-            const trajectory = process.env.WFA_MOUSE_TRAJECTORY === "direct" ? "direct" : "bezier";
+            const trajectory = "direct";
             // P2: background cleanup must never activate its target:
             // Target.activateTarget can restore and foreground Chrome.
             // Emulate page focus on the attached session instead. This
@@ -525,9 +522,8 @@ export function makeDeleteConversation({
             // rect, visible + focused tab) excluded layout and
             // foreground: the button is rendered and stable but not yet
             // interactive — a hydration / hover-state timing gap. The
-            // mouse first travels to the button centre over the same
-            // Bezier path the click uses (shared moveMouseTo helper, no
-            // second Bezier copy), then rests HOVER_DWELL_MS so the
+            // mouse first travels directly to the verified button centre
+            // (shared moveMouseTo helper), then rests HOVER_DWELL_MS so the
             // hover state can apply, and only then is the click
             // dispatched. A driver without moveMouseTo (older mocks)
             // simply skips the hover and the click keeps its old
@@ -577,7 +573,7 @@ export function makeDeleteConversation({
               }
               return { done, check: null };
             };
-            let approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
+            let approachFrom = null;
             let hover = await hoverAndCheck(point, approachFrom,
               typeof adapter?.buildDeleteHoverCheckJs === "function"
                 ? () => adapter.buildDeleteHoverCheckJs(conversationUrl)
@@ -614,7 +610,7 @@ export function makeDeleteConversation({
                 const retryPoint = randomPointInRect(phase1.rect, random);
                 if (retryPoint) {
                   point = retryPoint;
-                  approachFrom = trajectory === "bezier" ? randomApproachStart(point, random) : null;
+                  approachFrom = null;
                   hover = await hoverAndCheck(point, approachFrom,
                     typeof adapter?.buildDeleteHoverCheckJs === "function"
                       ? () => adapter.buildDeleteHoverCheckJs(conversationUrl)
@@ -698,7 +694,7 @@ export function makeDeleteConversation({
               if (item?.success) {
                 const itemPoint = randomPointInRect(item.rect, random);
                 if (itemPoint) {
-                  const itemApproachFrom = trajectory === "bezier" ? randomApproachStart(itemPoint, random) : null;
+                  const itemApproachFrom = null;
                   const itemHover = await hoverAndCheck(itemPoint, itemApproachFrom,
                     typeof adapter?.buildDeleteMenuItemHoverCheckJs === "function"
                       ? () => adapter.buildDeleteMenuItemHoverCheckJs(conversationUrl, phase1.preClickMenuToken)
@@ -1034,6 +1030,7 @@ const BATCH_PAUSE_MAX_MS = 20000;
 export async function runCdpCleanup({
   home,
   provider,
+  providers,
   conversationId,
   runId,
   url,
@@ -1058,6 +1055,11 @@ export async function runCdpCleanup({
 
   if (provider !== undefined && !CLEANUP_PROVIDERS.includes(provider)) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${provider}". Must be chatgpt, gemini, or claude.`);
+  }
+  if (providers !== undefined && (!Array.isArray(providers) || providers.length === 0 ||
+      providers.some((item) => !CLEANUP_PROVIDERS.includes(item)) || new Set(providers).size !== providers.length ||
+      provider !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "providers must be a unique non-empty provider list and cannot be combined with provider.");
   }
   if (conversationId !== undefined && provider === undefined) {
     throw new WfaError("INVALID_ARGUMENT", "--conversation-id requires --provider.");
@@ -1221,7 +1223,7 @@ export async function runCdpCleanup({
   const identities = conversationId !== undefined
     ? [{ provider, conversationId }]
     : await store.listSessionIdentities(effectiveHome, {
-        ...(provider !== undefined ? { providers: [provider] } : {}),
+        ...(provider !== undefined ? { providers: [provider] } : (providers ? { providers } : {})),
       });
 
   // --keep-unfinished needs the turn store once for the whole sweep.

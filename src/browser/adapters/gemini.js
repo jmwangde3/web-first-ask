@@ -23,7 +23,7 @@ export const stopSelector = [
 // 三个变体都保留：旧版 UI 仍可能用 "Send message" / "发送消息"。
 export const sendSelector = 'button[aria-label="Send message"], button[aria-label="发送消息"], button[aria-label="发送"]';
 export const challengeTitlePattern = /请稍候|just a moment|verifying|security check|cloudflare|人机验证|sign in|log in|登录/i;
-export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
+export const turnChallengeTitlePattern = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|verify (?:it's you|your identity|your account)|confirm your identity|identity verification|two[- ]step verification|two[- ]factor|2[- ]step verification|请稍候|正在确认您是真人|人机验证|身份验证|两步验证|双重验证|二次验证/i;
 
 // ---------------------------------------------------------------------------
 // F1 — Gemini Chat/Task mode (2026-11-26).
@@ -932,10 +932,8 @@ export function buildReadStateJs() {
   const pageText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
   const waitingForInput = /(?:^|\\n)\\s*(?:正在等待你输入|等待你输入|waiting for your input)\\s*[。.!！]?\\s*(?:\\n|$)/i.test(pageText);
   const completionBlocked = extensionConsent || waitingForInput;
-  const hasChallenge = Boolean(
-    document.querySelector('input[type="password"]') ||
-    ${turnChallengeTitlePattern.toString()}.test(title)
-  );
+  const hasPassword = Boolean(document.querySelector('input[type="password"]'));
+  const hasChallenge = Boolean(${turnChallengeTitlePattern.toString()}.test(title));
 
   const signedInEl = document.querySelector(
     'button[aria-label*="Google 账号"], button[aria-label*="Google Account"], ' +
@@ -963,10 +961,11 @@ export function buildReadStateJs() {
     if (!visible) continue;
     const txt = (el.innerText || el.textContent || "").trim();
     if (txt.length > 0) {
-      const isRateLimit = /limit|too many requests|rate limit|try again later|429|达到限制|请求过于频繁|请稍后重试|次数过多/i.test(txt);
+      const isAccountRestriction = /查看服务使用限制|使用权限已受到限制|整项服务完全无法使用|此账号似乎曾试图(?:绕过|规避)|account (?:has been |was )?(?:temporarily )?(?:restricted|suspended|disabled|locked)|access to this service has been restricted/i.test(txt);
+      const isRateLimit = /(?:HTTP|error|status(?: code)?)\s*429|\b429\b|too many requests|rate[ -]?limit|usage limit (?:has been )?(?:reached|exceeded)|quota (?:has been )?(?:reached|exceeded)|达到(?:使用|请求|消息|次数)?限制|请求过于频繁|超出.{0,12}限制|额度已用完/i.test(txt);
       const isInvalidated = /conversation not found|chat not found|context length|maximum context|对话不存在|上下文过长|会话已失效/i.test(txt);
       pageError = {
-        reason: isInvalidated ? "conversation_invalidated" : (isRateLimit ? "provider_rate_limited" : "provider_error"),
+        reason: isInvalidated ? "conversation_invalidated" : (isAccountRestriction ? "account_restricted" : (isRateLimit ? "provider_rate_limited" : "provider_error")),
         message: txt.slice(0, 300),
       };
       break;
@@ -987,9 +986,11 @@ export function buildReadStateJs() {
     waitingForInput,
     completionBlocked,
     hasChallenge,
+    hasPassword,
     loggedOut,
     signedIn,
     signedOut,
+    url: typeof location !== "undefined" && typeof location.href === "string" ? location.href : "",
     pageError,
   });
 })()`;

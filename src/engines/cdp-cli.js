@@ -11,7 +11,9 @@ import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import { sleep as defaultSleep } from "../util.js";
 import { readBrokerRecord, isInstanceAlive } from "../broker/lifecycle.js";
-import { ensureBroker, createTurn, waitForTurn, waitForSubmission, diagnoseBrokerUnreachable } from "../broker/client.js";
+import { readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
+import { readProviderStop } from "../broker/provider-stop-store.js";
+import { ensureBroker, createTurn, waitForTurn, waitForSubmission, diagnoseBrokerUnreachable, getStatus, request } from "../broker/client.js";
 import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
@@ -30,6 +32,78 @@ const DEFAULT_ADAPTERS = {
   // chatgpt/gemini — see the F5 note in cdp-engine.js.
   claude: claudeAdapter,
 };
+
+function isPidRunning(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+async function assertNoProviderStop(home, operation = "this operation") {
+  let stop;
+  try {
+    stop = await readProviderStop(home);
+  } catch (error) {
+    throw new WfaError("PROVIDER_STOP_STATE_UNREADABLE",
+      `WFA ${operation} is blocked because the global provider-stop state cannot be read: ${error?.code || error?.message || "unknown error"}`);
+  }
+  // The persisted latch is authoritative across restarts. Also consult a
+  // live broker's in-memory status so a failed stop-file write cannot let
+  // a direct page operation bypass the broker's fail-closed memory latch.
+  const brokerRecord = await readBrokerRecord(home).catch((error) => {
+    throw new WfaError("BROKER_STATUS_UNAVAILABLE",
+      `WFA ${operation} is blocked because the broker record cannot be read: ${error?.code || error?.message || "unknown error"}`);
+  });
+  if (!stop && brokerRecord && isPidRunning(brokerRecord.pid)) {
+    let response;
+    try { response = await getStatus(brokerRecord); }
+    catch (error) {
+      throw new WfaError("BROKER_STATUS_UNAVAILABLE",
+        `WFA ${operation} is blocked because the live broker status cannot be verified: ${error?.code || error?.message || "unknown error"}`);
+    }
+    if (response?.status !== 200 || !response.json || typeof response.json !== "object") {
+      throw new WfaError("BROKER_STATUS_UNAVAILABLE", `WFA ${operation} is blocked because the live broker status is invalid (${response?.status ?? "no status"}).`);
+    }
+    stop ||= response.json.providerStop || response.json.providerStopPending || null;
+    if (!stop && response.json.geminiQuarantine?.globalStopPending === true) {
+      const quarantine = response.json.geminiQuarantine;
+      stop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
+    }
+  }
+  if (!stop) {
+    try {
+      const quarantine = await readGeminiQuarantine(home);
+      if (quarantine?.globalStopPending === true) {
+        stop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
+      }
+    } catch {
+      // An unreadable Gemini-only quarantine is enforced by the Gemini guard;
+      // it does not imply a global stop for unrelated providers.
+    }
+  }
+  if (stop) {
+    throw new WfaError("PROVIDER_RESTRICTION_HALT",
+      `WFA ${operation} is blocked: ${stop.provider || "unknown"} reported ${stop.reason || "a provider restriction"} at ${stop.detectedAt || "an unknown time"}. Inspect the provider page and acknowledge only after review with wfa broker acknowledge-restriction.`);
+  }
+}
+
+async function assertGeminiNotQuarantined(home, operation = "this operation") {
+  let quarantine;
+  try {
+    quarantine = await readGeminiQuarantine(home);
+  } catch (error) {
+    throw new WfaError("GEMINI_QUARANTINE_STATE_UNREADABLE",
+      `Gemini ${operation} is blocked because its quarantine state cannot be read: ${error?.code || error?.message || "unknown error"}`);
+  }
+  if (quarantine) {
+    throw new WfaError("GEMINI_QUARANTINED",
+      `Gemini ${operation} is blocked by an account-level quarantine since ${quarantine.detectedAt || "unknown"}. Do not probe Gemini; release only after explicit approval with wfa broker release-gemini-quarantine.`);
+  }
+}
 
 const VALUE_FLAGS = new Set([
   "provider",
@@ -180,6 +254,7 @@ Commands:
                  [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp status [--json]
+  wfa cdp open   [--json]  Show/adopt the managed Chrome window without navigating or closing it.
   wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
                  [--timeout <seconds>] [--json] [--recover-off-origin]
   wfa cdp extract --input <answer.md> --out-dir <dir> [--json]
@@ -398,6 +473,51 @@ function isLoginProbeLoggedOut(provider, val) {
   return false;
 }
 
+async function handleOpen(argv, deps) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const { options, positional } = parseArgs(argv);
+  if (options.help) {
+    stdout.write("Usage: wfa cdp open [--json]\n\nOpen or restore the WFA-managed Chrome window for manual inspection. Existing tabs and the current page are preserved; this command does not navigate to a provider, activate a tab, close Chrome, or release its profile. The broker remains available so later WFA commands can reuse the same Chrome process and profile. It restores minimized/off-screen windows but does not force OS foreground focus; select Chrome from the taskbar if another application is in front.\n");
+    return { code: 0 };
+  }
+  if (positional.length || Object.keys(options).some((key) => key !== "json")) {
+    throw new WfaError("INVALID_ARGUMENT", "cdp open accepts only --json.");
+  }
+
+  const home = deps.home || getHomeDir();
+  const ensureFn = deps.ensureBroker || ensureBroker;
+  const spawnFn = deps.spawnBroker || (() => spawnDetachedBroker({ home, mode: "background", deps, stdout }));
+  let record;
+  try {
+    record = await ensureFn({ home, spawnBroker: spawnFn });
+  } catch (error) {
+    throw new WfaError(error?.code || "BROKER_UNREACHABLE", `Could not ensure the WFA browser broker: ${error?.message || String(error)}`);
+  }
+
+  const requestFn = deps.request || request;
+  let response;
+  try {
+    response = await requestFn(record, "POST", "/browser/show", undefined, { home });
+  } catch (error) {
+    throw new WfaError(error?.code || "BROKER_UNREACHABLE", `Could not show the managed Chrome window: ${error?.message || String(error)}`);
+  }
+  if (response?.status !== 200 || response?.json?.status !== "shown") {
+    const code = response?.json?.code || "BROWSER_SHOW_FAILED";
+    const hint = response?.json?.hint || response?.json?.evidence?.probeError || "No browser was closed or replaced.";
+    throw new WfaError(code, `The WFA-managed Chrome window could not be shown: ${hint}`);
+  }
+
+  if (options.json) {
+    await writeJson(stdout, response.json);
+  } else {
+    const chrome = response.json.chrome || {};
+    stdout.write(`[cdp] WFA-managed Chrome is ready (pid=${chrome.pid ?? "unknown"}, port=${chrome.port ?? "unknown"}).\n`);
+    stdout.write("[cdp] Existing tabs were preserved. No provider page was navigated or activated. Keep Chrome open; later WFA commands will reuse this profile and process.\n");
+  }
+  return { code: 0, result: response.json };
+}
+
 async function handleLogin(argv, deps) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
@@ -412,6 +532,9 @@ async function handleLogin(argv, deps) {
   if (provider !== "chatgpt" && provider !== "gemini" && provider !== "claude") {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
+  const home = deps.home || getHomeDir();
+  await assertNoProviderStop(home, "login");
+  if (provider === "gemini") await assertGeminiNotQuarantined(home, "login");
 
   let mode = "visible";
   if (options.mode) {
@@ -435,8 +558,6 @@ async function handleLogin(argv, deps) {
   const driver = deps.driver || defaultDriver;
   const sleepFn = deps.sleep || defaultSleep;
   const nowFn = deps.now || (() => Date.now());
-  const home = deps.home || getHomeDir();
-
   const recovery = await recover({
     home,
     mode,
@@ -728,7 +849,6 @@ async function handleRead(argv, deps) {
   if (provider !== undefined && !["chatgpt", "gemini", "claude"].includes(provider)) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
-
   const mode = options.mode === undefined ? "background" : String(options.mode).toLowerCase();
   if (!["background", "visible", "headless"].includes(mode)) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background, visible, or headless.`);
@@ -830,6 +950,28 @@ function makeBrokerRunTurn({ home, deps, ensureRecord, noWait = false }) {
       }
       return out;
     };
+    if (created?.status === 423 && createdJson?.code === "PROVIDER_RESTRICTION_HALT") {
+      return {
+        id: null,
+        status: "needs_human",
+        reason: "provider_restriction_halt",
+        text: "",
+        evidence: { providerStop: createdJson.providerStop ?? null, hint: createdJson.hint ?? null },
+        providerStop: createdJson.providerStop ?? null,
+        elapsedMs: Date.now() - startTime,
+      };
+    }
+    if (created?.status === 423 && createdJson?.code === "GEMINI_QUARANTINED") {
+      return {
+        id: null,
+        status: "needs_human",
+        reason: "gemini_quarantined",
+        text: "",
+        evidence: { geminiQuarantine: createdJson.geminiQuarantine ?? null, hint: createdJson.hint ?? null, submitted: false },
+        geminiQuarantine: createdJson.geminiQuarantine ?? null,
+        elapsedMs: Date.now() - startTime,
+      };
+    }
     if (created?.status !== undefined && ![200, 202].includes(created.status)) {
       return failed(createdJson?.error || createdJson?.code || "broker_error");
     }
@@ -1075,15 +1217,21 @@ async function printFanout({ fanout, options, stdout }) {
     await writeJson(stdout, {
       runId: fanout.runId, runDir: fanout.runDir, state: fanout.state,
       promptSha256: fanout.promptSha256,
+      ...(fanout.providerStop ? { providerStop: fanout.providerStop } : {}),
       results: fanout.results.map((result) => fanoutResultSummary(result)),
     });
     return;
   }
   stdout.write(`[cdp] fanout ${fanout.runId} state=${fanout.state} providers=${fanout.results.map((r) => r.provider).join(",")}\n`);
+  if (fanout.providerStop) {
+    stdout.write(`[WFA SAFETY STOP] provider=${fanout.providerStop.provider} reason=${fanout.providerStop.reason} detectedAt=${fanout.providerStop.detectedAt}\n`);
+    stdout.write("All provider work was halted. Inspect the provider page and existing turns. Do not retry or resume until you explicitly acknowledge: wfa broker acknowledge-restriction\n");
+  }
   for (const result of fanout.results) {
     stdout.write(`[cdp] ${result.provider}: ${result.status}${result.reason ? ` (${result.reason})` : ""}${result.resultPath ? ` -> ${result.resultPath}` : ""}\n`);
     if (result.staged) stdout.write(`[cdp] ${result.provider} stageRoot: ${result.staged.stageRoot}\n`);
-    if (result.status !== "completed") {
+    if (result.status !== "completed" && !fanout.providerStop &&
+        !["provider_restriction_halt", "gemini_quarantined"].includes(result.reason)) {
       stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
     }
   }
@@ -1927,6 +2075,13 @@ async function handleAsk(argv, deps) {
   if (!options.json && result.status !== "completed" && result.sendCommittedAt != null) {
     stderr.write("[cdp] warning: prompt was already sent; do not resend\n");
   }
+  if (!options.json && result.evidence?.providerStop) {
+    const stop = result.evidence.providerStop;
+    stderr.write(`[WFA SAFETY STOP] provider=${stop.provider || "unknown"} reason=${stop.reason || result.reason} detectedAt=${stop.detectedAt || "unknown"}\n`);
+    stderr.write("All provider work is halted. Inspect the provider page and stopped turns. Do not retry; explicitly acknowledge only after review: wfa broker acknowledge-restriction\n");
+  } else if (!options.json && result.evidence?.geminiQuarantine) {
+    stderr.write("[WFA GEMINI QUARANTINE] Gemini remains blocked until explicit review and release: wfa broker release-gemini-quarantine\n");
+  }
 
   return { code: result.status === "completed" ? 0 : 1, result };
 }
@@ -1985,6 +2140,7 @@ async function handleCleanup(argv, deps = {}) {
   if (positional.length) {
     throw new WfaError("INVALID_ARGUMENT", "wfa cdp cleanup does not accept positional arguments.");
   }
+  if (!options["dry-run"]) await assertNoProviderStop(home, "cleanup");
   const provider = options.provider === undefined ? undefined : String(options.provider).toLowerCase();
   if (provider !== undefined && !["chatgpt", "gemini", "claude"].includes(provider)) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
@@ -2006,6 +2162,23 @@ async function handleCleanup(argv, deps = {}) {
   if (url !== undefined && !url) {
     throw new WfaError("INVALID_ARGUMENT", "Option --url must be a non-empty string.");
   }
+  let cleanupProviders;
+  const urlIsGemini = (() => {
+    if (!url) return false;
+    try { return new URL(url).hostname === "gemini.google.com"; } catch { return false; }
+  })();
+  if (!options["dry-run"] && (provider === "gemini" || (provider === undefined && urlIsGemini))) {
+    await assertGeminiNotQuarantined(home, "cleanup");
+  } else if (provider === undefined && url === undefined) {
+    // A Gemini-only quarantine must not disable explicit cleanup of the
+    // unaffected providers. If its state is unreadable, exclude Gemini
+    // rather than assuming it is safe to touch.
+    try {
+      if (await readGeminiQuarantine(home)) cleanupProviders = ["chatgpt", "claude"];
+    } catch {
+      cleanupProviders = ["chatgpt", "claude"];
+    }
+  }
   // D11: --all is the explicit bulk scope (the default when nothing
   // narrows it); it contradicts the narrowing flags.
   if (options.all !== undefined && (conversationId !== undefined || runId !== undefined)) {
@@ -2025,6 +2198,7 @@ async function handleCleanup(argv, deps = {}) {
   const result = await cleanupFn({
     home,
     ...(provider !== undefined ? { provider } : {}),
+    ...(cleanupProviders ? { providers: cleanupProviders } : {}),
     ...(conversationId !== undefined ? { conversationId } : {}),
     ...(runId !== undefined ? { runId } : {}),
     ...(url !== undefined ? { url } : {}),
@@ -2093,8 +2267,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "status", "login", "extract", "cleanup"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login|extract|cleanup>\n`);
+  if (!subcmd || !["ask", "read", "status", "open", "login", "extract", "cleanup"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|open|login|extract|cleanup>\n`);
     return { code: 2 };
   }
 
@@ -2107,6 +2281,7 @@ export async function runCdpCommand(argv = [], deps = {}) {
       }
       return await handleStatus(options, deps);
     }
+    if (subcmd === "open") return await handleOpen(argv.slice(1), deps);
     if (subcmd === "login") {
       const loginFn = deps.runCdpLogin || handleLogin;
       return await loginFn(argv.slice(1), deps);

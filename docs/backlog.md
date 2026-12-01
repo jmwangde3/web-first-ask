@@ -1,13 +1,13 @@
 # Backlog — open defects and planned work
 
-> **Current accepted main baseline:** `1786171f04b65537a98e05f6e80837239c886844` (2026-11-30), including round-2 and round-3 repairs.
+> **Current accepted main baseline:** `b76d82525e0f351921ece58a42975329024b27a2` (2026-12-01), including stabilization-v2 through v6.
 > The `neon` and `muse` snapshots remain reference-only; current status separates automated coverage from live evidence.
 > This document is the source of truth for remaining acceptance work; historical reproduction details are retained.
 
 This is the **wfa-side** list: defects in the native CDP engine (`wfa cdp`), the broker (`wfa broker`) and the
 provider adapters. Upstream ask-bridge defects (U1–U19) live in [`known-issues.md`](known-issues.md).
 
-Current main baseline: `1786171f04b65537a98e05f6e80837239c886844` (2026-11-30; Node.js >= 22.15, zero runtime dependencies).
+Current main baseline: `b76d82525e0f351921ece58a42975329024b27a2` (2026-12-01; Node.js >= 22.15, zero runtime dependencies).
 The initial main patch was based on `db77c09`; round-2 and round-3 fixes are already included in this HEAD.
 Automated test results and live Windows/provider evidence are recorded separately below.
 
@@ -200,17 +200,15 @@ it stays. Without that, any change is guesswork.
 
 ---
 
-### D7 — Cloudflare interstitial is not parked immediately (P2)
+### D7 — Cloudflare interstitial must stop work without hiding the challenge (P2)
 
-**Symptom.** When a Chrome profile is challenged, `chatgpt.com` serves a `请稍候…` page with an empty body. The
-engine reports `human_verification_required`, but the challenged tab is left in place.
+**Symptom.** When a Chrome profile is challenged, `chatgpt.com` may serve a `请稍候…` page or another
+human-verification interstitial. Navigating the tab to `about:blank` hides the provider evidence from the user.
 
-**Expected.** Detect the interstitial, switch the tab to `about:blank`, and report the state so a retry does not
-inherit the challenged page.
+**Expected.** Detect the challenge, preserve the provider page for manual inspection, and trip the global
+provider-restriction stop. No retry may inherit or interact with the challenged page until the user reviews it.
 
-**Where.** `src/browser/driver.js` page-state detection; `src/browser/launch.js`.
-
-*(Good first issue — detection is already implemented elsewhere, this is about parking the tab.)*
+**Where.** `src/browser/driver.js` page-state detection and `src/broker/server.js` global stop latch.
 
 ---
 
@@ -383,6 +381,85 @@ different session and never waiting unboundedly) and normalizes equivalent accou
 
 ---
 
+### D17 — Any provider restriction must stop all provider work immediately (P1)
+
+**Symptom.** A single provider may display a rate limit, account/service restriction, CAPTCHA/Cloudflare or
+security-verification page while other provider turns remain active or queued, allowing the batch to continue
+after a risk-control signal has appeared.
+
+**Expected.** Any recognised provider-side risk/control signal trips a persisted global stop: abort all other
+running providers, prevent queued and new turns, block automated provider-page login/read/cleanup, preserve the
+restricted page and evidence, and report the provider/reason/time/affected turns. Completed local result files
+remain readable. Do not retry, switch accounts/proxies or bypass the challenge. Resume only
+after explicit user acknowledgement with `wfa broker acknowledge-restriction`; stopped turns are not replayed.
+Normal model content refusals and routine signed-out sessions are not global risk-control signals.
+
+**Acceptance.** Exercise rate-limit, account-usage-limit, Cloudflare/CAPTCHA, identity/2FA and access-denied
+fixtures; verify one signal stops all active/queued providers, survives broker restart, rejects new turns,
+leaves the provider page intact, and resumes only after explicit acknowledgement. Verify normal content refusals,
+Workspace consent and ordinary `login_required` do not trip the global latch.
+
+---
+
+### D18 — Gemini account-level restriction quarantine (P1)
+
+**Symptom.** Google returned an account-level `/restrictions/280` page stating that Gemini service access had
+been restricted. This is distinct from an ordinary quota/rate-limit event and remained present in a separate
+Chrome instance using the same account.
+
+**Expected.** A classified Gemini account-level restriction creates a durable Gemini-only quarantine in
+addition to the global stop. Global-stop acknowledgement may allow ChatGPT/Claude to resume but must not
+release Gemini. All Gemini page operations are refused before CDP/browser interaction until the user explicitly
+runs `wfa broker release-gemini-quarantine` after independently reviewing the account state. Completed local
+result artifacts remain readable.
+
+**Acceptance.** Fixture-driven account-restriction detection; quarantine persistence across restart; all Gemini
+ask/read/login/cleanup/broker/fan-out entry points blocked; non-Gemini providers remain available after global
+acknowledgement; only explicit quarantine release re-enables Gemini. No live Gemini probing.
+
+---
+
+### D19 — Remove stealth and background-throttling launch behavior (P1)
+
+**Symptom.** Chrome launch arguments hid the automation indicator and disabled normal background throttling;
+optional human-like typing and curved cursor paths were also retained as anti-detection techniques.
+
+**Expected.** Keep CDP as the current local implementation, but do not conceal automation or bypass provider
+controls. Remove `AutomationControlled` and anti-throttling switches; use direct CDP input; leave normal Chrome
+background scheduling enabled. Pacing/density controls are workload controls, not a claim of human behavior.
+
+**Acceptance.** Assert the stealth/anti-throttling flags are absent in every browser mode, direct input remains
+functional under fixtures, and no live provider restriction is deliberately provoked.
+
+---
+
+### D20 — Apply the provider send gate to restored conversations (P1)
+
+**Symptom.** Existing conversation turns bypassed the per-provider submission stagger. Parallel tasks using
+different conversations could therefore submit in the same short time window even though new conversations
+used the shared send gate.
+
+**Expected.** Every submit, including a restored conversation continuation, uses the same per-provider gate.
+Only the submission attempt is serialized; generations continue to use the existing 4-per-provider / 8-total
+scheduler capacity. No automatic retries are added.
+
+**Acceptance.** Deterministic tests verify same-provider new and restored conversations are spaced by the same
+gate, different providers remain independent, cancellation does not let later submissions overtake, and the
+4+4 generation scheduler limits remain unchanged.
+
+---
+
+
+### D21 — Keep manually inspected CDP Chrome reusable by WFA (P1)
+
+**Symptom.** A desktop script or a user may open Chrome manually with the WFA profile and CDP enabled. If `browser.lock` is missing, recovery currently treats the held profile as an unknown owner; a separate direct Chrome launch can also bypass WFA's broker/profile lifecycle. A manual inspection should not force a new browser or lose the existing tabs.
+
+**Expected.** `wfa cdp open` ensures a persistent broker, adopts the existing WFA Chrome when its profile owner, active-port file, CDP endpoint and listening PID are all verified, and restores the window for inspection without navigating, activating a tab or closing Chrome. The desktop CMD calls this command instead of constructing a Chrome command line. The broker and browser remain available after the CMD exits, and later WFA commands reuse the same process/profile. If the user closes all Chrome windows, a later command may relaunch the same persistent profile; it must not claim to reuse the terminated process. Ambiguous or unverifiable processes remain untouched and produce `RECOVERY_REQUIRED`.
+
+**Acceptance.** Fixture tests cover verified manual adoption, wrong-port owner, missing CDP endpoint, ambiguous process and visible-window restoration. Verify no `Page.navigate`, `Target.activateTarget`, `Page.bringToFront` or `Browser.close` is issued by `cdp open`; verify repeated opens and subsequent WFA turns reuse the same PID/port. Run a Windows test with the supplied CMD and a dedicated WFA profile.
+
+---
+
 ## Planned work
 
 ### F1 — Gemini "Task" mode over CDP (P1)
@@ -422,10 +499,11 @@ capturing it, with size/hash verification.
 
 Login flow plus a DOM adapter, following the existing provider adapter interface.
 
-### F6 — human-like pacing (P3)
+### F6 — workload pacing and provider submission gate (P3)
 
-Configurable delays between actions (1–2 s per action, 4–6 s per batch, randomised) to reduce the chance of
-rate limiting.
+Configurable delays between local actions and batches, plus one shared per-provider submission gate for every
+turn (new or restored conversation). The gate serializes only the submit attempt; generation remains concurrent.
+These are workload controls, not human imitation or a guarantee against provider enforcement.
 
 ### F7 — clean up conversations created by a run (P3)
 
@@ -442,11 +520,10 @@ archive automatically instead of returning `REPO_UNREADABLE` and stopping.
 The packaged Skill carries a large instruction document. Reduce it to what changes behaviour, and stop the agent
 from over-thinking when the user explicitly names `wfa`.
 
-### F10 — Humanized keystroke timing & curved mouse trajectories (P3, deferred)
+### F10 — Humanized keystroke timing & curved mouse trajectories (rejected)
 
-Add optional human-like per-keystroke timing distributions (hold duration / rollover) for short inputs and curved
-mouse trajectories (Fitts' law / Bezier path) before CDP clicks. Deferred as lower priority than randomized
-CDP mouse clicks, isolated-world evaluation, and inter-batch pacing.
+Do not implement. Human-like key timing and curved cursor paths are not used to conceal automation or evade
+provider abuse controls. Production sends use the verified direct CDP input path.
 
 ### F11 — Default-ON debug issue logging & repro-only Skill rule (P2)
 
@@ -459,12 +536,11 @@ local agents only record how to reproduce `wfa` issues and never modify or fix `
 Ensure all core interactions on ChatGPT and Gemini (send, stop, readback, file upload, Gemini Chat/Task mode
 switching, login detection, and conversation deletion) work consistently on both English and Chinese web UIs.
 
-### F13 — Stealth & humanization hardening (P2)
+### F13 — Browser reliability hardening (P2)
 
-Reduce automation detection surface while keeping `background` mode non-intrusive: auto-detect host timezone
-(skip timezone override when host is already `Asia/Tokyo`), subtract unnecessary Chrome launch flags, use
-trusted CDP mouse clicks with randomized target points, evaluate DOM probes in isolated worlds where possible,
-and add randomized inter-batch long pauses for bulk operations.
+Keep the reliable pieces only: auto-detect host timezone (skip override when already `Asia/Tokyo`), use trusted
+CDP clicks inside verified target bounds, evaluate DOM probes in isolated worlds where possible, and keep bounded
+inter-batch workload pauses. Do not hide automation indicators or alter provider-visible browser signals.
 
 ---
 
@@ -476,7 +552,7 @@ and add randomized inter-batch long pauses for bulk operations.
 - Auto-resending an uncertain prompt.
 - Writing provider-generated code directly into a user's repository without an explicit apply step.
 
-## Main branch implementation and acceptance status (2026-11-30; HEAD `1786171`)
+## Main branch implementation and acceptance status (2026-12-01; patch baseline HEAD `b76d825`; independent acceptance pending)
 
 | Item | Main patch status | Remaining acceptance gap |
 |---|---|---|
@@ -486,7 +562,7 @@ and add randomized inter-batch long pauses for bulk operations.
 | D4 | Implemented split settle/stall timing and provider completion gates | Live short-answer, long-answer completeness and action-bar disappearance checks remain open |
 | D5 | Implemented 420 s alive/dead classification, 600 s bounded continued wait and opt-in pause-event logging | Five-run live measurement collected: 9 pauses, 6 completed/3 censored, p50 91,417 ms, p90/max 145,432 ms, 0 timed out; `STALL_TIMEOUT_DECISION` remains PROVISIONAL |
 | D6 | Composer-state capture is diagnostic only; it does not infer completion | Original live failure is not reproduced; reopen only with a captured trace |
-| D7 | Challenge detection and best-effort tab parking implemented | No live Cloudflare / human-verification page exercised; do not intentionally provoke a challenge |
+| D7 | Challenge detection reports the restriction and preserves the provider page for manual inspection; no automatic navigation to `about:blank` | No live Cloudflare / human-verification page exercised; do not intentionally provoke a challenge |
 | D8 | Closed: background reads and one-off cleanup keep Chrome minimized without foreground theft in round-2/3 Windows sampling | Reopen only with a new reproducible background-focus trace; visible mode is intentionally foreground |
 | D9 | Closed as not reproducible from controlled evidence | Reopen only with a new same-key reuse trace |
 | D10 | `--restore-last-session` removed from native Chrome launch | Live profile persistence and restart behavior still need a Windows check |
@@ -496,12 +572,17 @@ and add randomized inter-batch long pauses for bulk operations.
 | D14 | Multiline/whitespace/linkification normalization implemented; diagnostics store lengths/offsets only | Live ChatGPT/Gemini editor variants remain to be checked |
 | D15 | Missing/outdated ask-bridge is a doctor warning, not a native-path blocker | Round-2 doctor exited 0 with the legacy warning only |
 | D16 | Bounded sidebar scrolling and URL/account-path normalization implemented | Live older-session lookup and large-history cleanup remain unverified |
+| D17 | Global provider-risk stop, passive first-party CDP HTTP 429 monitor, persisted broker latch, queued/running cancellation, status reporting and explicit acknowledgement implemented; public `providerStop` is now exposed only after the durable stop-file commit | Windows full-suite race regression is covered by a focused test; rerun the full Windows suite and verify NTFS restart persistence, no-resume behavior and provider-page preservation |
+| D18 | Gemini account-level quarantine is persisted separately and survives global acknowledgement/restart | Live Gemini remains BLOCKED by the recorded account restriction; do not probe until separate user authorization |
+| D19 | AutomationControlled and background anti-throttling flags removed; humanized typing and curved cursor paths disabled | Background-mode operation is best-effort under normal Chrome throttling; verify only on unaffected providers and never by provoking a challenge |
+| D20 | Per-provider submit gate now applies to restored conversations as well as new conversations; generation concurrency unchanged | Deterministic spacing tests pass; no live burst/rate-limit test is permitted |
+| D21 | `wfa cdp open` restores/adopts the managed Chrome without provider navigation; missing-lock manual CDP sessions are adopted only after PID/profile/port verification; desktop CMD uses the CLI | Linux fixtures cover the decision path; target Windows manual-open/close/reopen and foreground behavior still require execution |
 | F1 | Gemini Task mode remains the default; stabilization-v3 accepts the Task placeholder as positive mode evidence when Gemini hides the switch on an existing conversation | Same-conversation Task follow-up live regression must pass; generic/Chat placeholder must continue to fail closed |
 | F2 | Independent provider fan-out implemented; round-2 real 4 Gemini + 4 ChatGPT run passed with eight distinct conversations and answers | Re-run only after scheduler/runtime changes; retry/failure fan-out matrix remains separate |
 | F3 | Integrity-checked `FILE:` extraction implemented; truncated blocks are refused | No live provider-generated patch extraction has been accepted in this stabilization round |
 | F4 | Provider download capture uses size/hash checks | Live ChatGPT/Gemini download round-trip remains unverified |
 | F5 | Claude adapter registered; live send/read evidence and round-3 one-off cleanup passed | Full Claude login, attachment and download matrix remains unverified |
-| F6 | Randomized action/batch pacing and new-session staggering implemented | One 4+4 run had no rate limiting; sustained rate-limit behavior is not established |
+| F6 | Bounded local workload pacing and a shared per-provider submit gate for new/restored conversations implemented; generation remains concurrent | Live provider rate-limit behavior is intentionally untested; no live burst test is permitted |
 | F7 | WFA-created-only one-off automatic cleanup passed for ChatGPT, Gemini and Claude in round 3 | Manual/bulk cleanup is tracked under D11 and remains unverified at large-history scale |
 | F8 | One bounded repository-bundle fallback after `REPO_UNREADABLE` implemented | Live provider GitHub-read failure/fallback path not exercised |
 | F9 | Skill reduced to operating contract and safe recovery rules | No additional acceptance gap recorded |

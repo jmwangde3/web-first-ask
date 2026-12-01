@@ -1,5 +1,6 @@
 import { getHomeDir } from "../paths.js";
 import { recoverBrowser } from "../browser/recovery.js";
+import { connectCdp } from "../browser/cdp.js";
 import { runCdpTurn } from "../engines/cdp-engine.js";
 import { WfaError } from "../errors.js";
 import * as defaultJournal from "./journal.js";
@@ -99,6 +100,82 @@ export function createCdpRunner({
         reason: String(err?.code ?? "recovery_failed").toLowerCase(),
         evidence: err,
       };
+    }
+  }
+
+  async function show() {
+    const rec = await dedupedRecover({
+      home: runnerHome,
+      mode: "visible",
+      chromePath,
+    });
+    if (rec?.action === "RECOVERY_REQUIRED" || !rec?.chrome?.port) {
+      return {
+        status: "needs_human",
+        reason: rec?.reason || "browser_not_available",
+        evidence: rec?.evidence ?? null,
+      };
+    }
+
+    const connectFn = deps.connectCdp || connectCdp;
+    const cdp = await connectFn(rec.chrome.port);
+    try {
+      const targetsResult = await cdp.send("Target.getTargets", {});
+      if (!Array.isArray(targetsResult?.targetInfos)) {
+        throw new WfaError("TARGET_LIST_FAILED", "Chrome did not return its page targets");
+      }
+      const pages = targetsResult.targetInfos.filter((target) =>
+        target && target.type === "page" && typeof target.targetId === "string"
+      );
+      let targetId = pages[0]?.targetId ?? null;
+      let createdBlankTab = false;
+      if (!targetId) {
+        const created = await cdp.send("Target.createTarget", {
+          url: "about:blank",
+          background: true,
+        });
+        if (typeof created?.targetId !== "string" || !created.targetId) {
+          throw new WfaError("TARGET_CREATE_FAILED", "Chrome could not create a blank inspection tab");
+        }
+        targetId = created.targetId;
+        createdBlankTab = true;
+      }
+
+      const windowInfo = await cdp.send("Browser.getWindowForTarget", { targetId });
+      if (!Number.isSafeInteger(windowInfo?.windowId)) {
+        throw new WfaError("BROWSER_WINDOW_UNAVAILABLE", "The managed Chrome session has no visible browser window (it may be headless)");
+      }
+      const currentWindow = await cdp.send("Browser.getWindowBounds", { windowId: windowInfo.windowId });
+      const bounds = currentWindow?.bounds || {};
+      const offscreen = (Number.isFinite(bounds.left) && bounds.left < -1000) ||
+        (Number.isFinite(bounds.top) && bounds.top < -1000);
+      const minimized = bounds.windowState === "minimized";
+      const unknownBounds = !Number.isFinite(bounds.left) || !Number.isFinite(bounds.top);
+      const restoredWindow = offscreen || minimized || unknownBounds;
+      if (restoredWindow) {
+        await cdp.send("Browser.setWindowBounds", {
+          windowId: windowInfo.windowId,
+          bounds: {
+            left: offscreen || unknownBounds ? 100 : bounds.left,
+            top: offscreen || unknownBounds ? 100 : bounds.top,
+            width: Number.isFinite(bounds.width) && bounds.width > 0 ? bounds.width : 1440,
+            height: Number.isFinite(bounds.height) && bounds.height > 0 ? bounds.height : 1000,
+            windowState: "normal",
+          },
+        });
+      }
+      return {
+        status: "shown",
+        chrome: { ...rec.chrome, mode: "visible" },
+        targetId,
+        existingPageCount: pages.length,
+        createdBlankTab,
+        restoredWindow,
+        navigated: false,
+        activatedTab: false,
+      };
+    } finally {
+      try { cdp.close?.(); } catch {}
     }
   }
 
@@ -273,6 +350,7 @@ export function createCdpRunner({
     run,
     cancel,
     recover,
+    show,
     get chrome() {
       return lastChrome;
     },

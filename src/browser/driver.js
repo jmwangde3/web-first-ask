@@ -1,17 +1,16 @@
 
 import { WfaError } from "../errors.js";
 import { isImageAttachment } from "../attachments.js";
+import { classifyProviderRestriction } from "../provider-restrictions.js";
 import { createAliveStallPolicy, DEFAULT_CONTINUED_WAIT_BUDGET_MS } from "../stall-alive.js";
 import {
   createDensityLimiter,
   dispatchTrustedClick,
   evaluatePage,
-  randomApproachStart,
   randomPointInRect,
   resolveHostTimezone,
   shouldOverrideTimezone,
   TARGET_TIMEZONE,
-  typeHumanizedKeys,
 } from "./humanize.js";
 
 // R20 item 2: re-exported so cdp-cleanup del can dispatch the trusted
@@ -23,16 +22,18 @@ import {
 // hover the button (move only, no press) over the identical path.
 export { dispatchTrustedClick, moveMouseTo } from "./humanize.js";
 
-// R14 item 5 (2026-11-27): per-provider operation-density upper-limit
-// protection (requirements §三.5). One shared limiter for the driver:
-// a submit is the highest-risk operation (a burst of submits is the
-// high-density pulse the anti-risk-control rule forbids), so submitTurn
-// acquires one slot per provider before touching the page. Default limit
-// (10 ops / 10 s per provider) is far above the normal pace (one submit
-// per 20–90 s turn), so ordinary submits are never delayed; only a
-// pathological burst is smoothed. Injectable per call via the
-// `densityLimiter` option (tests inject a low-threshold limiter).
+// Per-provider local workload-density guard. It limits pathological
+// bursts of page operations but is not a stealth technique, does not hide
+// automation, and does not guarantee that a provider will accept a request.
+// Injectable per call via `densityLimiter` for deterministic tests.
 const sharedDensityLimiter = createDensityLimiter();
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  const error = new Error("Operation cancelled");
+  error.code = "CANCELLED";
+  throw error;
+}
 
 function buildEvidence(state, lastProgressAgoMs) {
   return {
@@ -68,38 +69,21 @@ const anchorCreationByBrowser = new Map();
 // turnChallengeTitlePattern first, then challengeTitlePattern. The literal
 // below is only the fallback this file already used in waitForEditor and
 // waitForCompletion; it is not a second detector.
-const FALLBACK_CHALLENGE_PATTERN = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
+const FALLBACK_CHALLENGE_PATTERN = /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|verify (?:it's you|your identity|your account)|confirm your identity|identity verification|two[- ]step verification|two[- ]factor|2[- ]step verification|请稍候|正在确认您是真人|人机验证|身份验证|两步验证|双重验证|二次验证/i;
 
 export function challengePatternFor(adapter) {
   return adapter?.turnChallengeTitlePattern || adapter?.challengeTitlePattern || FALLBACK_CHALLENGE_PATTERN;
 }
 
-// D7: same challenged condition waitForCompletion already used: the adapter
-// reports a challenge (password field or challenge title) and no composer
-// is usable on the page. A page with a live editor is not challenged even
-// if its title happens to match.
+// D7: a challenge title remains actionable even if a stale composer is
+// still present. A password field alone is not a challenge signal.
 export function isChallengedState(state, adapter) {
   if (!state || typeof state !== "object") return false;
-  const composerReady = (state.editorEmpty !== null && state.editorEmpty !== undefined) ||
-    Boolean(state.hasProseMirror);
-  return (Boolean(state.hasChallenge) || challengePatternFor(adapter).test(state.title || "")) &&
-    !composerReady;
-}
-
-// D7: park a challenged tab on about:blank so a retry never inherits the
-// interstitial page (the blank tab no longer matches the conversation URL,
-// so the next read/ask opens a fresh tab). Best-effort: a failed navigate
-// must not mask the human_verification_required report it accompanies.
-export async function parkChallengedTab(cdp, sessionId) {
-  if (!cdp || typeof cdp.send !== "function" || typeof sessionId !== "string" || !sessionId) {
-    return { parked: false, reason: "invalid_args" };
-  }
-  try {
-    await cdp.send("Page.navigate", { url: "about:blank" }, sessionId);
-    return { parked: true, url: "about:blank" };
-  } catch {
-    return { parked: false, reason: "navigate_failed" };
-  }
+  // A password field alone is a normal sign-in form, not an abuse challenge.
+  // Challenge titles include security/identity verification but exclude
+  // ordinary sign-in titles. A stale composer or login control must not mask
+  // a visible provider challenge.
+  return challengePatternFor(adapter).test(state.title || "");
 }
 
 // D8: explicit tab activation for callers that intentionally use a visible
@@ -248,7 +232,7 @@ export async function attachTab(cdp, targetId, { timeoutMs = 60000, hostTimezone
   return { targetId, sessionId, hostTimezone: hostTz, timezoneOverridden, focusEmulation };
 }
 
-export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}) {
+export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone, onAttached } = {}) {
   const targetResult = await cdp.send(
     "Target.createTarget",
     { url: "about:blank", background: true },
@@ -261,10 +245,17 @@ export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}
   const { targetId } = targetResult;
 
   const tab = await attachTab(cdp, targetId, { timeoutMs, hostTimezone });
-  if (url) {
-    await cdp.send("Page.navigate", { url }, tab.sessionId);
+  try {
+    // Optional observers (for example the provider HTTP status monitor) are
+    // attached after the session exists but BEFORE the first navigation.
+    if (typeof onAttached === "function") await onAttached(tab);
+    if (url) await cdp.send("Page.navigate", { url }, tab.sessionId);
+    return tab;
+  } catch (error) {
+    // A pre-navigation observer failure must not leak an empty work tab.
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+    throw error;
   }
-  return tab;
 }
 
 export async function waitForEditor(cdp, sessionId, adapter, {
@@ -279,12 +270,35 @@ export async function waitForEditor(cdp, sessionId, adapter, {
     const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
     const bodyText = (document.body && (document.body.innerText || document.body.textContent) || "").trim();
     const hasPassword = Boolean(document.querySelector('input[type="password"]'));
+    const href = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
+    const loginControl = Boolean(document.querySelector(
+      'a[href*="/login"], a[href*="ServiceLogin"], a[href*="AccountChooser"], ' +
+      'button[aria-label*="Sign in"], button[aria-label*="Log in"], ' +
+      'button[aria-label*="登录"], a[href*="登录"]'
+    ));
+    const loggedOut = !el && (
+      /\/(?:login|signin|sign-in|ServiceLogin|AccountChooser)(?:\/|$|\?)/i.test(href) ||
+      /(?:sign in|log in|登录)/i.test(document.title || "") ||
+      loginControl
+    );
+    const alertText = [...document.querySelectorAll('[role="alert"], [data-testid*="error"], div[class*="text-red-"]')]
+      .filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      })
+      .map((node) => String(node.innerText || node.textContent || "").trim())
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 1200);
     return {
       found: Boolean(el),
       title: document.title || "",
-      url: typeof location !== "undefined" && typeof location.href === "string" ? location.href : "",
+      url: href,
       hasPassword,
+      loggedOut,
       bodyLength: bodyText.length,
+      bodyText: bodyText.slice(0, 4000),
+      alertText,
       emptyBody: bodyText.length === 0,
     };
   })()`;
@@ -292,13 +306,11 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   let lastTitle = "";
   let lastUrl = "";
   let lastBodyLength = 0;
-  let lastHasPassword = false;
-  let consecutiveChallenged = 0;
 
   const challengePattern = challengePatternFor(adapter);
-  // Neon hotfix alignment (D7): a Google /sorry redirect carries no
-  // challenge title, so the title pattern alone never fires on it — the
-  // URL is the signal. Same park, same HUMAN_VERIFICATION_REQUIRED error.
+  // A Google /sorry redirect carries no challenge title, so the URL is
+  // also checked. Any detected restriction is reported without navigating
+  // away; the broker-wide stop preserves the page for user inspection.
   const sorryUrlPattern = /\/sorry(?:\/|$|\?)/i;
 
   while (now() - startTime < timeoutMs) {
@@ -326,51 +338,64 @@ export async function waitForEditor(cdp, sessionId, adapter, {
         if (typeof val.bodyLength === "number") {
           lastBodyLength = val.bodyLength;
         }
-        if (val.found) {
-          return true;
-        }
-
         const titleMatches = challengePattern.test(val.title || "");
         const urlMatches = sorryUrlPattern.test(val.url || "");
-        const hasPassword = Boolean(val.hasPassword);
-
-        lastHasPassword = hasPassword;
-
-        const isPollChallenged = hasPassword || titleMatches || urlMatches;
-        if (isPollChallenged) {
-          consecutiveChallenged += 1;
-          if (consecutiveChallenged >= 2) {
-            // D7: park the challenged tab before reporting, so a retry
-            // opens a fresh tab instead of inheriting the interstitial.
-            const park = await parkChallengedTab(cdp, sessionId);
-            const err = new WfaError(
-              "HUMAN_VERIFICATION_REQUIRED",
-              `Human verification required for ${adapter.id} (title: "${lastTitle}")`,
-              { details: { title: lastTitle, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: park.parked } }
-            );
-            err.title = lastTitle;
-            throw err;
-          }
-        } else {
-          consecutiveChallenged = 0;
+        const restriction = classifyProviderRestriction({
+          title: val.title || "",
+          url: val.url || "",
+          // Do not classify arbitrary conversation history as a provider
+          // restriction. Only provider chrome (title/URL) and visible alert
+          // containers are eligible; HTTP limits are handled by the Network monitor.
+          text: val.alertText || "",
+          hasChallenge: titleMatches || urlMatches,
+        });
+        if (restriction) {
+          const restrictionError = new WfaError(
+            restriction.category === "human_verification" ? "HUMAN_VERIFICATION_REQUIRED" : "PROVIDER_RESTRICTION_DETECTED",
+            `Provider restriction detected for ${adapter.id}: ${restriction.category}`,
+            { details: {
+              provider: adapter.id,
+              providerRestriction: restriction,
+              title: val.title || "",
+              url: val.url || "",
+              message: String(val.bodyText || "").slice(0, 300),
+              bodyLength: Number.isFinite(val.bodyLength) ? val.bodyLength : 0,
+              challenge: titleMatches || urlMatches,
+              parked: false,
+            } },
+          );
+          restrictionError.title = val.title || "";
+          throw restrictionError;
         }
+        if (val.loggedOut === true) {
+          const loginError = new WfaError(
+            "LOGIN_REQUIRED",
+            `A signed-out ${adapter.id} page is open; sign in manually before submitting.`,
+            { details: { provider: adapter.id, title: val.title || "", url: val.url || "", loggedOut: true } },
+          );
+          loginError.title = val.title || "";
+          throw loginError;
+        }
+        if (val.found) return true;
+
       }
     } catch (err) {
-      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED") throw err;
+      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "LOGIN_REQUIRED" ||
+          err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "PROVIDER_RESTRICTION_DETECTED") throw err;
     }
     await sleep(pollIntervalMs);
   }
 
-  const isChallenge = Boolean(lastHasPassword || challengePattern.test(lastTitle) || sorryUrlPattern.test(lastUrl));
+  const isChallenge = Boolean(challengePattern.test(lastTitle) || sorryUrlPattern.test(lastUrl));
 
   if (isChallenge) {
-    // D7: park the challenged tab before reporting, so a retry opens a
-    // fresh tab instead of inheriting the interstitial.
-    const park = await parkChallengedTab(cdp, sessionId);
+    // Preserve the provider's challenge page for user inspection. The
+    // broker-wide stop latch prevents a retry from inheriting it.
     const err = new WfaError(
       "HUMAN_VERIFICATION_REQUIRED",
-      `Human verification required for ${adapter.id} (title: "${lastTitle}")`,
-      { details: { title: lastTitle, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: park.parked } }
+      `Provider restriction detected for ${adapter.id} (title: "${lastTitle}")`,
+      { details: { title: lastTitle, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked: false,
+        providerRestriction: { category: "human_verification", reason: "human_verification_required", signal: "challenge_state" } } }
     );
     err.title = lastTitle;
     throw err;
@@ -607,26 +632,16 @@ async function clearEditorBestEffort(cdp, sessionId, adapter, kind) {
 }
 
 export async function typePrompt(cdp, sessionId, adapter, text, {
-  // F10: humanized per-keystroke typing is OPT-IN (backlog: "optional")
-  // and SHORT inputs only — a long prompt at ~100 ms/char would take
-  // minutes. Enable per call (`humanizedTyping: true`) or for the whole
-  // process (`WFA_HUMANIZED_TYPING=1`); anything longer than
-  // `humanizedTypingMaxChars` silently uses the bulk path below.
-  // Default off: the bulk Input.insertText / native-setter paths are
-  // the proven ones (D3 input registration), and humanized typing is
-  // a stealth option, not the verified default.
-  humanizedTyping,
-  humanizedTypingMaxChars = 200,
   random = Math.random,
   sleep,
+  signal,
 } = {}) {
+  throwIfAborted(signal);
   if (typeof text !== "string" || text.length === 0) {
     const err = new WfaError("PROMPT_NOT_TYPED", "Prompt text is empty or invalid");
     throw err;
   }
-  const humanized = (humanizedTyping === true || process.env.WFA_HUMANIZED_TYPING === "1") &&
-    text.length <= humanizedTypingMaxChars;
-  const attemptOpts = { humanized, humanizedTypingMaxChars, random, sleep };
+  const attemptOpts = { random, sleep, signal };
   try {
     return await typePromptOnce(cdp, sessionId, adapter, text, attemptOpts);
   } catch (err) {
@@ -637,7 +652,7 @@ export async function typePrompt(cdp, sessionId, adapter, text, {
     // re-runs the focus step, which selects all editor contents first,
     // so partial text from the failed attempt is replaced, not appended.
     // A second failure rethrows unchanged.
-    if (err?.code === "PROMPT_NOT_TYPED") {
+    if (err?.code === "PROMPT_NOT_TYPED" && !signal?.aborted) {
       return await typePromptOnce(cdp, sessionId, adapter, text, attemptOpts);
     }
     throw err;
@@ -648,11 +663,11 @@ export async function typePrompt(cdp, sessionId, adapter, text, {
 // fallback), insert/setter, read-back. Split out of typePrompt so the
 // wrapper above can retry it once on PROMPT_NOT_TYPED.
 async function typePromptOnce(cdp, sessionId, adapter, text, {
-  humanized,
-  humanizedTypingMaxChars = 200,
   random = Math.random,
   sleep,
+  signal,
 } = {}) {
+  throwIfAborted(signal);
   const focusExpr = `(() => {
     const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
     if (!el) return { kind: "none" };
@@ -692,10 +707,12 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     return { kind, replacedChars, focused, rect };
   })()`;
 
+  throwIfAborted(signal);
   const focusRes = await cdp.send("Runtime.evaluate", {
     expression: focusExpr,
     returnByValue: true,
   }, sessionId);
+  throwIfAborted(signal);
 
   const val = focusRes?.result?.value;
   let kind = "none";
@@ -725,7 +742,9 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     const center = val.rect && Number.isFinite(val.rect.x) && Number.isFinite(val.rect.y) ? val.rect : null;
     if (center) {
       try {
+        throwIfAborted(signal);
         await dispatchTrustedClick(cdp, sessionId, center, { trajectory: "direct", random, ...(sleep ? { sleep } : {}) });
+        throwIfAborted(signal);
         const recheckRes = await cdp.send("Runtime.evaluate", {
           expression: `(() => {
             const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
@@ -734,6 +753,7 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
           })()`,
           returnByValue: true,
         }, sessionId);
+        throwIfAborted(signal);
         const recheck = recheckRes?.result?.value;
         if (recheck && typeof recheck === "object" && recheck.focused === true) {
           // Focus landed via the click — insert below proceeds.
@@ -745,15 +765,9 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
   }
 
   if (kind === "editable") {
-    // F10: humanized key events instead of one bulk insertText.
-    // The focus expression above already selected the old contents,
-    // so the first keystroke replaces them like real typing. The
-    // read-back comparison below is unchanged.
-    if (humanized) {
-      await typeHumanizedKeys(cdp, sessionId, text, { random, ...(sleep ? { sleep } : {}) });
-    } else {
-      await cdp.send("Input.insertText", { text }, sessionId);
-    }
+    throwIfAborted(signal);
+    await cdp.send("Input.insertText", { text }, sessionId);
+    throwIfAborted(signal);
 
     // Read back and compare normalized text
     const readBackExpr = `(() => {
@@ -766,53 +780,22 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
       expression: readBackExpr,
       returnByValue: true,
     }, sessionId);
+    throwIfAborted(signal);
 
     const observedText = readRes?.result?.value;
     if (!isPromptTextMatch(text, observedText)) {
       // R45/item 1 — clear the failed text so no residue pollutes the
       // next request; the clear is best-effort and never replaces this
       // error.
-      await clearEditorBestEffort(cdp, sessionId, adapter, "editable");
+      if (!signal?.aborted) await clearEditorBestEffort(cdp, sessionId, adapter, "editable");
       throw promptMismatchError(adapter, text, observedText);
     }
 
-    return { typedChars: text.length, replacedChars, humanized };
+    return { typedChars: text.length, replacedChars, humanized: false };
   }
 
   if (kind === "value") {
-    if (humanized) {
-      // F10: same key-event path for textarea/input editors. The
-      // focus expression only measured the old value, so select it
-      // first — the first keystroke then replaces it. Read-back
-      // compares the value the same normalized way as the editable
-      // branch, instead of the setter's exact-equality check.
-      const selectExpr = `(() => {
-        const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
-        if (!el) return false;
-        el.focus();
-        if (typeof el.setSelectionRange === "function") el.setSelectionRange(0, (el.value || "").length);
-        return true;
-      })()`;
-      await cdp.send("Runtime.evaluate", {
-        expression: selectExpr,
-        returnByValue: true,
-      }, sessionId);
-      await typeHumanizedKeys(cdp, sessionId, text, { random, ...(sleep ? { sleep } : {}) });
-      const valueReadBackExpr = `(() => {
-        const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
-        if (!el) return null;
-        return el.value || "";
-      })()`;
-      const valueReadRes = await cdp.send("Runtime.evaluate", {
-        expression: valueReadBackExpr,
-        returnByValue: true,
-      }, sessionId);
-      if (!isPromptTextMatch(text, valueReadRes?.result?.value)) {
-        await clearEditorBestEffort(cdp, sessionId, adapter, "value");
-        throw promptMismatchError(adapter, text, valueReadRes?.result?.value);
-      }
-      return { typedChars: text.length, replacedChars, humanized };
-    }
+    throwIfAborted(signal);
     const valueExpr = `(() => {
       const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
       if (!el) return false;
@@ -827,6 +810,7 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
       expression: valueExpr,
       returnByValue: true,
     }, sessionId);
+    throwIfAborted(signal);
 
     if (!valRes?.result?.value) {
       // R45/item 1 — the setter reported failure; read back whatever
@@ -841,12 +825,12 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
         }, sessionId);
         if (typeof stuckRes?.result?.value === "string") stuckValue = stuckRes.result.value;
       } catch {}
-      await clearEditorBestEffort(cdp, sessionId, adapter, "value");
+      if (!signal?.aborted) await clearEditorBestEffort(cdp, sessionId, adapter, "value");
       if (stuckValue !== null) throw promptMismatchError(adapter, text, stuckValue);
       throw new WfaError("PROMPT_NOT_TYPED", `Failed to set value on editor for ${adapter.id}`);
     }
 
-    return { typedChars: text.length, replacedChars, humanized };
+    return { typedChars: text.length, replacedChars, humanized: false };
   }
 
   throw new WfaError("PROMPT_NOT_TYPED", `Unknown editor kind "${kind}" for ${adapter.id}`);
@@ -2252,20 +2236,19 @@ export async function submitTurn(cdp, sessionId, adapter, {
   // F13: source of randomness for the trusted-click target point.
   // Injectable so tests can seed it (humanize.createSeededRandom).
   random = Math.random,
-  // F10 remains deferred/opt-in: the verified F13 default is a direct
-  // trusted move to a randomized point inside the button rectangle.
-  // Curved movement can be explicitly enabled for experiments only.
-  mouseTrajectory = process.env.WFA_MOUSE_TRAJECTORY === "bezier" ? "bezier" : "direct",
   // R14 item 5: per-provider density limiter (requirements §三.5).
   // Injectable so tests can use a low threshold + fake clock.
   densityLimiter = sharedDensityLimiter,
+  signal,
 } = {}) {
+  throwIfAborted(signal);
   // R14 item 5: gate the submit on the per-provider density limiter
   // before any page interaction. A submit is the operation that must
   // never fire as a high-density pulse; the limiter only delays when
   // the provider's short-window op count is over the cap, never drops
   // the submit and never throws.
   const density = await densityLimiter.acquire(adapter?.id ?? "unknown");
+  throwIfAborted(signal);
   // Post-submit ACK, via the adapter's page-state read when it has one.
   // Adapters without buildReadStateJs (e.g. test legacy adapters) cannot
   // be verified: submitTurn keeps the old return-on-dispatch behaviour
@@ -2274,9 +2257,27 @@ export async function submitTurn(cdp, sessionId, adapter, {
   const canVerifyAck = typeof adapter?.buildReadStateJs === "function";
   const readAckState = async () => {
     if (!canVerifyAck) return null;
+    throwIfAborted(signal);
     try {
-      return await readTurnState(cdp, sessionId, adapter);
-    } catch {
+      const state = await readTurnState(cdp, sessionId, adapter);
+      throwIfAborted(signal);
+      if (state?.providerRestriction) {
+        const code = state.providerRestriction.category === "human_verification"
+          ? "HUMAN_VERIFICATION_REQUIRED"
+          : "PROVIDER_RESTRICTION_DETECTED";
+        throw new WfaError(code, `Provider restriction detected for ${adapter.id}: ${state.providerRestriction.category}`, {
+          details: {
+            provider: adapter.id,
+            providerRestriction: state.providerRestriction,
+            title: state.title || "",
+            url: state.url || "",
+            message: state.pageError?.message || "",
+          },
+        });
+      }
+      return state;
+    } catch (error) {
+      if (["CANCELLED", "HUMAN_VERIFICATION_REQUIRED", "PROVIDER_RESTRICTION_DETECTED"].includes(error?.code)) throw error;
       return null;
     }
   };
@@ -2338,14 +2339,18 @@ export async function submitTurn(cdp, sessionId, adapter, {
   const waitForAck = async (baselineUserTurns) => {
     const deadline = now() + submitAckTimeoutMs;
     while (now() < deadline) {
+      throwIfAborted(signal);
       const state = await readAckState();
+      throwIfAborted(signal);
       pushAckSample(state);
       if (isAcked(state, baselineUserTurns)) return true;
       await sleep(submitAckPollIntervalMs);
+      throwIfAborted(signal);
     }
     return false;
   };
   const dispatchEnter = async () => {
+    throwIfAborted(signal);
     await cdp.send("Input.dispatchKeyEvent", {
       type: "keyDown",
       windowsVirtualKeyCode: 13,
@@ -2366,6 +2371,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
     let lastProbe = null;
 
     while (now() - startTime < sendButtonTimeoutMs) {
+      throwIfAborted(signal);
       const probeExpr = `(() => {
         const all = [...document.querySelectorAll(${JSON.stringify(adapter.sendSelector)})];
         const isVisible = (el) => {
@@ -2397,6 +2403,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
         returnByValue: true,
       }).catch(() => null);
 
+      throwIfAborted(signal);
       const val = probeRes?.result?.value;
       lastProbe = val;
 
@@ -2404,6 +2411,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
         // Baseline for the post-click ACK: read before the click so a
         // pre-existing user turn cannot be mistaken for this send.
         const baseline = await readAckState();
+        throwIfAborted(signal);
         const baselineUserTurns = baseline?.userTurns ?? 0;
         // F13: deliver the click as trusted CDP mouse events at a
         // randomized point inside the button rect, instead of a
@@ -2477,24 +2485,26 @@ export async function submitTurn(cdp, sessionId, adapter, {
         let clickMechanism = "trusted";
         let trustedAttempted = false;
         try {
+          throwIfAborted(signal);
           const rectRes = await evaluatePage(cdp, sessionId, {
             expression: rectExpr,
             returnByValue: true,
           });
+          throwIfAborted(signal);
           const rectVal = rectRes && !rectRes.exceptionDetails ? rectRes.result?.value : null;
           if (rectVal && Number.isInteger(rectVal.enabledCount)) {
             if (rectVal.enabledCount === 1) {
               const point = randomPointInRect(rectVal.rect, random);
               if (point) {
                 trustedAttempted = true;
-                // F10: approach along a curved Bezier path (Fitts' law
-                // duration) instead of jumping straight to the point.
+                throwIfAborted(signal);
                 await dispatchTrustedClick(cdp, sessionId, point, {
-                  from: mouseTrajectory === "bezier" ? randomApproachStart(point, random) : null,
-                  trajectory: mouseTrajectory,
+                  from: null,
+                  trajectory: "direct",
                   random,
                   sleep,
                 });
+                throwIfAborted(signal);
                 clickRes = { result: { value: { clicked: true } } };
               }
               // Degenerate rect (no point): fall through to the JS
@@ -2516,10 +2526,12 @@ export async function submitTurn(cdp, sessionId, adapter, {
         if (!clickRes) {
           clickMechanism = "js-fallback";
           try {
+            throwIfAborted(signal);
             clickRes = await evaluatePage(cdp, sessionId, {
               expression: clickExpr,
               returnByValue: true,
             });
+            throwIfAborted(signal);
           } catch (cause) {
             const err = new WfaError("SEND_UNCONFIRMED", "CDP click outcome unknown; automatic retry forbidden");
             err.cause = cause;
@@ -2566,6 +2578,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // confirmation; until those land, Enter on an unknown
           // landing cannot duplicate the prompt.
           const recheckState = await readAckState();
+          throwIfAborted(signal);
           pushAckSample(recheckState);
           if (recheckState != null && isAcked(recheckState, baselineUserTurns)) {
             // The click landed; the ACK poll just missed it. Return
@@ -2587,6 +2600,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
           // those paths throw SEND_UNCONFIRMED below with no Enter,
           // per the T4 invariant.
           await dispatchEnter();
+          throwIfAborted(signal);
           if (await waitForAck(baselineUserTurns)) {
             return { submittedAt: now(), method: "enter-fallback", ackSamples, clickMechanism };
           }
@@ -2622,6 +2636,7 @@ export async function submitTurn(cdp, sessionId, adapter, {
       }
 
       await sleep(pollIntervalMs);
+      throwIfAborted(signal);
     }
 
     if (!lastProbe?.exists || !lastProbe.visible) {
@@ -2636,9 +2651,12 @@ export async function submitTurn(cdp, sessionId, adapter, {
   // Fallback path ONLY for adapters lacking sendSelector. Same ACK
   // verification as the click path when the adapter can report page
   // state; adapters that cannot are unchanged (return on dispatch).
+  throwIfAborted(signal);
   const enterBaseline = await readAckState();
+  throwIfAborted(signal);
   const enterBaselineUserTurns = enterBaseline?.userTurns ?? 0;
   await dispatchEnter();
+  throwIfAborted(signal);
 
   if (canVerifyAck && enterBaseline != null) {
     if (await waitForAck(enterBaselineUserTurns)) {
@@ -2681,7 +2699,9 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId, activat
       stopVisible: false,
       editorEmpty: false,
       title: "",
+      url: null,
       hasChallenge: false,
+      hasPassword: false,
       loggedOut: false,
       hasProseMirror: false,
       hasMobileComposer: false,
@@ -2702,7 +2722,7 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId, activat
     let pageError = null;
     if (parsed.pageError && typeof parsed.pageError === "object") {
       pageError = {
-        reason: parsed.pageError.reason === "provider_rate_limited" || parsed.pageError.reason === "conversation_invalidated"
+        reason: ["provider_rate_limited", "provider_restriction_detected", "account_restricted", "conversation_invalidated"].includes(parsed.pageError.reason)
           ? parsed.pageError.reason
           : "provider_error",
         message: typeof parsed.pageError.message === "string" ? parsed.pageError.message : "",
@@ -2724,7 +2744,9 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId, activat
       stopVisible: Boolean(parsed.stopVisible),
       editorEmpty: parsed.editorEmpty !== null && parsed.editorEmpty !== undefined ? Boolean(parsed.editorEmpty) : null,
       title: typeof parsed.title === "string" ? parsed.title : "",
+      url: typeof parsed.url === "string" && parsed.url ? parsed.url : null,
       hasChallenge: Boolean(parsed.hasChallenge),
+      hasPassword: Boolean(parsed.hasPassword),
       loggedOut: Boolean(parsed.loggedOut),
       hasProseMirror: Boolean(parsed.hasProseMirror),
       hasMobileComposer: Boolean(parsed.hasMobileComposer),
@@ -2740,16 +2762,17 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId, activat
       readOk: true,
       parked: false,
     };
+    state.providerRestriction = classifyProviderRestriction({
+      reason: pageError?.reason,
+      title: state.title,
+      url: typeof parsed.url === "string" ? parsed.url : "",
+      text: pageError?.message || "",
+      hasChallenge: isChallengedState(state, adapter),
+    });
 
-    // D7: a challenged tab is parked on about:blank immediately, while the
-    // state returned here is still the challenged one — so callers report
-    // human_verification_required and a retry opens a fresh tab instead
-    // of inheriting the interstitial. Detection is the adapter's own
-    // (isChallengedState), not a second detector.
-    if (isChallengedState(state, adapter)) {
-      const park = await parkChallengedTab(cdp, sessionId);
-      state.parked = park.parked;
-    }
+    // Do not navigate away from a provider restriction/challenge page.
+    // It is evidence for the user; the broker-wide stop latch prevents
+    // automatic retries and halts all other provider work.
     return state;
   } catch {
     return {
@@ -2762,6 +2785,7 @@ export async function readTurnState(cdp, sessionId, adapter, { targetId, activat
       stopVisible: false,
       editorEmpty: null,
       title: "",
+      url: null,
       hasChallenge: false,
       loggedOut: false,
       hasProseMirror: false,
@@ -2805,6 +2829,7 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
   // D5 fix: extra sink for stall decisions, in addition to the pause
   // tracker. Best-effort; a throwing sink must never break the wait.
   onStallDecision = null,
+  onState = null,
 
 } = {}) {
   const startTime = now();
@@ -2873,6 +2898,7 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
 
     const state = await readTurnState(cdp, sessionId, adapter);
     lastState = state;
+    try { onState?.(state); } catch {}
 
     // D5: one pause-tracker sample per poll (pending count, answer
     // length, answer turns). Best-effort: never breaks the wait.
@@ -2907,33 +2933,25 @@ export async function waitForCompletion(cdp, sessionId, adapter, {
       stopVisibleSince = null;
     }
 
-    const challenged = isChallengedState(state, adapter);
+    const providerRestriction = state.providerRestriction || classifyProviderRestriction({
+      reason: state.pageError?.reason,
+      title: state.title,
+      hasChallenge: isChallengedState(state, adapter),
+      text: state.pageError?.message,
+    });
 
-    if (challenged) {
-      // D7: readTurnState already parks a challenged tab; retry the park
-      // once here only if that park did not succeed, so the challenged
-      // page is not left in place for a retry to inherit.
-      const parked = state.parked === true
-        ? true
-        : (await parkChallengedTab(cdp, sessionId)).parked;
+    if (providerRestriction) {
       return {
         status: "needs_human",
-        reason: "human_verification_required",
+        reason: providerRestriction.reason,
         text: belongs ? (state.answerText || "") : "",
         elapsedMs: now() - startTime,
-        parked,
-        evidence: { ...buildEvidence(state, now() - lastProgressAt), parked },
-      };
-    }
-
-    // Tier 1 (pre-ACK): only fatal rate-limit fast-fails, to avoid 30s send_unconfirmed dead-wait
-    if (state.pageError?.reason === "provider_rate_limited" && !belongs) {
-      return {
-        status: "needs_human",
-        reason: "provider_rate_limited",
-        text: belongs ? (state.answerText || "") : "",
-        elapsedMs: now() - startTime,
-        evidence: buildEvidence(state, now() - lastProgressAt),
+        evidence: {
+          ...buildEvidence(state, now() - lastProgressAt),
+          providerRestriction,
+          providerTitle: state.title || "",
+          providerUrl: state.url || "",
+        },
       };
     }
 
@@ -3189,7 +3207,9 @@ export function classifyRunError(error) {
   }
 
   if (
+    code === "LOGIN_REQUIRED" ||
     code === "HUMAN_VERIFICATION_REQUIRED" ||
+    code === "PROVIDER_RESTRICTION_DETECTED" ||
     code === "SEND_BUTTON_MISSING" ||
     code === "SEND_BUTTON_DISABLED" ||
     code === "SEND_BUTTON_AMBIGUOUS" ||

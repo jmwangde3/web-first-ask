@@ -31,7 +31,15 @@ wfa cdp login --provider gemini
 wfa cdp login --provider claude
 ```
 
-The native browser profile is stored under `WFA_HOME` (or the platform default WFA data directory) and persists between runs. `wfa login` is a legacy ask-bridge command; it is not needed for the native path.
+The native browser profile is stored under `WFA_HOME` (or the platform default WFA data directory) and persists between runs. `wfa login` is a legacy ask-bridge command; it is not needed for the native path. The currently recorded Gemini account-level restriction keeps Gemini quarantined: do not run the Gemini login example or any Gemini probe until the restriction has been independently reviewed and the quarantine explicitly released.
+
+## Open the managed Chrome for manual inspection
+
+Use `wfa cdp open` (or the desktop `fresh_WFA-CDP-Chrome.cmd`) to restore the WFA-managed Chrome window without navigating to a provider, changing the current tab, activating a tab, or closing Chrome. It starts/attaches to the persistent broker, preserves existing tabs, and keeps the same WFA profile and CDP process available for later WFA commands. It restores a minimized/off-screen window but does not force the OS foreground; if another application remains in front, select Chrome from the taskbar. If a manually started CDP Chrome already uses the exact WFA profile, WFA adopts it only after verifying the profile owner PID, `DevToolsActivePort`, CDP endpoint, and listening PID. An unverified/ambiguous browser is left untouched and reported; WFA will not kill it or start a competing Chrome on the same profile.
+
+Keep the Chrome process open while you want WFA to reuse that exact process. If you close all Chrome windows, a later WFA command may relaunch Chrome with the same persistent profile; that is profile reuse, not reuse of the closed process.
+
+All WFA commands that should share this browser must use the same `WFA_HOME`. The desktop CMD sets it only for its own process tree; a separate PowerShell, Codex or WorkBuddy process will not inherit that temporary setting unless its environment is configured too. On Windows, configure the same `WFA_HOME` in the user environment (then restart shells/agents), or invoke commands from a shell that already has it set.
 
 ## Common commands
 
@@ -133,7 +141,7 @@ The resolution of the concurrency wording conflict is explicit: `docs/requiremen
 
 Bulk cleanup uses one provider tab and navigates it between eligible WFA-created conversations instead of opening one tab per item. It applies randomized short pauses between actions/deletions and a longer pause between batches. `--dry-run` does not open a browser. `--keep-unfinished` protects conversations with queued, running, `needs_human` or `takeover` turns.
 
-Provider interaction uses randomized action delays, a per-provider new-session stagger, a density limiter, randomized click points inside verified button bounds, and trusted CDP mouse events. F10-style humanized keystroke timing and curved mouse trajectories remain opt-in/deferred; direct trusted clicks are the default.
+Provider interaction keeps scheduler pacing and a shared per-provider submission gate for local workload management. Every send, including a continuation in an existing conversation, passes through that gate; only submission is serialized, so up to four generations per provider can still run concurrently. These controls are not human imitation and do not evade provider enforcement. Sends use direct CDP input; humanized keystroke timing and curved cursor trajectories are disabled. Chrome automation indicators and normal background throttling are left intact. Background mode is best-effort; choose visible mode when the provider requires an active visible session.
 
 ## Diagnostics
 
@@ -147,6 +155,18 @@ wfa debug repro --task-id <turn-id> --step "Describe the exact reproduction step
 Disable automatic logging for a command with `--no-debug-log`, or set `WFA_DEBUG_LOG=0`. Do not put prompts, responses, secrets or attachment contents in reproduction notes.
 
 `wfa doctor` checks the Node/Chrome environment and reports a missing legacy ask-bridge binary as a warning; that binary is not required by the native CDP path.
+
+## Provider risk-control stop
+
+WFA fails closed if any provider reports an account/service restriction, usage or request-rate limit (including a first-party HTTP 429 observed through CDP Network events), Cloudflare/CAPTCHA/human verification, unusual traffic/suspicious activity, identity/security/2FA challenge, or access denial. DOM/page signals remain a second detection path. The broker stops all active provider generations, prevents queued/new turns, preserves the provider page and evidence, and persists the stop across restarts. While stopped, automated provider-page login/read/cleanup are blocked too; completed local result artifacts remain readable. A 401 or 403 alone is not treated as an account restriction. It never retries or switches accounts/proxies automatically.
+
+Inspect the event with `wfa broker status`. After you have reviewed and resolved the provider-side issue, explicitly run `wfa broker acknowledge-restriction` to clear the stop latch. Previously halted turns are not replayed. Ordinary model content refusals and a routine signed-out session are not classified as account-risk stops.
+
+### Gemini account-level quarantine
+
+An account-level Gemini restriction also creates a separate persistent Gemini quarantine. For an already-known incident, seed that local state without contacting Gemini by running `wfa broker quarantine-gemini`. Acknowledging the global provider stop does **not** release Gemini: ChatGPT and Claude may resume, while Gemini remains blocked before any browser/CDP interaction. Only after independently confirming that the Gemini account is ready should the user explicitly run `wfa broker release-gemini-quarantine`. The release command requires the global stop to have been acknowledged first. Default bulk cleanup excludes quarantined Gemini while allowing ChatGPT/Claude cleanup. Do not probe Gemini while quarantined.
+
+The Gemini restriction incident report records a Google account-level `/restrictions/280` page. The exact enforcement trigger is not known; observed automation switches and high-density usage are correlations, not proof of a single cause.
 
 ## Development and verification
 

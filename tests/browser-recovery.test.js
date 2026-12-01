@@ -37,6 +37,9 @@ const cases = [
   ["corrupt lock", { status: "corrupt", lock: null }, {}, true, "RECOVERY_REQUIRED", "lock_corrupt"],
   ["no lock and free", { status: "missing", lock: null }, {}, false, "SAFE_START", "no_lock_profile_free"],
   ["no lock and held", { status: "missing", lock: null }, { probeProfileLock: () => "held" }, false, "RECOVERY_REQUIRED", "no_lock_profile_held"],
+  ["manual CDP Chrome without WFA lock is safely adopted", { status: "missing", lock: null }, { probeProfileLock: () => "held", findProfileOwner: () => processInfo }, true, "ADOPT", "unlocked_profile_owner_verified"],
+  ["manual Chrome without CDP listener is not adopted", { status: "missing", lock: null }, { probeProfileLock: () => "held", findProfileOwner: () => processInfo, readDevToolsActivePort: () => null }, true, "RECOVERY_REQUIRED", "no_lock_profile_cdp_unverified"],
+  ["manual CDP port owned by another process is not adopted", { status: "missing", lock: null }, { probeProfileLock: () => "held", findProfileOwner: () => processInfo, getListeningPid: () => 9999 }, true, "RECOVERY_REQUIRED", "port_owner_mismatch"],
   ["launching abandoned", { status: "ok", lock: launching }, {}, true, "SAFE_START", "launch_abandoned_profile_free"],
   ["launching verified", { status: "ok", lock: launching }, { findProfileOwner: () => processInfo }, true, "ADOPT", "launch_phase_verified"],
   ["launching owner too old", { status: "ok", lock: launching }, { findProfileOwner: () => ({ ...processInfo, creationDate: "2026-11-22T23:59:55.000Z" }) }, true, "RECOVERY_REQUIRED", "launch_phase_unverified"],
@@ -51,7 +54,7 @@ const cases = [
   ["port owner differs", { status: "ok", lock: ready }, { getListeningPid: () => 9999 }, false, "RECOVERY_REQUIRED", "port_owner_mismatch"],
   ["verified ready", { status: "ok", lock: ready }, {}, true, "ADOPT", "verified"],
   ["lock missing phase is corrupt", { status: "ok", lock: (({ phase, ...withoutPhase }) => withoutPhase)(ready) }, {}, true, "RECOVERY_REQUIRED", "lock_corrupt"],
-  ["unknown profile lock and no owner", { status: "missing", lock: null }, { probeProfileLock: () => "unknown" }, false, "SAFE_START", "no_lock_profile_free"],
+  ["unknown profile lock and no owner fails closed", { status: "missing", lock: null }, { probeProfileLock: () => "unknown" }, false, "RECOVERY_REQUIRED", "no_lock_profile_held"],
   ["ambiguous launching owner uses earliest", { status: "ok", lock: launching }, { findProfileOwner: () => ({ ...processInfo, ambiguous: true }) }, false, "ADOPT", "launch_phase_verified"],
 ];
 
@@ -145,6 +148,26 @@ function injectedRecovery(lock, extra = {}) {
   };
   return { probes, calls, writes, events };
 }
+
+test("ADOPT manually opened CDP Chrome with missing WFA lock and never launches a second browser", async () => {
+  const ctx = injectedRecovery({ status: "missing", lock: null }, {
+    probeProfileLock: async () => { ctx.calls.profileChecks += 1; return "held"; },
+    findProfileOwner: () => ({ ...processInfo, ambiguous: false }),
+    queryProcess: () => processInfo,
+    getListeningPid: () => processInfo.pid,
+  });
+  const output = await recoverBrowser({ home: "/tmp/wfa-fake", probes: ctx.probes });
+  assert.equal(output.action, "ADOPT");
+  assert.equal(output.reason, "unlocked_profile_owner_verified");
+  assert.equal(output.chrome.pid, processInfo.pid);
+  assert.equal(output.chrome.port, active.port);
+  assert.equal(ctx.calls.launches, 0);
+  assert.equal(ctx.calls.kills, 0);
+  assert.equal(ctx.writes.length, 1);
+  assert.equal(ctx.writes[0].phase, "ready");
+  assert.equal(ctx.writes[0].chromePid, processInfo.pid);
+  assert.equal(ctx.writes[0].chromePath, processInfo.executablePath);
+});
 
 test("SAFE_START writes launching before spawn then ready", async () => {
   const ctx = injectedRecovery({ status: "missing", lock: null });

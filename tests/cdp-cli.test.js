@@ -7,6 +7,7 @@ import { runCdpTurn } from "../src/engines/cdp-engine.js";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
 import { main } from "../src/cli.js";
 import { WfaError } from "../src/errors.js";
+import { writeProviderStop } from "../src/broker/provider-stop-store.js";
 
 function createMockStream() {
   let content = "";
@@ -678,6 +679,42 @@ test("cli.js dispatch: main(['cdp', '--help']) delegates to cdp-cli and returns 
   }
 });
 
+test("global provider stop blocks automated login and cleanup before browser recovery", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-provider-page-stop-"));
+  try {
+    await writeProviderStop(home, {
+      provider: "chatgpt", triggerTurnId: "risk-turn", reason: "provider_rate_limited",
+      category: "rate_limit", signal: "network_http_429", httpStatus: 429,
+      detectedAt: new Date().toISOString(),
+    });
+    let recoverCalls = 0;
+    const login = await runCdpCommand(["login", "--provider", "chatgpt"], {
+      home, stdout: createMockStream(), stderr: createMockStream(),
+      recoverBrowser: async () => { recoverCalls += 1; throw new Error("must not recover"); },
+    });
+    assert.equal(login.code, 1);
+    assert.equal(login.error?.code, "PROVIDER_RESTRICTION_HALT");
+
+    const cleanup = await runCdpCommand(["cleanup", "--json"], {
+      home, stdout: createMockStream(), stderr: createMockStream(),
+      runCdpCleanup: async () => { throw new Error("must not cleanup"); },
+    });
+    assert.equal(cleanup.code, 1);
+    assert.equal(cleanup.error?.code, "PROVIDER_RESTRICTION_HALT");
+    assert.equal(recoverCalls, 0, "no browser recovery occurs while the global latch is active");
+
+    let dryRunCalled = false;
+    const dryRun = await runCdpCommand(["cleanup", "--dry-run", "--json"], {
+      home, stdout: createMockStream(), stderr: createMockStream(),
+      runCdpCleanup: async () => { dryRunCalled = true; return { dryRun: true, wouldDelete: [] }; },
+    });
+    assert.equal(dryRun.code, 0, "local-only cleanup dry-run remains available during the stop");
+    assert.equal(dryRunCalled, true);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("wfa cdp login: success path returns marker on 2nd poll and never kills Chrome", async () => {
   const stdout = createMockStream();
   const stderr = createMockStream();
@@ -1142,21 +1179,19 @@ test("launch.js: the argument list contains the shared switches for all browser 
     // D10: --restore-last-session was removed 2026-11-26; login does not depend on it
     // and restoring every historical tab on launch can trigger Google /sorry.
     assert.ok(!args.includes("--restore-last-session"), `args for ${mode} must not include --restore-last-session`);
-    // R14 item 1 (2026-11-27, round 14): the --disable-background-* /
-    // --disable-renderer-backgrounding switches are RESTORED — F13
-    // removed them as non-default automation markers, but the round-13
-    // live verification (REPORT-a48b0b53.md) showed background tabs get
-    // throttled without them and the submit never executes, so the
-    // default background mode becomes intermittently unusable. They are
-    // necessary for background mode, not optional.
+    // The provider-risk remediation keeps Chrome's normal automation
+    // indicators and background scheduling; no stealth or anti-throttling
+    // switches are added to the browser command line.
     for (const flag of [
       "--disable-background-networking",
       "--disable-background-timer-throttling",
       "--disable-backgrounding-occluded-windows",
       "--disable-renderer-backgrounding",
+      "--disable-blink-features=AutomationControlled",
     ]) {
-      assert.ok(args.includes(flag), `args for ${mode} must include ${flag}`);
+      assert.ok(!args.includes(flag), `args for ${mode} must not include ${flag}`);
     }
+    assert.ok(args.includes("--remote-debugging-port=0"), `args for ${mode} must retain CDP`);
     assert.ok(args.includes("--disable-session-crashed-bubble"), `args for ${mode} must include --disable-session-crashed-bubble`);
     assert.ok(args.includes("--hide-crash-restore-bubble"), `args for ${mode} must include --hide-crash-restore-bubble`);
     assert.equal(args.includes("--start-minimized"), mode === "background", `${mode} must only minimize background Chrome`);

@@ -306,7 +306,7 @@ test("typePrompt: supports textarea via native setter (kind === value)", async (
   assert.match(evaluations[1], /HTMLTextAreaElement/);
 });
 
-test("waitForEditor: fast fails on challenge within 2 consecutive polls (< 10 calls)", async () => {
+test("waitForEditor: stops on the first explicit provider challenge signal", async () => {
   let evalCalls = 0;
   const mockCdp = {
     send: async (method) => {
@@ -350,11 +350,10 @@ test("waitForEditor: fast fails on challenge within 2 consecutive polls (< 10 ca
     }
   );
 
-  assert.ok(evalCalls < 10, `Expected fewer than 10 calls, got ${evalCalls}`);
-  assert.equal(evalCalls, 2, "Should fast-fail on the 2nd consecutive challenged poll");
+  assert.equal(evalCalls, 1, "An explicit provider challenge is a first-signal global stop");
 });
 
-test("waitForEditor: fast fails on challenge with non-empty body (bodyLength: 42) after exactly 2 polls", async () => {
+test("waitForEditor: stops on first challenge even when the body is non-empty", async () => {
   let evalCalls = 0;
   const mockCdp = {
     send: async (method) => {
@@ -399,7 +398,7 @@ test("waitForEditor: fast fails on challenge with non-empty body (bodyLength: 42
     }
   );
 
-  assert.equal(evalCalls, 2, "Must throw after exactly 2 polls");
+  assert.equal(evalCalls, 1, "Must stop at the first explicit challenge signal");
 });
 
 test("runCdpTurn: returns needs_human / login_required and skips typing when loggedOut is true", async () => {

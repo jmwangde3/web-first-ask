@@ -12,7 +12,8 @@ import { runCdpTurn } from "../src/engines/cdp-engine.js";
 import { launchChrome, buildChromeArgs } from "../src/browser/launch.js";
 import { startBroker } from "../src/broker/server.js";
 import { discoverBroker, createTurn, getTurn } from "../src/broker/client.js";
-import { readResult } from "../src/broker/result-store.js";
+import { readResult, recordResult } from "../src/broker/result-store.js";
+import { writeProviderStop } from "../src/broker/provider-stop-store.js";
 import { createCdpRunner } from "../src/broker/runner.js";
 
 function stream() {
@@ -386,6 +387,36 @@ test("readConversation returns a completed persisted result without starting or 
   assert.equal(result.source, "result-store");
   assert.equal(recoveryCalls, 0);
   assert.equal(connectCalls, 0);
+});
+
+test("readConversation: local completed results remain readable during a global stop, but provider-page reads are blocked", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-read-provider-stop-"));
+  try {
+    await writeProviderStop(home, {
+      provider: "chatgpt", triggerTurnId: "risk-turn", reason: "provider_rate_limited",
+      category: "rate_limit", signal: "network_http_429", httpStatus: 429,
+      detectedAt: new Date().toISOString(),
+    });
+    await recordResult(home, {
+      id: "completed-local", provider: "chatgpt", state: "completed", text: "cached local answer",
+    });
+    const local = await readConversation({ home, taskId: "completed-local" });
+    assert.equal(local.source, "result-store");
+    assert.equal(local.text, "cached local answer");
+
+    let recoverCalls = 0;
+    await assert.rejects(
+      readConversation({
+        home,
+        url: "https://chatgpt.com/c/thread-1",
+        deps: { recoverBrowser: async () => { recoverCalls += 1; throw new Error("must not recover"); } },
+      }),
+      (error) => error.code === "PROVIDER_RESTRICTION_HALT",
+    );
+    assert.equal(recoverCalls, 0);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("readConversation resolves task metadata from broker and reads the matching target", async () => {

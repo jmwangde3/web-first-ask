@@ -3,10 +3,17 @@
 ## 1.2.0 - Unreleased
 
 This patch completes the native CDP path against `docs/requirements.md` and the
-D1–D16 / F1–F13 backlog, while keeping live-browser-only claims explicitly
+D1–D21 / F1–F13 backlog, while keeping live-browser-only claims explicitly
 unverified when this environment cannot perform them.
 
 ### Patch notes
+
+- Repaired the provider-stop publication race: the in-memory pending latch blocks new work immediately, while `/status` exposes the durable `providerStop` only after its stop record has been committed. A failed write remains fail-closed and is reported explicitly.
+- Narrowed DOM text classification to visible provider alert containers, title and URL; old conversation history containing words such as “rate limit” or “CAPTCHA” no longer triggers a false global stop.
+- Made `quarantine-gemini` and `release-gemini-quarantine` local-state operations when no broker is running; they no longer start Chrome as a side effect.
+- Added `wfa cdp open` and a broker-owned window-restore path. It preserves existing tabs and current URLs, restores only minimized/off-screen windows, does not activate or navigate tabs, and leaves Chrome/Broker available for later WFA reuse.
+- Added verified adoption for a manually started CDP Chrome when `browser.lock` is missing. Adoption requires the exact WFA profile owner, live process identity, active-port file, successful CDP probe and matching listening PID; unknown/ambiguous ownership fails closed without killing or starting another browser.
+- Updated the desktop CMD to call `wfa cdp open` instead of constructing Chrome arguments, waiting a fixed three seconds, and opening a provider login flow.
 
 - **Concurrency decision:** `docs/requirements.md` §II.2 prevails over the
   conflicting older one-per-provider wording in `AGENTS.md`. The broker
@@ -20,8 +27,22 @@ unverified when this environment cannot perform them.
   fan-out, verified `FILE:` extraction, provider downloads, optional Claude
   adapter registration, repository-bundle fallback, cleanup, pacing, bilingual
   selectors, diagnostics and the reduced agent Skill.
-- Added challenge parking, target activation before reads, opt-in off-origin
-  recovery, multiline composer read-back normalization, a doctor downgrade for
+- Replaced challenge parking with a fail-closed global provider stop that
+  preserves the provider page, persists across broker restarts, aborts running
+  work, rejects queued/new work, and requires explicit acknowledgement.
+- Added passive first-party CDP Network monitoring for HTTP 429, alongside
+  typed DOM/page restriction classification and false-positive guards for
+  ordinary login expiry, content refusals and Workspace consent.
+- Added a separate persistent Gemini account-level quarantine, including an
+  explicit local `quarantine-gemini` command for seeding the already-known
+  incident without contacting Gemini; global-stop acknowledgement does not
+  release Gemini. Other providers may resume while Gemini remains blocked.
+- Removed automation-concealment and background anti-throttling launch flags,
+  disabled humanized typing/curved cursor paths, and retained direct CDP input.
+- Applied the per-provider submit gate to restored conversations as well as
+  new conversations without changing generation concurrency limits.
+- Retained target activation before reads, opt-in off-origin recovery,
+  multiline composer read-back normalization, the doctor downgrade for
   missing legacy ask-bridge, and bounded sidebar scrolling for cleanup.
 - D5 now treats the 420-second boundary as a liveness classification point:
   responsive pages with a positive pending count continue under a bounded wait
@@ -34,8 +55,9 @@ unverified when this environment cannot perform them.
   answers remain separate result artifacts.
 - Bulk cleanup reuses one provider tab, limits deletion to WFA-created
   conversations, and applies randomized per-action and inter-batch pauses.
-- F10 keystroke timing and curved mouse trajectories remain deferred/opt-in;
-  the default interaction path uses randomized trusted CDP clicks.
+- Humanized keystroke timing and curved mouse trajectories are rejected; the
+  production path uses direct trusted CDP input. Per-provider pacing is a local
+  workload gate, not a claim of human behavior or a way to bypass enforcement.
 
 ### Verification limits
 

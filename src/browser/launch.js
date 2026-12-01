@@ -57,6 +57,9 @@ export async function cdpProbe(port, { timeoutMs = 1500, attempts = 3 } = {}) {
 export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
   const args = [
     `--user-data-dir=${userDataDir}`,
+    // WFA needs CDP for its current browser driver. This is an explicit
+    // automation/debugging session, not a stealth mode: do not spoof
+    // navigator.webdriver or browser fingerprints to conceal it.
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
@@ -68,31 +71,10 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     // logged in — `oai-asli` is not the login carrier. Restoring every historical tab
     // on launch (one launch restored 19 tabs, 9 Gemini) can trigger Google `/sorry`.
     "--no-default-browser-check",
-    // R14 item 1 (2026-11-27, round 14, P1): the four anti-throttling
-    // switches below are REQUIRED, not optional. Round-13 live verification
-    // showed that background tabs were throttled and submits did not execute
-    // within 60 s. Background reads now avoid Target.activateTarget; these
-    // switches remain necessary to keep submit and generation work live in
-    // the minimized, off-screen window. Do not remove them without live
-    // evidence that background submits still execute.
-    // Each switch covers a distinct throttling vector, so all four stay:
-    // - --disable-renderer-backgrounding: the background tab's renderer
-    //   process is not deprioritised/suspended, so its JS keeps running.
-    // - --disable-background-timer-throttling: timers in the background
-    //   tab fire on schedule (the submit flow and ACK polling depend on
-    //   timers); throttled timers are what swallowed the submit.
-    // - --disable-backgrounding-occluded-windows: the background-mode
-    //   window is off-screen, i.e. occluded by definition — without this
-    //   Chrome backgrounds the whole window and the tab with it.
-    // - --disable-background-networking: prevents Chrome's background
-    //   networking throttles from delaying the provider submit/stream path.
-    "--disable-renderer-backgrounding",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-background-networking",
-    // Cloudflare fingerprints the automation switch itself: both headless and a
-    // plain headful launch land on the interstitial. Keep it in every mode.
-    "--disable-blink-features=AutomationControlled",
+    // Do not disable Chrome's normal background throttling or automation
+    // indicators. Background mode is best-effort; use visible mode when a
+    // provider requires an active foreground session. Never compensate by
+    // spoofing browser signals or bypassing a provider challenge.
     // Suppress the "Chrome didn't shut down correctly" crash-restore bubble.
     // Both switches are kept: Chrome silently ignores unknown/inapplicable ones,
     // so this is a zero-risk fallback across builds (verified on this machine).
@@ -103,7 +85,7 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
   ];
   if (mode === "headless") args.push("--headless=new");
   // Background Chrome is minimized as well as parked off-screen. Reads do
-  // not activate its tabs; anti-throttling switches above keep them live.
+  // not activate its tabs; Chrome's normal background scheduling remains on.
   if (mode === "background") args.push("--window-size=1440,1200", "--window-position=-2000,-2000", "--start-minimized");
   if (mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");

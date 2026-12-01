@@ -568,3 +568,15 @@ wfa 0.2.3 起：
 - **Gemini 新会话默认回退 Chat**：每次新开 Gemini 会话都会重置为 Chat 模式；`wfa` 对新 Gemini 会话默认自动切换为 Task 模式（`gem-segmented-button-row`），可用 `--gemini-mode chat` 覆盖。
 - **ChatGPT DOM 锚点变化**：`[data-message-author-role]` 与 `<article>` 在当前版本已不存在，读取层锚定 `h4`；停止按钮在生成期实测可能为 `0x0`。
 - **Chrome 重启恢复历史标签触发 Google `/sorry`**：旧版为保活 ChatGPT 传入 `--restore-last-session` 会批量恢复历史标签并诱发 Google `/sorry` 风控。实测证实 ChatGPT（`__Secure-next-auth.session-token.0/.1`）与 Google（`SID`/`HSID`/`SSID`/`APISID`/`SAPISID`/`__Secure-1PSID`/`__Secure-3PSID`）均使用持久 Cookie，正常退出与强杀重启均无需 `--restore-last-session`（已在 `neon` 移除，且命中 `/sorry` 3.6 s 快速驻停 `about:blank`）。
+
+
+## WFA 全局 Provider 风控停止规则（2026-12-01）
+
+任意 Provider 出现账号/服务使用限制、额度限制、HTTP 429/请求频率限制、Cloudflare/CAPTCHA/人机验证、异常流量/可疑活动、身份/安全/二次验证或访问封禁时，WFA 必须全局停止当前批次：中止其他运行中的 Provider、阻止排队及新任务、保留受限网页和证据，并立即报告用户。停止标记持久化到 Broker home，重启后继续阻止任务。用户检查并明确执行 `wfa broker acknowledge-restriction` 后才可恢复；这只清除停止标记，不会重放已停止任务。
+
+不要自动重试、换账号、换代理或绕过验证。普通模型内容安全拒绝及普通登录过期不属于全局账号风控信号。自动化测试使用固定 DOM fixture，不得通过主动触发真实账号风控来验收。
+
+
+## Gemini 账号级限制隔离（2026-12-01）
+
+Google `/restrictions/280` 账号级限制与普通额度/429 不同。WFA 在 Gemini 明确账号级限制时同时触发全局 Provider Stop 和独立 Gemini Quarantine。全局确认后 ChatGPT/Claude 可恢复，Gemini 仍拒绝所有页面操作；对已经发生但尚未写入隔离文件的历史事件，可执行 `wfa broker quarantine-gemini` 在本机建立隔离（不访问 Gemini）；仅用户单独执行 `wfa broker release-gemini-quarantine` 才可解除。禁止在隔离期间探活、登录、提交、读取 Provider 页面或清理 Gemini 会话。

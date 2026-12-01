@@ -510,6 +510,9 @@ export const createTurn = (record, payload) => request(record, "POST", "/turns",
 // single, non-polling getTurn in read --task-id passes it.
 export const getTurn = (record, id, options) => request(record, "GET", `/turns/${encodeURIComponent(id)}`, undefined, options);
 export const cancelTurn = (record, id) => request(record, "POST", `/turns/${encodeURIComponent(id)}/cancel`);
+export const acknowledgeProviderRestriction = (record) => request(record, "POST", "/provider-stop/acknowledge");
+export const quarantineGemini = (record) => request(record, "POST", "/gemini-quarantine/activate");
+export const releaseGeminiQuarantine = (record) => request(record, "POST", "/gemini-quarantine/release");
 
 /**
  * Wait only until the browser submission signal is visible through the broker.

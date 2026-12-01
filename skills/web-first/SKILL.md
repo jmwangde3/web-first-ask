@@ -7,10 +7,15 @@ Use WFA when the user explicitly delegates a question, review or implementation 
 - `wfa cdp ask --provider <chatgpt|gemini|claude> --prompt-file <path>` — submit one turn and wait.
 - `wfa cdp ask --provider <provider> --conversation-id <id> --code-task --prompt-file <path>` — submit a code-change turn with a fresh repository snapshot attached.
 - `wfa broker ask --provider <provider> --conversation-id <id> --code-task --prompt-file <path>` — same per-turn snapshot contract through the broker CLI.
+- `wfa broker status` — inspect the broker and any active global provider-risk stop.
+- `wfa broker acknowledge-restriction` — explicitly clear a persisted provider-risk stop after user review; halted tasks are not restarted.
+- `wfa broker quarantine-gemini` — seed a local Gemini-only quarantine for an already-known restriction without opening Gemini or sending a request.
+- `wfa broker release-gemini-quarantine` — separately release Gemini only after explicit user approval; global acknowledgement alone never re-enables Gemini.
 - `wfa cdp ask --providers chatgpt,gemini --prompt-file <path>` — fan out one brief to separate provider turns and result files.
 - `wfa send --provider <provider> --prompt-file <path> --json` — submit once and return a turn handle.
 - `wfa read --task-id <turn-id> --wait <seconds> --json` — observe the same turn; never resubmit it.
-- `wfa cdp login --provider <provider>` — open a visible browser for manual sign-in.
+- `wfa cdp open` — restore/adopt the WFA-managed Chrome window for manual inspection without navigating or closing tabs; later WFA turns reuse the same profile/process.
+- `wfa cdp login --provider <provider>` — open a provider page in a visible browser for manual sign-in.
 - `wfa cdp extract --input <answer.md> --out-dir <directory>` — extract verified `FILE:` blocks outside the target repository.
 
 Gemini defaults to Task mode for a new conversation. Use `--gemini-mode chat` only when Chat mode is intended. The broker supports up to four concurrent generations per provider and eight total (including four Gemini plus four ChatGPT); turns in the same provider+conversation remain serial.
@@ -48,6 +53,10 @@ wfa cdp ask --provider chatgpt --conversation-id wfa-repair --prompt "Clarify th
 | `orphaned` / `unconfirmed` / ambiguous submission | Inspect the existing provider tab and turn record. Never blindly resend. |
 
 A `--wait` timeout ends only the observation window; it does not prove failure and never authorizes a new submission.
+
+## Provider risk-control stop (mandatory)
+
+If ANY provider shows an account/service restriction, usage or request-rate limit (including 429), Cloudflare/CAPTCHA/human verification, unusual traffic/suspicious activity, identity/security/2FA verification, or access denial, stop the entire current WFA batch immediately. WFA halts other active providers, prevents queued work from starting, persists the stop across broker restarts, and reports the provider, signal, timestamp and affected turns. Do not retry, switch accounts, switch proxies, park/navigate away from the provider page, or attempt to bypass the restriction. Preserve the page for the user to inspect. Do not resume until the user has reviewed the provider state and explicitly runs `wfa broker acknowledge-restriction`; this clears the latch only and never replays halted turns. A normal model content-safety refusal or an ordinary expired/signed-out session is not an account-risk signal (the latter remains `login_required` for that provider). An account-level Gemini restriction adds a second persistent Gemini-only quarantine; acknowledging the global stop does not clear it. Do not probe Gemini while quarantined.
 
 ## Hard constraints
 

@@ -7,6 +7,7 @@ import path from "node:path";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
 import { startBroker } from "../src/broker/server.js";
 import { loadSession, saveSession } from "../src/browser/conversation-store.js";
+import { writeGeminiQuarantine } from "../src/broker/gemini-quarantine-store.js";
 
 const CHATGPT_CREATED_1 = "https://chatgpt.com/c/created-1";
 const CHATGPT_CREATED_2 = "https://chatgpt.com/c/created-2";
@@ -85,6 +86,47 @@ test("F7 cleanup dry-run lists only created-by-run conversations; pre-existing n
     assert.deepEqual(parsed.deleted, []);
     assert.deepEqual([...parsed.wouldDelete].sort(), [CHATGPT_CREATED_1, CHATGPT_CREATED_2, GEMINI_CREATED].sort());
     assert.ok(!parsed.wouldDelete.includes(CHATGPT_PREEXISTING));
+  });
+});
+
+test("Gemini quarantine narrows default bulk cleanup to ChatGPT and Claude without blocking them", async () => {
+  await withHome(async (home) => {
+    await seedCleanupSessions(home);
+    await writeGeminiQuarantine(home, {
+      triggerTurnId: "restricted-gemini",
+      reason: "account_restricted",
+      category: "account_restriction",
+      signal: "account_restriction_text",
+      detectedAt: new Date().toISOString(),
+      globalStopPending: false,
+    });
+    const stdout = createMockStream();
+    const res = await runCdpCommand(["cleanup", "--dry-run", "--json"], {
+      home, stdout, stderr: createMockStream(), recoverBrowser: throwingBrowser(),
+    });
+    assert.equal(res.code, 0);
+    const parsed = JSON.parse(stdout.output);
+    assert.deepEqual([...parsed.wouldDelete].sort(), [CHATGPT_CREATED_1, CHATGPT_CREATED_2].sort());
+    assert.ok(!parsed.wouldDelete.includes(GEMINI_CREATED));
+  });
+});
+
+test("explicit Gemini cleanup is refused while the Gemini quarantine is active", async () => {
+  await withHome(async (home) => {
+    await seedCleanupSessions(home);
+    await writeGeminiQuarantine(home, {
+      triggerTurnId: "restricted-gemini",
+      reason: "account_restricted",
+      category: "account_restriction",
+      signal: "account_restriction_text",
+      detectedAt: new Date().toISOString(),
+      globalStopPending: false,
+    });
+    const res = await runCdpCommand(["cleanup", "--provider", "gemini", "--json"], {
+      home, stdout: createMockStream(), stderr: createMockStream(), recoverBrowser: throwingBrowser(),
+    });
+    assert.equal(res.code, 1);
+    assert.equal(res.error?.code, "GEMINI_QUARANTINED");
   });
 });
 

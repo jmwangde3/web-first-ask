@@ -11,6 +11,7 @@ import {
   classifyRunError,
   foldEditorLines,
   isPromptTextMatch,
+  isChallengedState,
   openTab,
   readTurnState,
   submitTurn,
@@ -218,9 +219,11 @@ test("typePrompt: throws EDITOR_NOT_FOUND if editor cannot be focused", async ()
 
 test("openTab and submitTurn: standard CDP protocol execution", async () => {
   const calls = [];
+  const observerOrder = [];
   const mockCdp = {
     send: async (method, params, sessionId) => {
       calls.push({ method, params, sessionId });
+      if (method === "Page.navigate") observerOrder.push("navigate");
       if (method === "Target.createTarget") {
         return { targetId: "target-123" };
       }
@@ -236,7 +239,12 @@ test("openTab and submitTurn: standard CDP protocol execution", async () => {
   // the host timezone comes from Intl (the OS timezone), and on a host
   // already set to Asia/Tokyo attachTab skips the override by design
   // (F13, requirements §三.4), which made the assertion below fail.
-  const tab = await openTab(mockCdp, "https://chatgpt.com/", { hostTimezone: "America/New_York" });
+  const tab = await openTab(mockCdp, "https://chatgpt.com/", {
+    hostTimezone: "America/New_York",
+    onAttached: async (attached) => {
+      observerOrder.push(`attached:${attached.sessionId}`);
+    },
+  });
   assert.equal(tab.hostTimezone, "America/New_York");
   assert.equal(tab.timezoneOverridden, true);
   assert.equal(tab.targetId, "target-123");
@@ -256,6 +264,7 @@ test("openTab and submitTurn: standard CDP protocol execution", async () => {
   assert.equal(calls.some((call) => call.method === "Runtime.enable"), false, "Runtime.enable must not be sent");
   const timezoneOverrideCall = calls.find((call) => call.method === "Emulation.setTimezoneOverride");
   const navigateCall = calls.find((call) => call.method === "Page.navigate");
+  assert.deepEqual(observerOrder, ["attached:session-456", "navigate"], "the observer must attach before the first navigation");
   assert.ok(timezoneOverrideCall, "timezone override must be sent for the new target");
   assert.deepEqual(timezoneOverrideCall.params, { timezoneId: "Asia/Tokyo" });
   assert.equal(timezoneOverrideCall.sessionId, tab.sessionId, "timezone override must be scoped to the target session");
@@ -1562,7 +1571,7 @@ test("waitForCompletion: pre-ACK history answer does not block rate-limit fast-f
   assert.equal(res.reason, "provider_rate_limited");
 });
 
-test("waitForCompletion: current-turn answer blocks rate-limit fast-fail (answer wins)", async () => {
+test("waitForCompletion: any visible rate-limit signal stops even if a current-turn answer is present", async () => {
   let virtualTime = 0;
   const mockCdp = {
     send: async () => ({
@@ -1594,7 +1603,8 @@ test("waitForCompletion: current-turn answer blocks rate-limit fast-fail (answer
     },
   });
 
-  assert.equal(res.status, "completed");
+  assert.equal(res.status, "needs_human");
+  assert.equal(res.reason, "provider_rate_limited");
   assert.equal(res.text, "Fresh current turn response");
 });
 
@@ -2488,4 +2498,11 @@ test("resume bug: no auto resend - completion helpers never call submit", async 
     onSubmitIntent: async () => { submitCount += 1; },
   });
   assert.equal(submitCount, 0, "waitForCompletion must never resend");
+});
+
+
+test("a visible provider challenge is not ignored when a stale composer remains in the DOM", () => {
+  assert.equal(isChallengedState({ hasChallenge: true, title: "Just a moment", editorEmpty: true }, chatgptAdapter), true);
+  assert.equal(isChallengedState({ hasChallenge: false, hasPassword: true, title: "ChatGPT", editorEmpty: true }, chatgptAdapter), false,
+    "a password field alone is not a challenge signal");
 });

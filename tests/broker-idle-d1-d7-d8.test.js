@@ -16,7 +16,6 @@ import {
   activateTab,
   challengePatternFor,
   isChallengedState,
-  parkChallengedTab,
   readTurnState,
   waitForCompletion,
   waitForEditor,
@@ -176,23 +175,16 @@ function challengedStateCdp(calls, { navigateFails = false } = {}) {
   };
 }
 
-test("D7: readTurnState parks a challenged tab on about:blank and reports parked", async () => {
+test("D7 safety stop: readTurnState preserves a challenged provider page for user inspection", async () => {
   const calls = [];
   const cdp = challengedStateCdp(calls);
   const state = await readTurnState(cdp, "session-1", chatgptAdapter);
   assert.equal(state.hasChallenge, true);
-  assert.equal(state.parked, true);
-  // The challenged state is still reported (not the blank page's state).
+  assert.equal(state.parked, false);
+  assert.equal(state.providerRestriction?.reason, "human_verification_required");
   assert.equal(state.title, "请稍候…");
-  const navigate = calls.find((call) => call.method === "Page.navigate");
-  assert.ok(navigate, "challenged tab must be navigated away");
-  assert.deepEqual(navigate.params, { url: "about:blank" });
-  assert.equal(navigate.sessionId, "session-1");
-  assert.ok(
-    calls.findIndex((call) => call.method === "Runtime.evaluate") <
-      calls.findIndex((call) => call.method === "Page.navigate"),
-    "park happens after the challenged state is read",
-  );
+  assert.equal(calls.some((call) => call.method === "Page.navigate"), false,
+    "risk-stop must preserve the challenged page for the user");
   assert.equal(calls.some((call) => call.method === "Page.bringToFront"), false);
 });
 
@@ -233,7 +225,7 @@ test("D7: a failed park does not hide the challenged state", async () => {
   assert.equal(state.parked, false);
 });
 
-test("D7: waitForCompletion parks the challenged tab once and reports human_verification_required", async () => {
+test("D7 safety stop: waitForCompletion reports a challenge without navigating away", async () => {
   const calls = [];
   const cdp = challengedStateCdp(calls);
   const res = await waitForCompletion(cdp, "session-1", chatgptAdapter, {
@@ -242,16 +234,12 @@ test("D7: waitForCompletion parks the challenged tab once and reports human_veri
   });
   assert.equal(res.status, "needs_human");
   assert.equal(res.reason, "human_verification_required");
-  assert.equal(res.parked, true);
-  assert.equal(res.evidence.parked, true);
-  assert.equal(
-    calls.filter((call) => call.method === "Page.navigate").length,
-    1,
-    "readTurnState parks; waitForCompletion must not navigate a second time",
-  );
+  assert.equal(res.evidence.providerRestriction?.reason, "human_verification_required");
+  assert.equal(calls.filter((call) => call.method === "Page.navigate").length, 0,
+    "the challenged page remains available for manual inspection");
 });
 
-test("D7: waitForEditor parks before throwing HUMAN_VERIFICATION_REQUIRED", async () => {
+test("D7 safety stop: waitForEditor preserves a challenge page before throwing HUMAN_VERIFICATION_REQUIRED", async () => {
   const calls = [];
   const mockCdp = {
     send: async (method, params, sessionId) => {
@@ -275,42 +263,34 @@ test("D7: waitForEditor parks before throwing HUMAN_VERIFICATION_REQUIRED", asyn
     (err) => {
       assert.equal(err.code, "HUMAN_VERIFICATION_REQUIRED");
       assert.equal(err.details?.challenge, true);
-      assert.equal(err.details?.parked, true);
+      assert.equal(err.details?.parked, false);
       assert.equal(err.title, "请稍候…");
       return true;
     },
   );
-  const navigate = calls.find((call) => call.method === "Page.navigate");
-  assert.ok(navigate);
-  assert.deepEqual(navigate.params, { url: "about:blank" });
-  assert.equal(navigate.sessionId, "session-1");
+  assert.equal(calls.some((call) => call.method === "Page.navigate"), false,
+    "a risk-control page must not be navigated away from before user review");
 });
 
 test("D7: challenge detection reuses the adapter pattern (no second detector)", () => {
   // The driver must use the adapter's own turnChallengeTitlePattern.
   assert.equal(challengePatternFor(chatgptAdapter), chatgptAdapter.turnChallengeTitlePattern);
-  assert.equal(isChallengedState({ hasChallenge: true, editorEmpty: null }, chatgptAdapter), true);
+  assert.equal(isChallengedState({ hasChallenge: true, editorEmpty: null }, chatgptAdapter), false,
+    "a stale boolean without a matching title is not sufficient evidence");
   assert.equal(
     isChallengedState({ hasChallenge: false, title: "请稍候…", editorEmpty: null }, chatgptAdapter),
     true,
     "title match alone is a challenge",
   );
   assert.equal(
-    isChallengedState({ hasChallenge: true, editorEmpty: true }, chatgptAdapter),
-    false,
-    "a usable composer means the page is not challenged",
+    isChallengedState({ hasChallenge: true, title: "Just a moment", editorEmpty: true }, chatgptAdapter),
+    true,
+    "a visible challenge title is not masked by a stale composer",
   );
   assert.equal(isChallengedState({ hasChallenge: false, title: "ChatGPT", editorEmpty: true }, chatgptAdapter), false);
 });
 
-test("D7: parkChallengedTab is best-effort and validates its arguments", async () => {
-  const cdp = { send: async () => ({}) };
-  assert.deepEqual(await parkChallengedTab(cdp, "session-1"), { parked: true, url: "about:blank" });
-  const failing = { send: async () => { throw new Error("boom"); } };
-  assert.deepEqual(await parkChallengedTab(failing, "session-1"), { parked: false, reason: "navigate_failed" });
-  assert.deepEqual(await parkChallengedTab(cdp, ""), { parked: false, reason: "invalid_args" });
-  assert.deepEqual(await parkChallengedTab(null, "session-1"), { parked: false, reason: "invalid_args" });
-});
+
 
 // ---------------------------------------------------------------- D8
 

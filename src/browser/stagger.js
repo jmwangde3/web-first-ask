@@ -68,12 +68,13 @@ async function defaultSleep(ms, signal) {
   }
 }
 
-// Serialize only the submission attempt, never the generation itself.
-// No future send slots are reserved. The next deadline is measured after the
-// previous attempt settles (including unknown outcomes). Queue insertion is
-// synchronous; no file lock or global mutex is held during the delay.
+// Serialize and pace every provider submission attempt, including turns that
+// resume existing conversations. The generation itself remains concurrent:
+// only the submit step enters this per-provider gate. This prevents parallel
+// conversations from bypassing the account-wide start interval. No future
+// send slots are reserved; the next deadline is measured after the previous
+// attempt settles (including unknown outcomes).
 export async function withSendSlot(provider, submit, {
-  isNewConversation = true,
   now = () => performance.now(),
   sleep = defaultSleep,
   random = Math.random,
@@ -84,7 +85,6 @@ export async function withSendSlot(provider, submit, {
 } = {}) {
   checkAbort(signal);
   if (typeof submit !== "function") throw new TypeError("submit must be a function");
-  if (!isNewConversation) return await submit();
 
   const key = String(provider).toLowerCase();
   let state = providerQueues.get(key);

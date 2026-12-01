@@ -7,6 +7,9 @@ import * as defaultJournal from "./journal.js";
 import * as defaultResultStore from "./result-store.js";
 import * as defaultRequestStore from "./request-store.js";
 import * as defaultTurnStore from "./turn-store.js";
+import * as defaultProviderStopStore from "./provider-stop-store.js";
+import * as defaultGeminiQuarantineStore from "./gemini-quarantine-store.js";
+import { isGeminiAccountRestriction, providerRestrictionFromResult } from "../provider-restrictions.js";
 
 function coded(code, message = code) {
   const error = new Error(message);
@@ -160,6 +163,8 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   const resultStore = deps?.resultStore || defaultResultStore;
   const requestStore = deps?.requestStore || defaultRequestStore;
   const turnStore = deps?.turnStore || defaultTurnStore;
+  const providerStopStore = deps?.providerStopStore || defaultProviderStopStore;
+  const geminiQuarantineStore = deps?.geminiQuarantineStore || defaultGeminiQuarantineStore;
   const instanceId = lock.instanceId;
   const token = randomUUID();
   const startedAt = new Date().toISOString();
@@ -171,6 +176,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let idleTimer;
   let closePromise;
   let closing = false;
+  let providerStop = null;
+  let providerStopPending = null;
+  let providerStopPromise = null;
+  let geminiQuarantine = null;
   let idleSince = Date.now();
   let idleTriggered = false;
   // D1: wall-clock time the most recent turn reached a terminal state, or
@@ -258,6 +267,107 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     });
   }
 
+  async function haltForProviderRestriction(triggerTurn, result, restriction) {
+    if (providerStop) return providerStop;
+    if (providerStopPromise) return providerStopPromise;
+
+    const detectedAt = new Date().toISOString();
+    const evidence = result?.evidence && typeof result.evidence === "object" ? result.evidence : {};
+    const stopEvent = {
+      provider: triggerTurn?.provider || "unknown",
+      triggerTurnId: triggerTurn?.id || "unknown",
+      reason: restriction?.reason || String(result?.reason || "provider_restriction_detected"),
+      category: restriction?.category || "provider_restriction",
+      signal: restriction?.signal || "turn_result",
+      detectedAt,
+      message: typeof evidence.message === "string" ? evidence.message.slice(0, 300) : null,
+    };
+    // The pending latch is synchronous: no new turn can enter the scheduler
+    // while the durable stop record is being committed. The public
+    // `providerStop` field is published only after the stop file rename has
+    // completed, so observing it in /status guarantees restart persistence.
+    providerStopPending = stopEvent;
+
+    const quarantineForEvent = isGeminiAccountRestriction(triggerTurn?.provider, restriction)
+      ? geminiQuarantineStore.makeGeminiQuarantine({
+          triggerTurnId: triggerTurn?.id || "unknown",
+          reason: restriction.reason,
+          category: restriction.category,
+          signal: restriction.signal,
+          detectedAt,
+          message: typeof evidence.message === "string" ? evidence.message : "",
+          globalStopPending: true,
+        })
+      : null;
+    if (quarantineForEvent) geminiQuarantine = quarantineForEvent;
+
+    // Abort every other running provider immediately, before any persistence
+    // awaits. The current turn is retained as the trigger/evidence source.
+    const turnWrites = [];
+    for (const [id, current] of turns) {
+      if (id === triggerTurn?.id) continue;
+      if (current.state === "running") {
+        const halted = transition(current, "needs_human", {
+          finishedAt: detectedAt,
+          reason: "provider_restriction_halt",
+          evidence: { providerStop: stopEvent },
+        });
+        turns.set(id, halted);
+        controllers.get(id)?.abort();
+        if (typeof runner.cancel === "function") {
+          Promise.resolve().then(() => runner.cancel(id)).catch(() => {});
+        }
+        turnWrites.push(persistTurnSnapshot(halted));
+      } else if (current.state === "queued") {
+        const halted = transition(current, "failed", {
+          finishedAt: detectedAt,
+          reason: "provider_restriction_halt",
+          evidence: { providerStop: stopEvent, submitted: false },
+        });
+        turns.set(id, halted);
+        release(scheduler, current);
+        turnWrites.push((async () => {
+          await persistTurnSnapshot(halted);
+          await persistTurnResult(halted);
+        })());
+      }
+    }
+
+    providerStopPromise = (async () => {
+      const persistenceResults = await Promise.allSettled([
+        providerStopStore.writeProviderStop(home, stopEvent),
+        ...(quarantineForEvent ? [geminiQuarantineStore.writeGeminiQuarantine(home, quarantineForEvent)] : []),
+        ...turnWrites,
+      ]);
+      providerStop = stopEvent;
+      if (persistenceResults[0]?.status === "rejected") {
+        const error = persistenceResults[0].reason;
+        providerStop = {
+          ...stopEvent,
+          persistenceError: String(error?.code ?? error?.message ?? "PROVIDER_STOP_PERSIST_FAILED"),
+        };
+        log("provider_stop_persist_failed", { code: providerStop.persistenceError });
+      }
+      if (quarantineForEvent && persistenceResults[1]?.status === "rejected") {
+        const error = persistenceResults[1].reason;
+        geminiQuarantine = {
+          ...quarantineForEvent,
+          persistenceError: String(error?.code ?? error?.message ?? "GEMINI_QUARANTINE_PERSIST_FAILED"),
+        };
+        log("gemini_quarantine_persist_failed", { code: geminiQuarantine.persistenceError });
+      }
+      providerStopPending = null;
+      log("provider_restriction_stop", {
+        provider: providerStop.provider,
+        turnId: providerStop.triggerTurnId,
+        reason: providerStop.reason,
+        category: providerStop.category,
+      });
+      return providerStop;
+    })();
+    return providerStopPromise;
+  }
+
   function runTurn(turn) {
     const controller = new AbortController();
     const running = transition(turns.get(turn.id), "running", { startedAt: new Date().toISOString() });
@@ -272,10 +382,14 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         const status = result?.status;
         const next = ["completed", "needs_human", "stalled", "failed"].includes(status)
           ? status : "failed";
-        finish(turn.id, next, {
+        const restriction = providerRestrictionFromResult(result);
+        const stopPromise = restriction ? haltForProviderRestriction(turn, result, restriction) : null;
+        const finishPatch = {
           text: result?.text ?? null,
-          reason: next === "failed" && status !== "failed" ? "unknown_runner_status" : (result?.reason ?? null),
-          evidence: result?.evidence ?? null,
+          reason: restriction ? (result?.reason || restriction.reason) : (next === "failed" && status !== "failed" ? "unknown_runner_status" : (result?.reason ?? null)),
+          evidence: restriction
+            ? { ...(result?.evidence && typeof result.evidence === "object" ? result.evidence : {}), providerStop: providerStop || providerStopPending }
+            : (result?.evidence ?? null),
           ...(result?.conversationUrl != null
             ? { conversationUrl: result.conversationUrl }
             : (turns.get(turn.id)?.conversationUrl != null ? { conversationUrl: turns.get(turn.id).conversationUrl } : {})),
@@ -295,15 +409,30 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
           // The broker ask --wait --json path prints the turn record
           // itself, so it picks this up with no further change.
           ...(result?.browser != null ? { browser: result.browser } : {}),
-        });
+        };
+        finish(turn.id, restriction ? "needs_human" : next, finishPatch);
+        if (stopPromise) await stopPromise;
         const current = turns.get(turn.id);
         if (current && current.state === "failed" && current.sendCommittedAt == null &&
             result?.sendCommittedAt != null) {
           turns.set(turn.id, { ...current, sendCommittedAt: result.sendCommittedAt });
         }
       } catch (error) {
-        finish(turn.id, "failed", { reason: String(error?.code ?? "runner_error") });
-        log("runner_failed", { turnId: turn.id, code: String(error?.code ?? "runner_error") });
+        const restriction = providerRestrictionFromResult({
+          reason: error?.code,
+          evidence: error?.details && typeof error.details === "object" ? error.details : { message: error?.message || String(error) },
+        });
+        if (restriction) {
+          const stopPromise = haltForProviderRestriction(turn, { reason: restriction.reason, evidence: error?.details ?? { message: error?.message || String(error) } }, restriction);
+          finish(turn.id, "needs_human", {
+            reason: restriction.reason,
+            evidence: { ...(error?.details && typeof error.details === "object" ? error.details : { message: error?.message || String(error) }), providerStop: providerStop || providerStopPending },
+          });
+          await stopPromise;
+        } else {
+          finish(turn.id, "failed", { reason: String(error?.code ?? "runner_error") });
+          log("runner_failed", { turnId: turn.id, code: String(error?.code ?? "runner_error") });
+        }
       } finally {
         // Release the scheduler slot as soon as the runner settles, so
         // /status never reports a stale runningTotal — but keep this task in
@@ -325,7 +454,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   }
 
   function drain() {
-    if (closing) return;
+    if (closing || providerStop || providerStopPending) return;
     // Retain FIFO order for contenders; skip blocked entries to use other providers.
     for (const { id } of snapshot(scheduler).queued) {
       const turn = turns.get(id);
@@ -361,12 +490,43 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
           claude: state.runningByProvider.claude ?? 0,
         },
         turns: [...turns.values()].map(publicView), scheduler: state,
+        providerStop,
+        providerStopPending,
+        geminiQuarantine,
         orphanedTurns,
       });
       return;
     }
     if (req.method === "POST" && pathname === "/turns") {
+      if (providerStop || providerStopPending) {
+        const activeStop = providerStop || providerStopPending;
+        send(res, 423, {
+          code: "PROVIDER_RESTRICTION_HALT",
+          providerStop: activeStop,
+          hint: "WFA is stopped because a provider reported a restriction. Inspect the provider page and existing turns, then run `wfa broker acknowledge-restriction` only after you decide it is safe to resume.",
+        });
+        return;
+      }
       const body = await parseBody(req);
+      // A restriction can trip while the request body is still arriving.
+      // Re-check after the await so this POST cannot become an unhalted queue entry.
+      if (providerStop || providerStopPending) {
+        const activeStop = providerStop || providerStopPending;
+        send(res, 423, {
+          code: "PROVIDER_RESTRICTION_HALT",
+          providerStop: activeStop,
+          hint: "WFA is stopped because a provider reported a restriction. Inspect the provider page and existing turns, then run `wfa broker acknowledge-restriction` only after you decide it is safe to resume.",
+        });
+        return;
+      }
+      if (String(body.provider || "").toLowerCase() === "gemini" && geminiQuarantine) {
+        send(res, 423, {
+          code: "GEMINI_QUARANTINED",
+          geminiQuarantine,
+          hint: "Gemini is quarantined after an account-level service restriction. Do not probe it. Release only after the user explicitly decides the account is ready: `wfa broker release-gemini-quarantine`.",
+        });
+        return;
+      }
       const turn = createTurn({
         provider: body.provider,
         prompt: body.prompt,
@@ -497,6 +657,111 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         return;
       }
     }
+    if (req.method === "POST" && pathname === "/provider-stop/acknowledge") {
+      if (providerStopPromise) await providerStopPromise;
+      const previous = providerStop;
+      if (!previous) {
+        send(res, 200, { cleared: false, providerStop: null });
+        return;
+      }
+      if (geminiQuarantine) {
+        const retainedQuarantine = geminiQuarantineStore.makeGeminiQuarantine({
+          ...geminiQuarantine,
+          triggerTurnId: geminiQuarantine.triggerTurnId || previous.triggerTurnId || "unknown",
+          reason: geminiQuarantine.reason || previous.reason || "account_restricted",
+          category: geminiQuarantine.category || previous.category || "account_restriction",
+          signal: geminiQuarantine.signal || previous.signal || "account_restriction_text",
+          detectedAt: geminiQuarantine.detectedAt || previous.detectedAt,
+          globalStopPending: false,
+        });
+        // Persist the separate Gemini quarantine before clearing the global
+        // latch. If this write fails, the global stop remains active.
+        await geminiQuarantineStore.writeGeminiQuarantine(home, retainedQuarantine);
+        geminiQuarantine = retainedQuarantine;
+      }
+      await providerStopStore.clearProviderStop(home);
+      providerStop = null;
+      providerStopPending = null;
+      providerStopPromise = null;
+      log("provider_restriction_acknowledged", {
+        provider: previous.provider,
+        turnId: previous.triggerTurnId,
+      });
+      drain();
+      send(res, 200, { cleared: true, previous, geminiQuarantine });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/gemini-quarantine/activate") {
+      if (geminiQuarantine) {
+        send(res, geminiQuarantine.persistenceError ? 507 : 200, {
+          ...(geminiQuarantine.persistenceError ? { code: "GEMINI_QUARANTINE_PERSIST_FAILED" } : {}),
+          created: false,
+          geminiQuarantine,
+        });
+        return;
+      }
+      const quarantine = geminiQuarantineStore.makeGeminiQuarantine({
+        triggerTurnId: "manual-user-quarantine",
+        reason: "account_restricted",
+        category: "account_restriction",
+        signal: "user_declared_quarantine",
+        detectedAt: new Date().toISOString(),
+        globalStopPending: false,
+      });
+      geminiQuarantine = quarantine;
+      try {
+        geminiQuarantine = await geminiQuarantineStore.writeGeminiQuarantine(home, quarantine);
+      } catch (error) {
+        geminiQuarantine = {
+          ...quarantine,
+          persistenceError: String(error?.code ?? error?.message ?? "GEMINI_QUARANTINE_WRITE_FAILED").slice(0, 160),
+        };
+        send(res, 507, { code: "GEMINI_QUARANTINE_PERSIST_FAILED", geminiQuarantine });
+        return;
+      }
+      send(res, 201, { created: true, geminiQuarantine });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/gemini-quarantine/release") {
+      if (providerStop || providerStopPending) {
+        send(res, 409, {
+          code: "PROVIDER_RESTRICTION_HALT_ACTIVE",
+          providerStop: providerStop || providerStopPending,
+          hint: "Acknowledge the global provider stop first. Gemini quarantine is a separate latch and remains active after that acknowledgement.",
+        });
+        return;
+      }
+      if (!geminiQuarantine) {
+        send(res, 200, { cleared: false, geminiQuarantine: null });
+        return;
+      }
+      const previous = geminiQuarantine;
+      await geminiQuarantineStore.clearGeminiQuarantine(home);
+      geminiQuarantine = null;
+      log("gemini_quarantine_released", {
+        triggerTurnId: previous.triggerTurnId || null,
+        reason: previous.reason || null,
+      });
+      send(res, 200, { cleared: true, previous });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/browser/show") {
+      if (typeof runner.show !== "function") {
+        send(res, 501, { code: "BROWSER_SHOW_UNSUPPORTED" });
+        return;
+      }
+      const shown = await runner.show();
+      if (shown?.status !== "shown") {
+        send(res, 409, {
+          code: shown?.reason || "BROWSER_SHOW_FAILED",
+          evidence: shown?.evidence ?? null,
+          hint: "The existing WFA-managed Chrome could not be shown safely. No browser was closed or replaced.",
+        });
+        return;
+      }
+      send(res, 200, shown);
+      return;
+    }
     if (req.method === "POST" && pathname === "/shutdown") {
       send(res, 202, { state: "shutting_down" });
       setImmediate(() => { void close().catch(() => {}); });
@@ -550,6 +815,71 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   }
 
   try {
+    try {
+      providerStop = await providerStopStore.readProviderStop(home);
+    } catch (error) {
+      // A corrupt/unreadable stop latch must fail closed. Only an explicit
+      // user acknowledgement may clear it; do not silently resume work.
+      providerStop = {
+        provider: "unknown",
+        triggerTurnId: "startup",
+        reason: "provider_stop_state_unreadable",
+        category: "state_integrity",
+        signal: "stop_state_read_failed",
+        detectedAt: new Date().toISOString(),
+        message: String(error?.code ?? error?.message ?? "PROVIDER_STOP_STATE_INVALID").slice(0, 300),
+      };
+      log("provider_stop_state_unreadable", { code: String(error?.code ?? "PROVIDER_STOP_STATE_INVALID") });
+    }
+
+    try {
+      geminiQuarantine = await geminiQuarantineStore.readGeminiQuarantine(home);
+    } catch (error) {
+      // Corrupt/unreadable quarantine state blocks Gemini only. Other
+      // providers remain usable unless the global provider-stop latch is set.
+      geminiQuarantine = geminiQuarantineStore.makeGeminiQuarantine({
+        triggerTurnId: "quarantine-state-unreadable",
+        reason: "gemini_quarantine_state_unreadable",
+        category: "state_integrity",
+        signal: "quarantine_state_read_failed",
+        detectedAt: new Date().toISOString(),
+        message: String(error?.code ?? error?.message ?? "GEMINI_QUARANTINE_STATE_INVALID"),
+        globalStopPending: false,
+      });
+      log("gemini_quarantine_state_unreadable", { code: String(error?.code ?? "GEMINI_QUARANTINE_STATE_INVALID") });
+    }
+
+    // Recover the two latches independently. The quarantine's pending bit
+    // records whether the global stop still needs explicit acknowledgement.
+    if (!geminiQuarantine && providerStop?.provider === "gemini" && providerStop.category === "account_restriction") {
+      geminiQuarantine = geminiQuarantineStore.makeGeminiQuarantine({
+        triggerTurnId: providerStop.triggerTurnId,
+        reason: providerStop.reason,
+        category: providerStop.category,
+        signal: providerStop.signal,
+        detectedAt: providerStop.detectedAt,
+        message: providerStop.message,
+        globalStopPending: true,
+      });
+      await geminiQuarantineStore.writeGeminiQuarantine(home, geminiQuarantine).catch((error) => {
+        geminiQuarantine = { ...geminiQuarantine, persistenceError: String(error?.code ?? error?.message ?? "GEMINI_QUARANTINE_PERSIST_FAILED") };
+      });
+    }
+    if (!providerStop && geminiQuarantine?.globalStopPending === true) {
+      providerStop = {
+        provider: "gemini",
+        triggerTurnId: geminiQuarantine.triggerTurnId,
+        reason: geminiQuarantine.reason,
+        category: geminiQuarantine.category,
+        signal: "gemini_quarantine_recovered_global_stop",
+        detectedAt: geminiQuarantine.detectedAt,
+        message: geminiQuarantine.message ?? null,
+      };
+      await providerStopStore.writeProviderStop(home, providerStop).catch((error) => {
+        providerStop = { ...providerStop, persistenceError: String(error?.code ?? error?.message ?? "PROVIDER_STOP_PERSIST_FAILED") };
+      });
+    }
+
     const persistedTurns = typeof turnStore.readTurns === "function"
       ? await turnStore.readTurns(home).catch((error) => {
           log("turn_load_failed", { code: String(error?.code ?? "TURN_LOAD_FAILED") });
@@ -579,6 +909,26 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       if (!record?.turnId || !TURN_STATES.includes(record.state)) continue;
       const restored = restoreTurnFromStore(record, startedAt);
       turns.set(record.turnId, restored);
+      if (providerStop && record.state === "running") {
+        const halted = transition(restored, "needs_human", {
+          finishedAt: new Date().toISOString(),
+          reason: "provider_restriction_halt",
+          evidence: { providerStop, recoveredAfterStop: true },
+        });
+        turns.set(record.turnId, halted);
+        await persistTurnSnapshot(halted);
+        continue;
+      }
+      if (providerStop && record.state === "queued") {
+        const halted = transition(restored, "failed", {
+          finishedAt: new Date().toISOString(),
+          reason: "provider_restriction_halt",
+          evidence: { providerStop, submitted: false, recoveredAfterStop: true },
+        });
+        turns.set(record.turnId, halted);
+        await persistTurnSnapshot(halted);
+        continue;
+      }
       // Whether this turn's prompt was (possibly) submitted. Either signal
       // suffices: the journal commit is written at send intent, and the
       // snapshot's sendCommittedAt is set once the submit lands. A turn

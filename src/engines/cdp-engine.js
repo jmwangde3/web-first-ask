@@ -9,6 +9,13 @@ import * as chatgptAdapter from "../browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../browser/adapters/gemini.js";
 import * as claudeAdapter from "../browser/adapters/claude.js";
 import { WfaError } from "../errors.js";
+import { createProviderNetworkMonitor } from "../browser/provider-network-monitor.js";
+import { classifyProviderRestriction, isGeminiAccountRestriction, providerRestrictionFromResult } from "../provider-restrictions.js";
+import {
+  makeGeminiQuarantine,
+  readGeminiQuarantine,
+  writeGeminiQuarantine,
+} from "../broker/gemini-quarantine-store.js";
 import { sha256, sleep as defaultSleep, uuid } from "../util.js";
 import { archiveRepository, createGitBundle, createTextBundle } from "../repository-archive.js";
 import * as defaultConversationStore from "../browser/conversation-store.js";
@@ -306,7 +313,7 @@ export function buildCodeTaskInstructions({ provider, geminiMode = "task", archi
 // unconfirmed with aria-pressed correct still reports success, with
 // placeholderVerified false) — this function only relays that outcome
 // and re-checks the mode.
-export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
+export async function applyGeminiMode(cdp, sessionId, adapter, mode, { signal } = {}) {
   if (mode !== "task" && mode !== "chat") {
     throw new WfaError("INVALID_ARGUMENT", `Invalid gemini mode: ${mode}. Must be chat or task.`);
   }
@@ -316,11 +323,13 @@ export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
   if (typeof adapter?.buildTaskModeJs !== "function") {
     return { applied: false, mode, step: "unsupported", reason: "adapter_mode_not_supported" };
   }
+  if (signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
   const toggleRes = await cdp.send("Runtime.evaluate", {
     expression: adapter.buildTaskModeJs(mode),
     returnByValue: true,
     awaitPromise: true,
   }, sessionId);
+  if (signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
   const toggle = toggleRes?.result?.value;
   if (!toggle || toggle.success !== true) {
     throw new WfaError(
@@ -335,12 +344,14 @@ export async function applyGeminiMode(cdp, sessionId, adapter, mode) {
         expression: adapter.buildGeminiModeStateJs(),
         returnByValue: true,
       }, sessionId);
+      if (signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
       const state = stateRes?.result?.value;
       if (state && typeof state.mode === "string" && state.mode !== "unknown") {
         confirmedMode = state.mode;
       }
     } catch {}
   }
+  if (signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
   if (confirmedMode !== mode) {
     throw new WfaError(
       "GEMINI_MODE_FAILED",
@@ -419,7 +430,7 @@ export function isSameProviderConversationUrl(adapterUrl, targetUrl) {
   }
 }
 
-async function performSessionCleanup({
+export async function performSessionCleanup({
   driver,
   cdp,
   adapter,
@@ -440,10 +451,73 @@ async function performSessionCleanup({
   }
 
   let cleanupTab = null;
+  let cleanupRestriction = null;
+  let cleanupNetworkMonitor = null;
+  let cleanupNetworkStatus = { enabled: false, reason: "not_attached" };
+  const cleanupAbortController = new AbortController();
+  const cleanupSignal = signal
+    ? AbortSignal.any([signal, cleanupAbortController.signal])
+    : cleanupAbortController.signal;
+  const onNetworkRestriction = (restriction) => {
+    if (cleanupRestriction) return;
+    cleanupRestriction = restriction;
+    cleanupAbortController.abort();
+  };
+  const asRestrictionResult = () => ({
+    status: "needs_human",
+    reason: cleanupRestriction?.reason || "provider_restriction_detected",
+    providerRestriction: cleanupRestriction,
+    networkMonitor: cleanupNetworkStatus,
+    url: cleanupTargetUrl,
+  });
+  const throwIfAborted = () => {
+    if (!cleanupSignal?.aborted) return;
+    const error = new Error("Operation cancelled");
+    error.code = "CANCELLED";
+    throw error;
+  };
+
   try {
-    cleanupTab = await driver.openTab(cdp, cleanupTargetUrl, { timeoutMs: 15000 });
-    if (signal?.aborted) {
-      return { status: "skipped", reason: "aborted", url: cleanupTargetUrl };
+    const attachNetworkMonitor = async (attachedTab) => {
+      if (cleanupNetworkMonitor || !cdp?.ws || !attachedTab?.sessionId) return;
+      cleanupNetworkMonitor = createProviderNetworkMonitor({
+        cdp,
+        provider,
+        onRestriction: onNetworkRestriction,
+      });
+      cleanupNetworkStatus = await cleanupNetworkMonitor.attach(attachedTab.sessionId);
+    };
+    cleanupTab = await driver.openTab(cdp, cleanupTargetUrl, {
+      timeoutMs: 15000,
+      onAttached: attachNetworkMonitor,
+    });
+    // Compatibility for injected drivers that have not yet adopted onAttached.
+    await attachNetworkMonitor(cleanupTab);
+    if (cleanupRestriction) return asRestrictionResult();
+    throwIfAborted();
+
+    if (typeof driver.readTurnState === "function") {
+      const state = await driver.readTurnState(cdp, cleanupTab.sessionId, adapter);
+      throwIfAborted();
+      let restriction = state?.providerRestriction || null;
+      if (!restriction) {
+        const actualUrl = await readCurrentUrl(cdp, cleanupTab.sessionId);
+        throwIfAborted();
+        restriction = classifyProviderRestriction({
+          title: state?.title || "",
+          url: actualUrl || cleanupTargetUrl,
+          text: state?.pageError?.message || "",
+          hasChallenge: driver.isChallengedState?.(state, adapter) === true,
+        });
+      }
+      if (restriction) {
+        cleanupRestriction = restriction;
+        cleanupAbortController.abort();
+        return asRestrictionResult();
+      }
+      if (state?.loggedOut === true || state?.signedOut === true) {
+        return { status: "skipped", reason: "login_required", url: cleanupTargetUrl };
+      }
     }
 
     const script = typeof adapter.buildDeleteConversationJs === "function"
@@ -454,11 +528,14 @@ async function performSessionCleanup({
       return { status: "skipped", reason: "adapter_delete_not_supported", url: cleanupTargetUrl };
     }
 
+    throwIfAborted();
     const evalResult = await cdp.send("Runtime.evaluate", {
       expression: script,
       awaitPromise: true,
       returnByValue: true,
     }, cleanupTab.sessionId);
+    if (cleanupRestriction) return asRestrictionResult();
+    throwIfAborted();
 
     const res = evalResult?.result?.value;
     if (res && res.success) {
@@ -484,12 +561,22 @@ async function performSessionCleanup({
       status: "failed",
       reason: res?.reason || "delete_eval_failed",
       url: cleanupTargetUrl,
-      // Round 18, item 1: pass the adapter's delete diagnostics through so
-      // evidence.sessionCleanup carries them (menu-not-opened vs
-      // item-not-found) instead of only the reason code.
       ...(res?.diagnostics ? { diagnostics: res.diagnostics } : {}),
     };
   } catch (error) {
+    if (cleanupRestriction) return asRestrictionResult();
+    const caughtRestriction = providerRestrictionFromResult({
+      reason: error?.code,
+      evidence: error?.details && typeof error.details === "object"
+        ? error.details
+        : { message: error?.message || String(error) },
+    });
+    if (caughtRestriction) {
+      cleanupRestriction = caughtRestriction;
+      cleanupAbortController.abort();
+      return asRestrictionResult();
+    }
+    if (cleanupSignal?.aborted) return { status: "skipped", reason: "aborted", url: cleanupTargetUrl };
     try {
       if (typeof conversationStore.markDeleted === "function") {
         await conversationStore.markDeleted(home, provider, conversationId, cleanupTargetUrl, "failed");
@@ -504,7 +591,8 @@ async function performSessionCleanup({
       url: cleanupTargetUrl,
     };
   } finally {
-    if (cleanupTab && cleanupTab.targetId) {
+    cleanupNetworkMonitor?.dispose();
+    if (cleanupTab && cleanupTab.targetId && !cleanupRestriction) {
       try {
         await cdp.send("Target.closeTarget", { targetId: cleanupTab.targetId });
       } catch {}
@@ -558,6 +646,20 @@ export async function runCdpTurn({
   deps = {},
 } = {}) {
   const startTime = Date.now();
+  const networkAbortController = new AbortController();
+  const operationSignal = signal
+    ? AbortSignal.any([signal, networkAbortController.signal])
+    : networkAbortController.signal;
+  let networkRestriction = null;
+  let networkMonitor = null;
+  let networkMonitorStatus = { enabled: false, reason: "not_attached" };
+  let preserveProviderPage = false;
+  const onNetworkRestriction = (restriction) => {
+    if (networkRestriction) return;
+    networkRestriction = restriction;
+    preserveProviderPage = true;
+    networkAbortController.abort();
+  };
 
   if (!provider || typeof provider !== "string") {
     throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt, gemini, or claude.");
@@ -607,6 +709,59 @@ export async function runCdpTurn({
     }
   };
   const sleepFn = deps.sleep || defaultSleep;
+
+  const persistGeminiQuarantine = async (restriction, evidence = {}) => {
+    if (!isGeminiAccountRestriction(normalizedProvider, restriction)) return null;
+    const record = makeGeminiQuarantine({
+      triggerTurnId: requestId || normalizedConversationId || "direct-turn",
+      reason: restriction.reason,
+      category: restriction.category,
+      signal: restriction.signal,
+      detectedAt: new Date().toISOString(),
+      message: evidence.message || evidence.title || null,
+      globalStopPending: false,
+    });
+    try {
+      return await writeGeminiQuarantine(effectiveHome, record);
+    } catch (error) {
+      return {
+        ...record,
+        persistenceError: String(error?.code || error?.message || "GEMINI_QUARANTINE_WRITE_FAILED").slice(0, 160),
+      };
+    }
+  };
+
+  if (normalizedProvider === "gemini") {
+    try {
+      const quarantine = await readGeminiQuarantine(effectiveHome);
+      if (quarantine) {
+        return {
+          status: "needs_human",
+          text: "",
+          reason: "gemini_quarantined",
+          evidence: { geminiQuarantine: quarantine, submitted: false },
+          elapsedMs: Date.now() - startTime,
+        };
+      }
+    } catch (error) {
+      return {
+        status: "needs_human",
+        text: "",
+        reason: "gemini_quarantine_state_unreadable",
+        evidence: {
+          geminiQuarantine: {
+            provider: "gemini",
+            reason: "gemini_quarantine_state_unreadable",
+            category: "state_integrity",
+            message: String(error?.code || error?.message || "GEMINI_QUARANTINE_STATE_INVALID").slice(0, 160),
+          },
+          submitted: false,
+        },
+        elapsedMs: Date.now() - startTime,
+      };
+    }
+  }
+
   const enforce = deps.enforceCooldown || enforceCooldown;
   const withSendSlot = deps.withSendSlot || defaultWithSendSlot;
   await enforce(effectiveHome, normalizedProvider, {
@@ -619,7 +774,7 @@ export async function runCdpTurn({
     ...(deps.config?.cooldown !== undefined ? { config: deps.config.cooldown } : {}),
   });
 
-  if (signal?.aborted) {
+  if (operationSignal?.aborted) {
     return {
       status: "failed",
       text: "",
@@ -694,6 +849,10 @@ export async function runCdpTurn({
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
   // unless provider is gemini and a mode was selected or observed).
   let geminiModeResult = null;
+  let lastObservedState = null;
+  let baselineUserTurns = 0;
+  let baselineAnswerTurns = 0;
+  let baselineAnswerText = "";
 
   const withTerminalStatus = (result) => {
     if (!result || typeof result !== "object") return result;
@@ -771,7 +930,7 @@ export async function runCdpTurn({
         turnId: normalizedConversationId,
         conversationId: normalizedConversationId,
         sleep: sleepFn,
-        signal,
+        signal: operationSignal,
         now: deps.lockNow || deps.now,
       });
     }
@@ -783,7 +942,7 @@ export async function runCdpTurn({
       probes: deps.probes,
     });
 
-    if (signal?.aborted) {
+    if (operationSignal?.aborted) {
       return withTerminalStatus({
         status: "failed",
         text: "",
@@ -908,7 +1067,7 @@ export async function runCdpTurn({
           }
         } catch {}
       }
-      if (signal?.aborted) {
+      if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
         throw err;
@@ -916,13 +1075,29 @@ export async function runCdpTurn({
 
       const targetUrl = restoreUrl || adapter.url;
       conversationUrl = targetUrl || "";
-      const tab = await driver.openTab(cdp, targetUrl, { timeoutMs: hardTimeoutMs });
+      const attachNetworkMonitor = async (attachedTab) => {
+        if (networkMonitor || !cdp?.ws || !attachedTab?.sessionId) return;
+        networkMonitor = createProviderNetworkMonitor({
+          cdp,
+          provider: normalizedProvider,
+          onRestriction: onNetworkRestriction,
+        });
+        networkMonitorStatus = await networkMonitor.attach(attachedTab.sessionId);
+      };
+      const tab = await driver.openTab(cdp, targetUrl, {
+        timeoutMs: hardTimeoutMs,
+        onAttached: attachNetworkMonitor,
+      });
       targetId = tab.targetId;
       sessionId = tab.sessionId;
+      // Injected drivers may implement the older openTab signature and ignore
+      // onAttached. Attach as soon as their tab is returned; the default driver
+      // attaches before its first navigation.
+      await attachNetworkMonitor(tab);
       if (typeof onProgress === "function") {
         onProgress({ conversationUrl, targetId });
       }
-      if (signal?.aborted) {
+      if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
         throw err;
@@ -931,9 +1106,9 @@ export async function runCdpTurn({
       await driver.waitForEditor(cdp, sessionId, adapter, {
         timeoutMs: hardTimeoutMs,
         sleep: sleepFn,
-        signal,
+        signal: operationSignal,
       });
-      if (signal?.aborted) {
+      if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
         throw err;
@@ -966,23 +1141,62 @@ export async function runCdpTurn({
       }
 
       let initialState = await driver.readTurnState(cdp, sessionId, adapter);
+      lastObservedState = initialState;
+      if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
       // 续聊时 SPA 历史消息可能晚于编辑器挂载；baseline 读成 0 会把旧消息误当本轮新答案。
       // 短轮询等历史稳定：连续两次采样一致即放行，上限 3s（不阻塞正常发送）。
       if (restoreUrl && (initialState?.userTurns ?? 0) === 0 && (initialState?.answerTurns ?? 0) === 0) {
         const historyDeadline = Date.now() + 3000;
         let previous = initialState;
         while (Date.now() < historyDeadline) {
+          if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
           await sleepFn(400);
+          if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
           const probe = await driver.readTurnState(cdp, sessionId, adapter);
+          if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
           const probeTurns = (probe?.userTurns ?? 0) + (probe?.answerTurns ?? 0);
           const prevTurns = (previous?.userTurns ?? 0) + (previous?.answerTurns ?? 0);
           if (probeTurns > 0 && probeTurns === prevTurns) {
             initialState = probe;
+            lastObservedState = probe;
             break;
           }
           previous = probe;
         }
       }
+      if (initialState?.providerRestriction || driver.isChallengedState?.(initialState, adapter)) {
+        preserveProviderPage = true;
+        const providerRestriction = initialState.providerRestriction || {
+          category: "human_verification",
+          reason: "human_verification_required",
+          signal: "challenge_state",
+        };
+        const geminiQuarantine = await persistGeminiQuarantine(providerRestriction, {
+          message: initialState.pageError?.message || initialState.title || "",
+          title: initialState.title || "",
+        });
+        return withTerminalStatus({
+          status: "needs_human",
+          text: "",
+          reason: providerRestriction.reason,
+          evidence: {
+            title: initialState.title || "",
+            providerRestriction,
+            ...(geminiQuarantine ? { geminiQuarantine } : {}),
+            loggedOut: Boolean(initialState.loggedOut),
+            challenge: Boolean(initialState.hasChallenge),
+          },
+          conversationUrl,
+          browser: {
+            pid: recovery.chrome?.pid ?? null,
+            port: recovery.chrome?.port ?? null,
+            ...browserMode,
+            reused: recovery.action === "ADOPT",
+          },
+          elapsedMs: Date.now() - startTime,
+        });
+      }
+
       if (isConversationInvalidated(
         classifyError,
         initialState?.pageError?.reason,
@@ -1024,9 +1238,9 @@ export async function runCdpTurn({
         });
       }
 
-      const baselineUserTurns = initialState?.userTurns ?? 0;
-      const baselineAnswerTurns = initialState?.answerTurns ?? 0;
-      const baselineAnswerText = initialState?.answerText || "";
+      baselineUserTurns = initialState?.userTurns ?? 0;
+      baselineAnswerTurns = initialState?.answerTurns ?? 0;
+      baselineAnswerText = initialState?.answerText || "";
 
       // F1: Gemini Task mode. Runs after the editor is ready and before
       // any typing (mode is page state; a reload resets to Chat, and the
@@ -1050,11 +1264,12 @@ export async function runCdpTurn({
       // a no-op sleep.
       if (normalizedProvider === "gemini") {
         if (resolvedGeminiMode === "task") {
-          geminiModeResult = await applyGeminiMode(cdp, sessionId, adapter, "task");
+          geminiModeResult = await applyGeminiMode(cdp, sessionId, adapter, "task", { signal: operationSignal });
         } else if (typeof adapter.buildGeminiModeStateJs === "function") {
           const observeAttempts = 10;
           const observeIntervalMs = 500;
           for (let attempt = 0; attempt < observeAttempts; attempt += 1) {
+            if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
             let observed = null;
             try {
               const stateRes = await cdp.send("Runtime.evaluate", {
@@ -1063,30 +1278,35 @@ export async function runCdpTurn({
               }, sessionId);
               observed = stateRes?.result?.value;
             } catch {}
+            if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
             if (observed && typeof observed.mode === "string" && observed.mode !== "unknown") {
               geminiModeResult = { applied: false, already: observed.mode === "chat", mode: observed.mode, step: "observed", typedBeforeClick: null, placeholderVerified: false, placeholder: typeof observed.placeholder === "string" ? observed.placeholder : null };
               break;
             }
             if (!observed || observed.mode !== "unknown") break;
-            if (attempt + 1 < observeAttempts) await sleepFn(observeIntervalMs);
+            if (attempt + 1 < observeAttempts) {
+              await sleepFn(observeIntervalMs);
+              if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
+            }
           }
         }
       }
 
       // 批次 D：在 typePrompt 之前附加文件；失败即终止，绝不带着未上传的附件发 prompt。
+      if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
       if (Array.isArray(files) && files.length > 0) {
         const attachFn = driver.attachFiles || defaultDriver.attachFiles;
         try {
-          const attachResult = await attachFn(cdp, sessionId, adapter, files, { signal, sleep: sleepFn });
+          const attachResult = await attachFn(cdp, sessionId, adapter, files, { signal: operationSignal, sleep: sleepFn });
           attachmentUpload = attachResult?.uploadEvidence ?? null;
           // 多附件批量操作后注入 4-6s 批量节奏（三方裁决 2026-11-24），再进入输入。
           await (deps.pace || defaultPace)("batch", {
-            sleep: sleepFn, signal,
+            sleep: sleepFn, signal: operationSignal,
             // F6: pacing ranges from config (deps.config?.pace).
             ...(deps.config?.pace !== undefined ? { config: deps.config.pace } : {}),
           });
         } catch (attachErr) {
-          if (signal?.aborted || attachErr?.code === "CANCELLED") {
+          if (operationSignal?.aborted || attachErr?.code === "CANCELLED") {
             const err = new Error("Operation cancelled");
             err.code = "CANCELLED";
             throw err;
@@ -1112,7 +1332,7 @@ export async function runCdpTurn({
       const paceFn = deps.pace || defaultPace;
       const paceConfig = deps.config?.pace;
       await paceFn("casual", {
-        sleep: sleepFn, signal,
+        sleep: sleepFn, signal: operationSignal,
         // F6: pacing ranges from config.
         ...(paceConfig !== undefined ? { config: paceConfig } : {}),
       });
@@ -1147,7 +1367,7 @@ export async function runCdpTurn({
         const composerReady = await driver.waitForComposerReady(cdp, sessionId, adapter, {
           timeoutMs: Math.min(15000, hardTimeoutMs),
           sleep: sleepFn,
-          signal,
+          signal: operationSignal,
         });
         if (!composerReady?.ok) {
           const composerCapture = (composerReady?.reason || "").includes("stop_state")
@@ -1175,7 +1395,7 @@ export async function runCdpTurn({
       }
 
       try {
-        typeRes = await driver.typePrompt(cdp, sessionId, adapter, prompt);
+        typeRes = await driver.typePrompt(cdp, sessionId, adapter, prompt, { signal: operationSignal });
       } catch (typeErr) {
         // D6: same capture on a PROMPT_NOT_TYPED rejection, then rethrow
         // unchanged — the capture is evidence, not a retry.
@@ -1185,7 +1405,28 @@ export async function runCdpTurn({
         }
         throw typeErr;
       }
-      if (signal?.aborted) {
+      if (operationSignal?.aborted) {
+        const err = new Error("Operation cancelled");
+        err.code = "CANCELLED";
+        throw err;
+      }
+      // Re-read the provider state after typing and before entering the send
+      // gate. A DOM-only restriction that appears during input must stop the
+      // task before a submit event is dispatched.
+      const preSubmitState = await driver.readTurnState(cdp, sessionId, adapter);
+      lastObservedState = preSubmitState;
+      if (preSubmitState?.providerRestriction) {
+        throw new WfaError("PROVIDER_RESTRICTION_DETECTED", `Provider restriction detected for ${adapter.id}: ${preSubmitState.providerRestriction.category}`, {
+          details: {
+            provider: adapter.id,
+            providerRestriction: preSubmitState.providerRestriction,
+            title: preSubmitState.title || "",
+            url: preSubmitState.url || "",
+            message: preSubmitState.pageError?.message || "",
+          },
+        });
+      }
+      if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
         throw err;
@@ -1193,7 +1434,7 @@ export async function runCdpTurn({
 
       // 输入完成到提交之间再注入一次日常节奏，杜绝 0 间隔击发。
       await paceFn("casual", {
-        sleep: sleepFn, signal,
+        sleep: sleepFn, signal: operationSignal,
         // F6: pacing ranges from config.
         ...(paceConfig !== undefined ? { config: paceConfig } : {}),
       });
@@ -1202,7 +1443,7 @@ export async function runCdpTurn({
       // cloud conversation exists. First use and invalidated replacements
       // both open a new conversation and must use the send gate.
       const submission = await withSendSlot(normalizedProvider, async () => {
-        if (signal?.aborted) {
+        if (operationSignal?.aborted) {
           const err = new Error("Operation cancelled");
           err.code = "CANCELLED";
           throw err;
@@ -1220,7 +1461,7 @@ export async function runCdpTurn({
             : (deps.driver ? null : defaultDriver.verifyAttachments);
           if (reverifyFn) {
             const recheck = await reverifyFn(cdp, sessionId, adapter, files, {
-              signal,
+              signal: operationSignal,
               sleep: sleepFn,
               timeoutMs: 2000,
               intervalMs: 200,
@@ -1277,7 +1518,7 @@ export async function runCdpTurn({
             return { intentError: intentErr, journalFailed: true };
           }
         }
-        if (signal?.aborted) {
+        if (operationSignal?.aborted) {
           if (typeof deps.onSendAborted === "function") {
             await deps.onSendAborted({ provider: normalizedProvider }).catch(() => {});
           }
@@ -1288,7 +1529,7 @@ export async function runCdpTurn({
         }
         try {
           submitStarted = true;
-          const submitResult = await driver.submitTurn(cdp, sessionId, adapter);
+          const submitResult = await driver.submitTurn(cdp, sessionId, adapter, { signal: operationSignal });
           // submitTurn only returns once the send verifiably landed
           // (driver verifies editor-empty / new user turn); stamp the
           // commit from its return, never from intent time. On any
@@ -1319,8 +1560,7 @@ export async function runCdpTurn({
         }
         return { journalFailed: false };
       }, {
-        isNewConversation: !restoreUrl,
-        signal,
+        signal: operationSignal,
         now: deps.staggerNow,
         sleep: deps.staggerSleep,
         random: deps.random || Math.random,
@@ -1373,7 +1613,7 @@ export async function runCdpTurn({
         await onProgress({ conversationUrl, targetId, sendCommittedAt: submittedAt });
       }
 
-      if (signal?.aborted) {
+      if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
         err.sendCommittedAt = submittedAt;
@@ -1396,7 +1636,7 @@ export async function runCdpTurn({
         if (confirmFn) {
           try {
             attachmentPostSubmit = await confirmFn(cdp, sessionId, adapter, files, {
-              signal,
+              signal: operationSignal,
               sleep: sleepFn,
               baselineUserTurns,
               // R40/item 1b — the resource cards themselves can arrive
@@ -1409,7 +1649,7 @@ export async function runCdpTurn({
               cardWaitTimeoutMs: 120000,
             });
           } catch (confirmErr) {
-            if (signal?.aborted || confirmErr?.code === "CANCELLED") throw confirmErr;
+            if (operationSignal?.aborted || confirmErr?.code === "CANCELLED") throw confirmErr;
             attachmentPostSubmit = {
               confirmed: false,
               reason: "confirm_error",
@@ -1462,8 +1702,9 @@ export async function runCdpTurn({
         stallTimeoutMs,
         hardTimeoutMs,
         sleep: sleepFn,
-        signal,
+        signal: operationSignal,
         ...(pauseTracker ? { pauseTracker } : {}),
+        onState: (state) => { lastObservedState = state; },
       });
       let pauseSummary = null;
       if (pauseTracker) {
@@ -1484,7 +1725,7 @@ export async function runCdpTurn({
       if (completionInvalidated) {
         await markConversationInvalid("conversation_invalidated");
       }
-      if (signal?.aborted) {
+      if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
         err.sendCommittedAt = submittedAt;
@@ -1523,6 +1764,11 @@ export async function runCdpTurn({
       const finalReason = completionInvalidated
         ? "conversation_invalidated"
         : (completion.reason ? String(completion.reason).toLowerCase() : "");
+      const completionRestriction = completion?.evidence?.providerRestriction || null;
+      if (completionRestriction) preserveProviderPage = true;
+      const geminiQuarantine = await persistGeminiQuarantine(completionRestriction, {
+        message: completion?.evidence?.message || completion?.evidence?.pageError?.message || "",
+      });
 
       let conversationTurns = null;
       if (
@@ -1558,7 +1804,7 @@ export async function runCdpTurn({
       if (
         cleanupTargetUrl &&
         !restoreUrl &&
-        !signal?.aborted &&
+        !operationSignal?.aborted &&
         cdp
       ) {
         try {
@@ -1572,7 +1818,7 @@ export async function runCdpTurn({
             conversationId: normalizedConversationId,
             conversationStore,
             reportError: reportConversationStoreError,
-            signal,
+            signal: operationSignal,
           });
         } catch (cleanupErr) {
           sessionCleanupEvidence = {
@@ -1581,6 +1827,40 @@ export async function runCdpTurn({
             url: cleanupTargetUrl,
           };
         }
+      }
+
+      const cleanupRestriction = providerRestrictionFromResult({
+        reason: sessionCleanupEvidence?.reason,
+        evidence: sessionCleanupEvidence?.providerRestriction
+          ? { providerRestriction: sessionCleanupEvidence.providerRestriction }
+          : sessionCleanupEvidence,
+      });
+      if (cleanupRestriction) {
+        preserveProviderPage = true;
+        const cleanupGeminiQuarantine = await persistGeminiQuarantine(cleanupRestriction, {
+          message: sessionCleanupEvidence?.message || "",
+        });
+        return withTerminalStatus({
+          status: "needs_human",
+          text: completion.text || "",
+          reason: cleanupRestriction.reason,
+          geminiMode: resolvedGeminiMode,
+          sendCommittedAt: submittedAt,
+          evidence: {
+            ...(completion.evidence || {}),
+            providerRestriction: cleanupRestriction,
+            sessionCleanup: sessionCleanupEvidence,
+            ...(cleanupGeminiQuarantine ? { geminiQuarantine: cleanupGeminiQuarantine } : {}),
+          },
+          conversationUrl,
+          browser: {
+            pid: recovery?.chrome?.pid ?? null,
+            port: recovery?.chrome?.port ?? null,
+            ...browserMode,
+            reused: recovery?.action === "ADOPT",
+          },
+          elapsedMs: Date.now() - startTime,
+        });
       }
 
       // F4 (coordinator wiring): capture provider-produced downloads
@@ -1597,7 +1877,7 @@ export async function runCdpTurn({
         try {
           const downloadFn = deps.downloadAllFromProvider || defaultDownloadAllFromProvider;
           const records = await downloadFn(cdp, sessionId, adapter, {
-            downloadDir, sleep: sleepFn, signal,
+            downloadDir, sleep: sleepFn, signal: operationSignal,
           });
           downloads = Array.isArray(records) && records.length ? records : null;
         } catch (error) {
@@ -1622,6 +1902,7 @@ export async function runCdpTurn({
         ...(downloads ? { downloads } : {}),
         evidence: {
           ...(completion.evidence || {}),
+          ...(geminiQuarantine ? { geminiQuarantine } : {}),
           replacedChars: typeRes?.replacedChars ?? 0,
           // R32 item 3: which source the completion-time URL refresh
           // used ("evaluate" | "targets" | "none") — so a live run can
@@ -1658,13 +1939,46 @@ export async function runCdpTurn({
         elapsedMs: Date.now() - startTime,
       });
     } catch (error) {
+      if (networkRestriction) {
+        preserveProviderPage = true;
+        const observedAnswer = String(lastObservedState?.answerText || "");
+        const observedAnswerBelongs = Boolean(observedAnswer.trim()) && (
+          (Number.isInteger(lastObservedState?.answerTurns) && lastObservedState.answerTurns > baselineAnswerTurns) ||
+          (baselineAnswerText
+            ? observedAnswer.trim() !== String(baselineAnswerText).trim()
+            : Number.isInteger(lastObservedState?.userTurns) && lastObservedState.userTurns > baselineUserTurns)
+        );
+        const geminiQuarantine = await persistGeminiQuarantine(networkRestriction, {
+          message: `HTTP ${networkRestriction.httpStatus || 429}`,
+        });
+        return withTerminalStatus({
+          status: "needs_human",
+          text: observedAnswerBelongs ? observedAnswer : "",
+          reason: networkRestriction.reason,
+          evidence: {
+            providerRestriction: networkRestriction,
+            networkMonitor: networkMonitorStatus,
+            ...(observedAnswerBelongs ? { partialAnswerChars: observedAnswer.length } : {}),
+            ...(geminiQuarantine ? { geminiQuarantine } : {}),
+          },
+          conversationUrl,
+          ...(submittedAt != null ? { sendCommittedAt: submittedAt } : {}),
+          browser: {
+            pid: recovery?.chrome?.pid ?? null,
+            port: recovery?.chrome?.port ?? null,
+            ...browserMode,
+            reused: recovery?.action === "ADOPT",
+          },
+          elapsedMs: Date.now() - startTime,
+        });
+      }
       if (
         restoreUrl &&
         cdp &&
         sessionId &&
         !submitted &&
         submittedAt == null &&
-        !signal?.aborted &&
+        !operationSignal?.aborted &&
         error?.code !== "CANCELLED"
       ) {
         const actualUrl = await readCurrentUrl(cdp, sessionId);
@@ -1691,7 +2005,7 @@ export async function runCdpTurn({
         }
       }
 
-      if (signal?.aborted || error?.code === "CANCELLED") {
+      if (operationSignal?.aborted || error?.code === "CANCELLED") {
         await tryCancelActiveGeneration();
         const committedAt = submittedAt != null ? submittedAt : (error?.sendCommittedAt != null ? error.sendCommittedAt : null);
         return withTerminalStatus({
@@ -1766,14 +2080,23 @@ export async function runCdpTurn({
       }
 
       const committedAt = submittedAt != null ? submittedAt : (error?.sendCommittedAt != null ? error.sendCommittedAt : null);
-      const reasonCode = conversationInvalidated
-        ? "CONVERSATION_INVALIDATED"
-        : (error?.code || classified.code || "unknown_error");
       const baseEvidence = (error?.details && typeof error.details === "object")
         ? error.details
         : { message: error?.message || String(error) };
+      const caughtRestriction = providerRestrictionFromResult({
+        reason: error?.code || classified.code,
+        evidence: baseEvidence,
+      });
+      const reasonCode = conversationInvalidated
+        ? "CONVERSATION_INVALIDATED"
+        : (caughtRestriction?.reason || error?.code || classified.code || "unknown_error");
+      if (caughtRestriction) preserveProviderPage = true;
+      const geminiQuarantine = await persistGeminiQuarantine(baseEvidence.providerRestriction || caughtRestriction || null, {
+        message: baseEvidence.message || baseEvidence.title || "",
+      });
       const evidence = {
         ...baseEvidence,
+        ...(geminiQuarantine ? { geminiQuarantine } : {}),
         ...(typeRes ? { typedChars: typeRes.typedChars, replacedChars: typeRes.replacedChars } : {}),
       };
 
@@ -1803,11 +2126,12 @@ export async function runCdpTurn({
       // leaking. Best-effort: a failed close never fails the turn's
       // error reporting. (keepBrowser stays an accepted option; it no
       // longer changes tab behavior.)
-      if (cdp && targetId && !submitted && !submitStarted) {
+      if (cdp && targetId && !submitted && !submitStarted && !preserveProviderPage) {
         try {
           await cdp.send("Target.closeTarget", { targetId });
         } catch {}
       }
+      networkMonitor?.dispose();
       if (cdp) {
         try {
           cdp.close();
@@ -1981,6 +2305,8 @@ function fanoutEnvelope({ provider, requestId, conversationId, result, error = n
     // (the R35/W3 lossy-layer lesson). fanoutRecordEnvelope strips
     // only text, so it persists to fanout.json.
     ...(result?.repoFallback ? { repoFallback: result.repoFallback } : {}),
+    ...(result?.providerRestriction ? { providerRestriction: result.providerRestriction } : {}),
+    ...(result?.providerStop ? { providerStop: result.providerStop } : {}),
   };
 }
 
@@ -2148,33 +2474,154 @@ export async function runCdpFanout({
   const createdAt = new Date().toISOString();
 
   const results = new Array(normalizedProviders.length).fill(null);
+  const batchController = new AbortController();
+  let providerStop = null;
   let next = 0;
+  const makeHaltedEnvelope = (index) => {
+    const provider = normalizedProviders[index];
+    const requestId = `${requestBase}:${provider}`;
+    const providerConversationId = conversationId ? `${conversationId}:${provider}` : null;
+    return fanoutEnvelope({
+      provider, requestId, conversationId: providerConversationId,
+      result: {
+        status: "needs_human",
+        reason: "provider_restriction_halt",
+        text: "",
+        evidence: { providerStop },
+        providerStop,
+      },
+      completedAt: new Date().toISOString(),
+    });
+  };
   const runOneProvider = async (index) => {
     const provider = normalizedProviders[index];
     const providerRequestId = `${requestBase}:${provider}`;
     const providerConversationId = conversationId ? `${conversationId}:${provider}` : null;
     let envelope;
     try {
+      if (provider === "gemini") {
+        try {
+          const quarantine = await readGeminiQuarantine(home);
+          if (quarantine) {
+            envelope = fanoutEnvelope({
+              provider, requestId: providerRequestId, conversationId: providerConversationId,
+              result: { status: "needs_human", reason: "gemini_quarantined", text: "", evidence: { geminiQuarantine: quarantine, submitted: false } },
+              completedAt: new Date().toISOString(),
+            });
+            envelope._text = envelope.text;
+            results[index] = envelope;
+            return;
+          }
+        } catch (error) {
+          envelope = fanoutEnvelope({
+            provider, requestId: providerRequestId, conversationId: providerConversationId,
+            result: { status: "needs_human", reason: "gemini_quarantine_state_unreadable", text: "", evidence: { message: String(error?.code || error?.message || "GEMINI_QUARANTINE_STATE_INVALID"), submitted: false } },
+            completedAt: new Date().toISOString(),
+          });
+          envelope._text = envelope.text;
+          results[index] = envelope;
+          return;
+        }
+      }
       const result = await turnFn({
         provider, prompt, home: effectiveHome, files,
         conversationId: providerConversationId, mode,
         ...(provider === "gemini" ? { geminiMode } : {}),
         requestId: providerRequestId, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
         deps,
+        signal: batchController.signal,
       });
+      const restriction = providerRestrictionFromResult(result);
+      if (isGeminiAccountRestriction(provider, restriction)) {
+        try {
+          const existingQuarantine = await readGeminiQuarantine(home);
+          if (!existingQuarantine) {
+            await writeGeminiQuarantine(home, makeGeminiQuarantine({
+              triggerTurnId: result?.id ?? result?.turnId ?? providerRequestId,
+              reason: restriction.reason,
+              category: restriction.category,
+              signal: restriction.signal,
+              detectedAt: new Date().toISOString(),
+              message: result?.evidence?.message || "",
+              globalStopPending: false,
+            }));
+          }
+        } catch (error) {
+          result.evidence = {
+            ...(result.evidence && typeof result.evidence === "object" ? result.evidence : {}),
+            geminiQuarantinePersistenceError: String(error?.code || error?.message || "GEMINI_QUARANTINE_WRITE_FAILED").slice(0, 160),
+          };
+        }
+      }
+      if (restriction && !providerStop) {
+        providerStop = {
+          provider,
+          reason: restriction.reason,
+          category: restriction.category,
+          signal: restriction.signal,
+          detectedAt: new Date().toISOString(),
+          triggerTurnId: result?.id ?? result?.turnId ?? null,
+          message: typeof result?.evidence?.message === "string" ? result.evidence.message.slice(0, 300) : null,
+        };
+        batchController.abort();
+      }
+      const effectiveResult = providerStop && result?.reason === "cancelled" && provider !== providerStop.provider
+        ? { status: "needs_human", reason: "provider_restriction_halt", text: "", evidence: { providerStop }, providerStop,
+            ...(result?.sendCommittedAt != null ? { sendCommittedAt: result.sendCommittedAt } : {}) }
+        : (providerStop && restriction === null
+          ? { ...result, providerStop }
+          : (restriction ? { ...result, providerRestriction: restriction, providerStop } : result));
       // R36/item 1 (F8): the fallback runs on the returned result only.
       // result.conversationId is the parent turn's own conversation
       // (carried by the broker runTurn); without it the fallback would
       // start a new conversation and orphan the parent one-off.
-      const withFallback = await applyRepoFallback({
-        result, provider, prompt, parentRequestId: providerRequestId,
+      const withFallback = providerStop
+        ? effectiveResult
+        : await applyRepoFallback({
+        result: effectiveResult, provider, prompt, parentRequestId: providerRequestId,
         conversationId: result?.conversationId ?? providerConversationId,
         mode, settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs,
         maybeRepoFallback,
       });
       envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, result: withFallback, completedAt: new Date().toISOString() });
     } catch (error) {
-      envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, error, completedAt: new Date().toISOString() });
+      const restriction = providerRestrictionFromResult({
+        reason: error?.code,
+        evidence: error?.details && typeof error.details === "object" ? error.details : { message: error?.message || String(error) },
+      });
+      if (isGeminiAccountRestriction(provider, restriction)) {
+        try {
+          const existingQuarantine = await readGeminiQuarantine(home);
+          if (!existingQuarantine) {
+            await writeGeminiQuarantine(home, makeGeminiQuarantine({
+              triggerTurnId: providerRequestId,
+              reason: restriction.reason,
+              category: restriction.category,
+              signal: restriction.signal,
+              detectedAt: new Date().toISOString(),
+              message: error?.message || "",
+              globalStopPending: false,
+            }));
+          }
+        } catch {}
+      }
+      if (restriction && !providerStop) {
+        providerStop = {
+          provider, reason: restriction.reason, category: restriction.category,
+          signal: restriction.signal, detectedAt: new Date().toISOString(), triggerTurnId: null,
+          message: String(error?.message || "").slice(0, 300),
+        };
+        batchController.abort();
+        envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId,
+          result: { status: "needs_human", reason: restriction.reason, text: "", evidence: { ...(error?.details || {}), providerRestriction: restriction }, providerRestriction: restriction, providerStop },
+          completedAt: new Date().toISOString() });
+      } else if (providerStop) {
+        envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId,
+          result: { status: "needs_human", reason: "provider_restriction_halt", text: "", evidence: { providerStop }, providerStop },
+          completedAt: new Date().toISOString() });
+      } else {
+        envelope = fanoutEnvelope({ provider, requestId: providerRequestId, conversationId: providerConversationId, error, completedAt: new Date().toISOString() });
+      }
     }
     envelope._text = envelope.text;
     results[index] = envelope;
@@ -2189,10 +2636,22 @@ export async function runCdpFanout({
     while (next < normalizedProviders.length) {
       const index = next;
       next += 1;
+      if (providerStop) {
+        results[index] = makeHaltedEnvelope(index);
+        continue;
+      }
       await runOneProvider(index);
     }
   });
   await Promise.all(workers);
+  if (providerStop) {
+    for (let index = 0; index < results.length; index += 1) {
+      if (!results[index]) results[index] = makeHaltedEnvelope(index);
+      else if (results[index].reason === "cancelled" && results[index].provider !== providerStop.provider) {
+        results[index] = makeHaltedEnvelope(index);
+      }
+    }
+  }
 
   const record = {
     version: 1, kind: "fanout", runId: String(runId), runDir, createdAt,
@@ -2202,6 +2661,7 @@ export async function runCdpFanout({
     settleMs: settleMs ?? null, stallTimeoutMs: stallTimeoutMs ?? null,
     hardTimeoutMs: hardTimeoutMs ?? null, minIntervalMs: minIntervalMs ?? null,
     state: fanoutRunState(results),
+    ...(providerStop ? { providerStop } : {}),
     results: results.map((envelope) => fanoutRecordEnvelope(envelope)),
   };
   // Attach the answer text only for artifact writing; it is stripped from
@@ -2213,7 +2673,7 @@ export async function runCdpFanout({
     const { _text, ...rest } = envelope;
     return { ...rest, resultPath: savedEntry?.resultPath ?? null };
   });
-  return { runId: String(runId), runDir, state: saved.state, promptSha256, results: publicResults, record: saved };
+  return { runId: String(runId), runDir, state: saved.state, promptSha256, results: publicResults, ...(providerStop ? { providerStop } : {}), record: saved };
 }
 
 // Retry exactly one provider of a recorded fan-out run. The prompt must be
@@ -2236,7 +2696,22 @@ export async function retryFanoutProvider({
   deps = {},
 } = {}) {
   const loaded = record ?? await loadFanoutRecord(runDir);
+  if (loaded.providerStop) {
+    throw new WfaError("FANOUT_PROVIDER_RESTRICTION_HALT",
+      `This fan-out was halted after ${loaded.providerStop.provider} reported a provider restriction. Inspect the provider and explicitly acknowledge the broker stop before starting a new run.`);
+  }
   const normalized = normalizeFanoutProviders([provider])[0];
+  if (normalized === "gemini") {
+    let quarantine;
+    try { quarantine = await readGeminiQuarantine(home); } catch (error) {
+      throw new WfaError("GEMINI_QUARANTINE_STATE_UNREADABLE",
+        `Gemini is blocked because its quarantine state cannot be read: ${error?.code || error?.message || "unknown error"}`);
+    }
+    if (quarantine) {
+      throw new WfaError("GEMINI_QUARANTINED",
+        `Gemini is quarantined since ${quarantine.detectedAt}; inspect the account restriction and run wfa broker release-gemini-quarantine only after explicit approval.`);
+    }
+  }
   const entry = loaded.results.find((item) => item.provider === normalized);
   if (!entry) {
     throw new WfaError("FANOUT_PROVIDER_NOT_FOUND",
