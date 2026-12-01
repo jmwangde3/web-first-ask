@@ -48,6 +48,8 @@
 
    * **用量限制页快失败（D15）**：provider 打开用量限制页而非编辑器时，`wfa` 应在页面沉淀后快失败（原因 `provider_limits_page`），不得等满整个 `--timeout`；限制页是持续的账号状态，不可重试。
 
+   * **登录墙快失败（第 75 轮）**：provider 未登录而非编辑器时，`wfa` 应在等编辑器的轮询里快失败（原因 `login_required`，状态 `needs_human`），不得等满整个 `--timeout`；与编辑器就绪后的登录检查同义（登录后重试），不属于 F14 限制类，不触发 fail-closed。
+
    * **任何风控/限制信号都须第一时间停手并报告用户（F14，第 59 轮）**：任一 provider 出现任一风控或限制信号（用量限制页、账号限制跳转、速率限制、人工验证挑战等）时，当轮须在提交前快失败，不得提交、不得重试、不得重发，fan-out 中其余 provider 仅在未受影响时继续；限制须在 CLI 输出中显著报出（provider、信号、证据标题与 URL），同时进 `--json` 结果与默认开启的 debug 日志，不得只埋在日志里，也不得被 broker/fan-out 路径吞掉；fan-out 总结果顶部须标出受限的 provider。限制类原因（`provider_limits_page`、`provider_restricted`、`provider_rate_limited`、`human_verification_required`）一律不可重试；`login_required` 不属于此类（可登录后重试）。
 
    *第 71 轮补充（F14 信号源）：除 DOM 检测（限制页标题、账号限制跳转）外，turn 还被动监听工作标签页上第一方 Document/XHR/Fetch 响应的 HTTP 429——429 从不渲染可见页面时 DOM 看不见它。信号只影响当轮：编辑器就绪后与提交前各检查一次，命中即以 `provider_rate_limited`（信号 `network_http_429`）快失败；不设全局锁、不停其他 provider、不新增恢复命令。*
