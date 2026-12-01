@@ -754,6 +754,12 @@ export async function runCdpTurn({
   // SEND_UNCONFIRMED error). Carried here so the terminal evidence
   // surfaces them; null unless submitTurn reported any.
   let submitAckSamples = null;
+  // Round 65 (F10): the opt-in input-event trace (driver.installInputTrace
+  // / readInputTrace), read back after submit and carried into the
+  // terminal evidence the same way as the ACK samples; null unless the
+  // trace was enabled (WFA_INPUT_TRACE=1 / deps.inputTrace) and the
+  // read returned a log.
+  let inputTrace = null;
   // F13: which click mechanism submitTurn used ("trusted" or
   // "js-fallback"); carried into the terminal evidence the same way
   // as the ACK samples, so live verification can tell them apart.
@@ -988,37 +994,31 @@ export async function runCdpTurn({
       const ensureAnchor = typeof driver.ensureAnchorTab === "function"
         ? driver.ensureAnchorTab
         : (deps.driver ? null : defaultDriver.ensureAnchorTab);
-      let anchorTargetId = null;
       if (typeof ensureAnchor === "function") {
         // R36/item 6 (N2): the anchor is still ensured (browser
-        // keepalive); its id was only used by the removed work-tab
-        // close, so it is no longer recorded.
-        const anchor = await ensureAnchor(cdp);
-        anchorTargetId = anchor?.targetId ?? null;
+        // keepalive); its id is not recorded — nothing below needs it.
+        await ensureAnchor(cdp);
       }
-      // R37/item 4 (N2): a freshly launched background-mode Chrome is
-      // a real headful window (on-screen at 60-140, 40-100 since round
-      // 61 — the old off-screen -2000,-2000 position was itself a
-      // fingerprint; windowsHide only applies to headless launches) and
-      // Windows may give it the foreground when it is created — R36 live
-      // saw the foreground pid change 35316 -> 29316. Minimize it as soon
-      // as the anchor tab exists, before any navigation: a minimized
-      // window cannot hold the foreground. Only when THIS turn launched
-      // the browser
-      // (SAFE_START) and the effective mode is background; ADOPT is
-      // untouched (that window is already running). Best-effort: a
-      // failed minimize must never fail the turn.
-      if (recovery.action === "SAFE_START" && effectiveMode === "background" && anchorTargetId) {
-        try {
-          const info = await cdp.send("Browser.getWindowForTarget", { targetId: anchorTargetId }).catch(() => null);
-          if (info && typeof info.windowId !== "undefined") {
-            await cdp.send("Browser.setWindowBounds", {
-              windowId: info.windowId,
-              bounds: { windowState: "minimized" },
-            }).catch(() => {});
-          }
-        } catch {}
-      }
+      // Round 65 (D19): the R37/item 4 (N2) minimize is REMOVED. It
+      // minimized a freshly launched background-mode window as soon as
+      // the anchor tab existed, because Windows may give a fresh
+      // headful window the foreground on creation (R36 live saw the
+      // foreground pid change 35316 -> 29316) and "a minimized window
+      // cannot hold the foreground". But round-64 live verification
+      // showed the minimize defeats the round-61/63 on-screen window
+      // goal (D17 exposure ①): during the turn the provider page sees
+      // screenX/screenY = -25600, i.e. the window is off-screen for
+      // the whole interaction — the very fingerprint the on-screen
+      // fixed per-profile position was meant to remove. Foreground
+      // protection is now owned by the round-61 sink (HWND_BOTTOM +
+      // focus restore in launch.js, background mode only), live-verified
+      // on Windows 2026-12-01 and again in round 64 (foreground handle
+      // unchanged during launch). The sink runs at launch for exactly
+      // the SAFE_START launches the minimize covered; if the sink
+      // fails, the launch still succeeds with the window visible at
+      // its fixed position — the accepted round-61 design. So in
+      // background mode the window is never minimized here; ADOPT was
+      // never touched and still is not.
       if (signal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
@@ -1030,6 +1030,34 @@ export async function runCdpTurn({
       const tab = await driver.openTab(cdp, targetUrl, { timeoutMs: hardTimeoutMs });
       targetId = tab.targetId;
       sessionId = tab.sessionId;
+      // Round 65 (F10): opt-in input-event trace. The session exists
+      // before navigation, so this is the injection point the verifier
+      // probes never had — Page.addScriptToEvaluateOnNewDocument runs
+      // on every new document in this target, including the provider
+      // page after navigate. Gated on WFA_INPUT_TRACE=1 (or
+      // deps.inputTrace); best-effort, never fails the turn; zero
+      // impact when off. The log is read back after submit (below) and
+      // carried into the terminal evidence.
+      const inputTraceEnabled = deps.inputTrace === true || process.env.WFA_INPUT_TRACE === "1";
+      if (inputTraceEnabled) {
+        try {
+          const installFn = typeof driver.installInputTrace === "function"
+            ? driver.installInputTrace
+            : (deps.driver ? null : defaultDriver.installInputTrace);
+          if (installFn) await installFn(cdp, sessionId);
+        } catch {}
+      }
+      const readInputTrace = async () => {
+        if (!inputTraceEnabled) return null;
+        try {
+          const readFn = typeof driver.readInputTrace === "function"
+            ? driver.readInputTrace
+            : (deps.driver ? null : defaultDriver.readInputTrace);
+          return readFn ? await readFn(cdp, sessionId) : null;
+        } catch {
+          return null;
+        }
+      };
       if (typeof onProgress === "function") {
         onProgress({ conversationUrl, targetId });
       }
@@ -1414,7 +1442,16 @@ export async function runCdpTurn({
           submitAckSamples = Array.isArray(submitResult?.ackSamples) ? submitResult.ackSamples : null;
           submitClickMechanism = typeof submitResult?.clickMechanism === "string" ? submitResult.clickMechanism : null;
           submitMethod = typeof submitResult?.method === "string" ? submitResult.method : null;
+          // Round 65 (F10): read the input trace now — typing and
+          // clicking are done; the completion poll below involves
+          // neither. Null when the trace is off or the read fails.
+          inputTrace = await readInputTrace();
         } catch (submitErr) {
+          // Round 65 (F10): same read on the failure path — a
+          // SEND_UNCONFIRMED turn still typed and clicked, and its
+          // samples are exactly what settles the ACK question. Best
+          // effort; never masks the original error.
+          inputTrace = await readInputTrace();
           if (["SEND_BUTTON_MISSING", "SEND_BUTTON_DISABLED", "SEND_BUTTON_AMBIGUOUS"].includes(submitErr?.code)) {
             if (typeof deps.onSendAborted === "function") {
               await deps.onSendAborted({ provider: normalizedProvider }).catch(() => {});
@@ -1751,6 +1788,9 @@ export async function runCdpTurn({
           // Round 12, item 3 follow-up: per-poll ACK samples from
           // submitTurn, so a later-delivered answer's wait is visible.
           ...(submitAckSamples ? { ackSamples: submitAckSamples } : {}),
+          // Round 65 (F10): the opt-in input-event trace (keydown /
+          // mouse samples from the work tab), when enabled.
+          ...(inputTrace ? { inputTrace } : {}),
           ...(submitClickMechanism ? { clickMechanism: submitClickMechanism } : {}),
           // Round 61 (D17): which path pressed the upload trigger.
           ...(attachUploadClickMechanism ? { uploadClickMechanism: attachUploadClickMechanism } : {}),
@@ -1852,6 +1892,11 @@ export async function runCdpTurn({
             // submitTurn, so the next fix round can see what the ACK
             // wait observed before it failed.
             ...(Array.isArray(error?.ackSamples) ? { ackSamples: error.ackSamples } : {}),
+            // Round 65 (F10): the opt-in input-event trace, when
+            // enabled — a send_unconfirmed turn still typed and
+            // clicked, and these samples are what settles whether the
+            // keystrokes and the click actually reached the page.
+            ...(inputTrace ? { inputTrace } : {}),
             // F13: which click mechanism was in use when the send went
             // unconfirmed (submitTurn attaches it to the error).
             ...(typeof error?.clickMechanism === "string" ? { clickMechanism: error.clickMechanism } : {}),

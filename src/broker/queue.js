@@ -104,6 +104,12 @@ export function snapshot(scheduler) {
   return {
     runningByProvider,
     runningTotal: scheduler.running.size,
+    // Round 65: the limits themselves, so pacing is verifiable from
+    // the /status output alone — round 64 had to read the source
+    // constants (DEFAULT_MAX_PER_PROVIDER / DEFAULT_MAX_TOTAL) to
+    // confirm 1/2.
+    maxPerProvider: scheduler.maxPerProvider,
+    maxTotal: scheduler.maxTotal,
     queued: [...scheduler.queued.values()].map(item => ({ ...item })),
     // Round 61 (D17): providers fail-closed after a provider-UI failure.
     failClosed: [...(scheduler.failClosed?.values() ?? [])].map(item => ({ ...item })),

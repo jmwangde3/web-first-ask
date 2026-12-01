@@ -284,6 +284,98 @@ export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}
   return tab;
 }
 
+// Round 65 (F10): opt-in input-event trace for the work tab.
+//
+// Rounds 56 and 64 never obtained event-level samples (per-char
+// keydown, mouse trajectory) because the only listener anyone attached
+// was the LOCAL VERIFIER's own probe script — it enumerated sessions
+// before the work tab existed and attached to anchor/about:blank
+// sessions, never the work tab. There was no product code that injected
+// a listener at all (no Page.addScriptToEvaluateOnNewDocument and no
+// __wfaInputLog anywhere in src/ or tests/).
+//
+// The fix: install the listener on the work tab's session right after
+// openTab returns (the session exists before navigation), via
+// Page.addScriptToEvaluateOnNewDocument (runs on every new document in
+// this target, including the provider page after navigation) plus a
+// Runtime.evaluate on the current document (covers the already-loaded
+// page). The engine gates this on WFA_INPUT_TRACE=1 (or deps.inputTrace)
+// and reads the log back after submit into the turn evidence; it is
+// diagnostic only, best-effort, and zero-impact when off. It is NOT
+// installed in attachTab — that serves every tab (anchor, cleanup,
+// login, read) and injecting into all of them would be wrong.
+const INPUT_TRACE_CAP = 500;
+const INPUT_TRACE_SCRIPT = `(() => {
+  if (window.__wfaInputLog) return "already-installed";
+  const log = { keydown: [], mousemove: [], mousedown: [], mouseup: [], installedAt: Date.now() };
+  window.__wfaInputLog = log;
+  const push = (kind, entry) => { const arr = log[kind]; if (arr.length < ${INPUT_TRACE_CAP}) arr.push(entry); };
+  let moveCount = 0;
+  window.addEventListener("keydown", (event) => push("keydown", { t: Date.now(), key: event.key, code: event.code }), true);
+  window.addEventListener("mousemove", (event) => {
+    // Sampled 1-in-5: raw mousemove fires far more often than any
+    // other event, and the 500-entry cap must span the whole turn,
+    // not just the first mouse move.
+    moveCount += 1;
+    if (moveCount % 5 === 0) push("mousemove", { t: Date.now(), x: event.clientX, y: event.clientY });
+  }, true);
+  window.addEventListener("mousedown", (event) => push("mousedown", { t: Date.now(), x: event.clientX, y: event.clientY, button: event.button }), true);
+  window.addEventListener("mouseup", (event) => push("mouseup", { t: Date.now(), x: event.clientX, y: event.clientY, button: event.button }), true);
+  return "installed";
+})()`;
+
+export async function installInputTrace(cdp, sessionId) {
+  let installed = false;
+  try {
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: INPUT_TRACE_SCRIPT }, sessionId);
+    installed = true;
+  } catch {}
+  try {
+    await cdp.send("Runtime.evaluate", { expression: INPUT_TRACE_SCRIPT, returnByValue: true }, sessionId);
+    installed = true;
+  } catch {}
+  return installed;
+}
+
+export async function readInputTrace(cdp, sessionId) {
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: "window.__wfaInputLog ?? null",
+      returnByValue: true,
+    }, sessionId);
+    const log = res?.result?.value;
+    if (!log || typeof log !== "object") return null;
+    const arrays = {
+      keydown: Array.isArray(log.keydown) ? log.keydown : [],
+      mousemove: Array.isArray(log.mousemove) ? log.mousemove : [],
+      mousedown: Array.isArray(log.mousedown) ? log.mousedown : [],
+      mouseup: Array.isArray(log.mouseup) ? log.mouseup : [],
+    };
+    // Evidence stays compact: the mouse path keeps its first and last
+    // 100 samples (enough to see whether the trajectory moved), the
+    // low-frequency kinds are kept whole.
+    const moves = arrays.mousemove;
+    const mousemove = moves.length > 200
+      ? [...moves.slice(0, 100), ...moves.slice(-100)]
+      : moves;
+    return {
+      counts: {
+        keydown: arrays.keydown.length,
+        mousemove: arrays.mousemove.length,
+        mousedown: arrays.mousedown.length,
+        mouseup: arrays.mouseup.length,
+      },
+      keydown: arrays.keydown,
+      mousedown: arrays.mousedown,
+      mouseup: arrays.mouseup,
+      mousemove,
+      ...(moves.length > 200 ? { mousemoveTruncated: true } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function waitForEditor(cdp, sessionId, adapter, {
   timeoutMs = 60000,
   pollIntervalMs = 200,

@@ -252,6 +252,11 @@ export async function recoverBrowser(options = {}) {
         chromePid: owner?.pid ?? current.lock.chromePid,
         chromeStartedAt: owner?.creationDate ?? current.lock.chromeStartedAt,
         chromePath: owner?.executablePath ?? current.lock.chromePath,
+        // Round 65: same hygiene as the SAFE_START ready write — a
+        // lock whose requestedDebugPort was left at 0 (launching-phase
+        // write, or an older wfa) must not keep misleading readers
+        // after the browser is adopted; fall back to the actual port.
+        requestedDebugPort: current.lock.requestedDebugPort || active.port,
         actualDebugPort: active.port,
       };
       if (!Number.isSafeInteger(updated.chromePid) || updated.chromePid <= 0 ||
@@ -296,6 +301,10 @@ export async function recoverBrowser(options = {}) {
     const launching = {
       schema: 1, phase: "launching", ...broker, chromeLaunchId: randomUUID(),
       chromePid: null, chromeStartedAt: null, chromePath: chromePath ?? process.env.WFA_CHROME_PATH ?? null,
+      // Round 65: requestedDebugPort is 0 here ONLY because the port is
+      // picked inside launchChrome, after this lock is written — it
+      // means "not yet picked", not "port 0". The ready write below
+      // replaces it with the port launchChrome actually picked.
       userDataDir: path.resolve(paths.profileDir), requestedDebugPort: 0,
       actualDebugPort: null, wfaVersion: getWfaVersion(),
     };
@@ -304,6 +313,14 @@ export async function recoverBrowser(options = {}) {
     const ready = {
       ...launching, phase: "ready", chromePid: started.pid,
       chromeStartedAt: started.creationDate, chromePath: started.executablePath,
+      // Round 65 (evidence hygiene): the old code spread ...launching
+      // and never overwrote requestedDebugPort, so the persisted lock
+      // always showed 0 while actualDebugPort held the real port —
+      // round 64 live: anyone checking "port is not 0" was misled.
+      // launchChrome returns the picked port as debugPort (= the
+      // requested port); fall back to actualDebugPort for callers that
+      // only report the latter.
+      requestedDebugPort: started.debugPort ?? started.actualDebugPort,
       actualDebugPort: started.actualDebugPort,
     };
     await tools.writeLockAtomic(paths.lock, ready);

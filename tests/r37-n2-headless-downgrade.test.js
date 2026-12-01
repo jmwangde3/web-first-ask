@@ -196,7 +196,13 @@ test("R37/item 4 N2: ask result without a browser block falls back to the reques
   assert.equal("browser" in parsed, false);
 });
 
-// --- (3) engine: freshly launched background Chrome is minimized ---
+// --- (3) engine: background Chrome is NOT minimized (round 65, D19) ---
+// The R37 minimize is removed: round-64 live verification showed it put
+// screenX/screenY at -25600 during the turn, defeating the round-61/63
+// on-screen window goal (D17 exposure ①). Foreground protection is now
+// owned by the round-61 sink (launch.js). The mock still records
+// Browser.getWindowForTarget / Browser.setWindowBounds calls so a
+// regression that reintroduces either is caught here.
 
 function makeCdp(tracker) {
   return {
@@ -254,14 +260,17 @@ async function runTurn({ provider, mode, recoveryAction, tracker = {} }) {
   return { result, recoverMode, tracker };
 }
 
-test("R37/item 4 N2: SAFE_START + downgraded background minimizes the fresh window", async () => {
+test("R37/item 4 N2, round 65 (D19): SAFE_START + downgraded background does NOT minimize the fresh window", async () => {
   const { result, recoverMode, tracker } = await runTurn({ provider: "chatgpt", mode: "headless", recoveryAction: "SAFE_START" });
   assert.equal(result.status, "needs_human");
   assert.equal(recoverMode, "background");
   assert.equal(result.browser.mode, "background");
   assert.equal(result.browser.modeRequested, "headless");
-  assert.equal(tracker.setBoundsCalls.length, 1);
-  assert.deepEqual(tracker.setBoundsCalls[0], { windowId: 7, bounds: { windowState: "minimized" } });
+  // Round 65: no window lookup and no minimize — the window stays
+  // on-screen at its fixed per-profile position; the round-61 sink
+  // owns foreground protection instead.
+  assert.equal(tracker.windowForTargetCalls.length, 0);
+  assert.equal(tracker.setBoundsCalls.length, 0);
 });
 
 test("R37/item 4 N2: ADOPT never minimizes (the window is already running)", async () => {
@@ -270,17 +279,20 @@ test("R37/item 4 N2: ADOPT never minimizes (the window is already running)", asy
   assert.equal(tracker.setBoundsCalls.length, 0);
 });
 
-test("R37/item 4 N2: SAFE_START + plain background also minimizes; headless Gemini does not", async () => {
+test("R37/item 4 N2, round 65 (D19): SAFE_START + plain background does not minimize either; headless Gemini does not", async () => {
   const background = await runTurn({ provider: "chatgpt", mode: "background", recoveryAction: "SAFE_START" });
-  assert.equal(background.tracker.setBoundsCalls.length, 1);
-  assert.deepEqual(background.tracker.setBoundsCalls[0].bounds, { windowState: "minimized" });
+  assert.equal(background.tracker.windowForTargetCalls.length, 0);
+  assert.equal(background.tracker.setBoundsCalls.length, 0);
 
   const gemini = await runTurn({ provider: "gemini", mode: "headless", recoveryAction: "SAFE_START" });
   assert.equal(gemini.result.browser.mode, "headless");
   assert.equal(gemini.tracker.setBoundsCalls.length, 0);
 });
 
-test("R37/item 4 N2: a failed window lookup never fails the turn", async () => {
+test("R37/item 4 N2, round 65 (D19): no window lookup happens at all in background SAFE_START", async () => {
+  // The lookup itself is gone, so even a failing lookup cannot affect
+  // the turn — the old failWindowLookup tripwire is kept to prove the
+  // call site is dead, not merely error-tolerant.
   const { result, tracker } = await runTurn({
     provider: "chatgpt",
     mode: "headless",
@@ -289,5 +301,6 @@ test("R37/item 4 N2: a failed window lookup never fails the turn", async () => {
   });
   assert.equal(result.status, "needs_human");
   assert.equal(result.browser.mode, "background");
+  assert.equal(tracker.windowForTargetCalls.length, 0);
   assert.equal(tracker.setBoundsCalls.length, 0);
 });

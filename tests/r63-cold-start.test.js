@@ -141,6 +141,89 @@ test("r63: launchChrome still times out with CHROME_ACTIVE_PORT_TIMEOUT when nei
 // killed afterwards. Never hardcodes 9222: launchChrome picks the first
 // free fixed port itself.
 
+// Round 65: retry the profile removal with backoff. On Windows a Chrome
+// child can still hold a profile file (en-US-10-2.bdic) after the main
+// pid exits — taskkill /T kills the tree but file handles release
+// asynchronously — so an immediate rm fails EBUSY (round-64 live,
+// reproduced 3/3; the startup assertions themselves passed). The retry
+// belongs here, not in terminateProcessAndWait: even a perfect
+// process-tree wait cannot guarantee the OS released the handle the
+// instant the last child exits, and no other terminateProcessAndWait
+// caller removes a profile. Same retryable codes as renameWithLockRetry
+// (src/browser/lock.js): EPERM/EBUSY/EACCES. Delays 100, 200, 400, 800,
+// 800, 800, 800 ms — ~3.9 s worst case, inside the 20 s test timeout.
+const RM_RETRYABLE_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+
+async function rmWithRetry(target, {
+  attempts = 8,
+  remove = rm,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  let delayMs = 100;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await remove(target, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const retryable = RM_RETRYABLE_CODES.has(error?.code);
+      if (!retryable || attempt === attempts) throw error;
+      await sleep(delayMs);
+      delayMs = Math.min(delayMs * 2, 800);
+    }
+  }
+}
+
+test("r65: rmWithRetry retries EBUSY then succeeds", async () => {
+  let calls = 0;
+  const delays = [];
+  const remove = async () => {
+    calls += 1;
+    if (calls <= 2) {
+      const error = new Error("resource busy");
+      error.code = "EBUSY";
+      throw error;
+    }
+  };
+  await rmWithRetry("/fake/profile", {
+    remove,
+    sleep: async (ms) => { delays.push(ms); },
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [100, 200]);
+});
+
+test("r65: rmWithRetry gives up after the last attempt", async () => {
+  let calls = 0;
+  const delays = [];
+  const remove = async () => {
+    calls += 1;
+    const error = new Error("resource busy");
+    error.code = "EBUSY";
+    throw error;
+  };
+  await assert.rejects(
+    rmWithRetry("/fake/profile", { remove, sleep: async (ms) => { delays.push(ms); } }),
+    (error) => error?.code === "EBUSY",
+  );
+  assert.equal(calls, 8);
+  assert.deepEqual(delays, [100, 200, 400, 800, 800, 800, 800]);
+});
+
+test("r65: rmWithRetry does not retry a non-retryable error", async () => {
+  let calls = 0;
+  const remove = async () => {
+    calls += 1;
+    const error = new Error("not found");
+    error.code = "ENOENT";
+    throw error;
+  };
+  await assert.rejects(
+    rmWithRetry("/fake/profile", { remove, sleep: async () => {} }),
+    (error) => error?.code === "ENOENT",
+  );
+  assert.equal(calls, 1);
+});
+
 test("r63: launchChrome cold-starts a real Chrome with a fixed port (smoke)", async (t) => {
   let chromePath;
   try {
@@ -153,7 +236,9 @@ test("r63: launchChrome cold-starts a real Chrome with a fixed port (smoke)", as
   let pid = null;
   t.after(async () => {
     if (pid) await terminateProcessAndWait(pid).catch(() => {});
-    await rm(profileDir, { recursive: true, force: true });
+    // Round 65: retry — a Chrome child may still hold en-US-10-2.bdic
+    // after the main pid exits (EBUSY on Windows, round 64).
+    await rmWithRetry(profileDir);
   });
   const launched = await launchChrome({
     profileDir,

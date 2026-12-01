@@ -254,6 +254,10 @@ test("HTTP authentication, completion, runner exception, release, and shutdown",
   assert.equal(failed.reason, "TEST_FAIL");
   const statusRes = await request(record, "GET", "/status");
   assert.equal(statusRes.json.scheduler.runningTotal, 0);
+  // Round 65: the scheduler limits are exposed in the status output
+  // itself (round 64 had to read the source constants to confirm 1/2).
+  assert.equal(statusRes.json.scheduler.maxPerProvider, 1);
+  assert.equal(statusRes.json.scheduler.maxTotal, 2);
   assert.equal(statusRes.json.port, server.port);
   assert.equal(statusRes.json.url, server.url);
   assert.equal((await request(record, "POST", "/shutdown")).status, 202);

@@ -161,8 +161,28 @@ test("SAFE_START writes launching before spawn then ready", async () => {
   assert.equal(output.action, "SAFE_START");
   assert.deepEqual(ctx.writes.map((item) => item.phase), ["launching", "ready"]);
   assert.equal(ctx.writes[1].chromePid, 9009);
+  // Round 65: the launching write cannot know the port yet (picked
+  // inside launchChrome), so it stays 0; the ready write carries the
+  // real port. This mock returns no debugPort field, so the ready
+  // lock falls back to actualDebugPort.
+  assert.equal(ctx.writes[0].requestedDebugPort, 0);
+  assert.equal(ctx.writes[1].requestedDebugPort, active.port);
+  assert.equal(ctx.writes[1].actualDebugPort, active.port);
   assert.equal(ctx.writes[0].wfaVersion, getWfaVersion());
   assert.equal(output.evidence.assumedUncollectedWork, true);
+});
+
+test("SAFE_START ready lock carries the requested port launchChrome picked", async () => {
+  const ctx = injectedRecovery({ status: "missing", lock: null });
+  ctx.probes.launchChrome = async () => {
+    ctx.calls.launches += 1;
+    return { pid: 9009, creationDate: started, executablePath: processInfo.executablePath,
+      debugPort: 39200, actualDebugPort: 39200, wsPath: active.wsPath, userDataDir: profileDir };
+  };
+  const output = await recoverBrowser({ home: "/tmp/wfa-fake", probes: ctx.probes });
+  assert.equal(output.action, "SAFE_START");
+  assert.equal(ctx.writes[1].requestedDebugPort, 39200);
+  assert.equal(ctx.writes[1].actualDebugPort, 39200);
 });
 
 test("ADOPT launching fills pid and never starts another Chrome", async () => {
@@ -175,6 +195,11 @@ test("ADOPT launching fills pid and never starts another Chrome", async () => {
   assert.equal(ctx.writes[0].phase, "ready");
   assert.equal(ctx.writes[0].chromePid, processInfo.pid);
   assert.equal(ctx.writes[0].chromeStartedAt, started);
+  // Round 65: the launching fixture's requestedDebugPort is 0; adopting
+  // the browser repairs it to the actual port instead of persisting the
+  // misleading 0.
+  assert.equal(ctx.writes[0].requestedDebugPort, active.port);
+  assert.equal(ctx.writes[0].actualDebugPort, active.port);
 });
 
 test("SAFE_START kill requires second identity verification", async () => {
