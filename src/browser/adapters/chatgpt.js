@@ -1,5 +1,11 @@
 export const id = "chatgpt";
 export const url = "https://chatgpt.com/";
+// Round 71 (neon): provider-native Temporary Chat URL — a one-shot
+// ChatGPT turn that leaves no conversation behind. Used by the engine
+// when --temp-chat is passed and no conversation is being restored;
+// Gemini has no such URL and enables temp chat via its toolbar button
+// instead (see gemini.js buildLocateTempChatButtonJs).
+export const temporaryChatUrl = "https://chatgpt.com/?temporary-chat=true";
 export const editorSelector = '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea#mobile-composer-prompt, [role="textbox"][contenteditable="true"]';
 // 真机核实（2026-11-24）：生成中的停止按钮 aria-label 是「停止」（中文 UI），
 // 既没有 data-testid="stop-button" 也不在 <main> 内；旧选择器导致 stopVisible 恒为 false。

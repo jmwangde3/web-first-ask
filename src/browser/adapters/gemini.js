@@ -30,6 +30,42 @@ export const turnChallengeTitlePattern = /please wait|just a moment|checking you
 // widens the match, never narrows it.
 export const limitsTitlePattern = /查看服务使用限制|service usage limit/i;
 
+// Round 71 (neon patches 35–39): provider-native Temporary Chat for
+// one-shot turns — a Gemini turn that leaves no conversation behind.
+// The button is located first (rect probe, so the driver can deliver a
+// trusted click); the in-page click below is only the fallback when no
+// rect is available. Selectors are bilingual (EN/ZH) + data-test-id,
+// same shape as the other bilingual selectors in this file.
+export const tempChatButtonSelector = [
+  'button[aria-label*="Temporary chat" i]',
+  'button[aria-label*="临时对话"]',
+  'button[aria-label*="臨時對話"]',
+  'button[data-test-id*="temp-chat"]',
+  'button[data-test-id*="temporary-chat"]',
+].join(", ");
+
+export function buildLocateTempChatButtonJs() {
+  return `(() => {
+  const btn = document.querySelector(${JSON.stringify(tempChatButtonSelector)});
+  if (!btn) return { found: false, active: false };
+  const active = btn.getAttribute("aria-pressed") === "true" || /temporary/i.test(String(location.href || ""));
+  const rect = typeof btn.getBoundingClientRect === "function" ? btn.getBoundingClientRect() : null;
+  const x = rect && rect.width > 0 && rect.height > 0 ? Math.round(rect.left + rect.width / 2) : null;
+  const y = rect && rect.width > 0 && rect.height > 0 ? Math.round(rect.top + rect.height / 2) : null;
+  return { found: true, active, x, y };
+})()`;
+}
+
+export function buildEnableTempChatJs() {
+  return `(() => {
+  const btn = document.querySelector(${JSON.stringify(tempChatButtonSelector)});
+  if (!btn) return { applied: false, reason: "temp_chat_button_not_found" };
+  const wasActive = btn.getAttribute("aria-pressed") === "true";
+  if (!wasActive && typeof btn.click === "function") btn.click();
+  return { applied: true, alreadyActive: wasActive };
+})()`;
+}
+
 // ---------------------------------------------------------------------------
 // F1 — Gemini Chat/Task mode (2026-11-26).
 // Selectors carried over verbatim from the removed src/gemini-mode.js
@@ -946,6 +982,36 @@ export function buildReadStateJs() {
     }
   }
 
+  // Round 71 (neon patch 39): a Gemini still thinking — model thoughts
+  // open, or a tool call in progress — shows no stop button, so the
+  // stop check above reports idle while generation continues. The busy
+  // elements below are the same signal neon reads: a busy model-thoughts
+  // block, a thinking indicator, or a tool-call card/status. Each match
+  // must be genuinely busy (aria-busy="true", the thinking class, or a
+  // spinner child) AND visible (non-zero rect); a stale hidden node
+  // never counts. busySignals names the kinds that matched, so the
+  // engine evidence can say WHY the turn was still busy. D5/D6 area:
+  // a still-thinking Gemini must not be mistaken for done.
+  const busySignals = [];
+  if (!stopVisible) {
+    const busyScope = last || document;
+    if (busyScope && typeof busyScope.querySelectorAll === "function") {
+      const busyEls = busyScope.querySelectorAll('model-thoughts[aria-busy="true"], .thinking-indicator, tool-call-card, .tool-call-status');
+      for (const b of busyEls) {
+        const isThoughtsBusy = typeof b.getAttribute === "function" && b.getAttribute("aria-busy") === "true";
+        const isThinkingClass = typeof b.className === "string" && /thinking-indicator/.test(b.className);
+        const hasSpinner = typeof b.querySelector === "function" && Boolean(b.querySelector('mat-progress-spinner, .spinner, [class*="spin"], [class*="pulse"]'));
+        if (!isThoughtsBusy && !isThinkingClass && !hasSpinner) continue;
+        const br = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect() : null;
+        if (!br || (br.width > 0 && br.height > 0)) {
+          stopVisible = true;
+          const kind = isThoughtsBusy ? "model-thoughts" : (isThinkingClass ? "thinking-indicator" : "tool-call");
+          if (busySignals.indexOf(kind) === -1) busySignals.push(kind);
+        }
+      }
+    }
+  }
+
   const title = document.title || "";
   const hasChallenge = Boolean(
     document.querySelector('input[type="password"]') ||
@@ -997,6 +1063,7 @@ export function buildReadStateJs() {
     modelTextChars,
     answerTextFull,
     stopVisible,
+    busySignals,
     editorEmpty,
     title,
     hasChallenge,

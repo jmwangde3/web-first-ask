@@ -265,7 +265,7 @@ export async function attachTab(cdp, targetId, { timeoutMs = 60000, hostTimezone
   return { targetId, sessionId, hostTimezone: hostTz, timezoneOverridden, focusEmulation };
 }
 
-export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}) {
+export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone, onAttached } = {}) {
   const targetResult = await cdp.send(
     "Target.createTarget",
     { url: "about:blank", background: true },
@@ -278,6 +278,15 @@ export async function openTab(cdp, url, { timeoutMs = 60000, hostTimezone } = {}
   const { targetId } = targetResult;
 
   const tab = await attachTab(cdp, targetId, { timeoutMs, hostTimezone });
+  // Round 71: optional attach hook — runs after the session exists and
+  // before the first navigation, so a listener (e.g. the passive 429
+  // monitor) sees the initial document request. Best-effort: a hook
+  // failure never fails the tab open; the caller owns its own errors.
+  if (typeof onAttached === "function") {
+    try {
+      await onAttached(tab);
+    } catch {}
+  }
   if (url) {
     await cdp.send("Page.navigate", { url }, tab.sessionId);
   }
@@ -374,6 +383,63 @@ export async function readInputTrace(cdp, sessionId) {
   } catch {
     return null;
   }
+}
+
+// Round 71 (neon patches 35–39): enable provider-native Temporary Chat
+// on the work tab — a one-shot turn that leaves no conversation behind.
+// The adapter locates the toolbar button first; when it reports a
+// visible rect, the button is pressed with a trusted click
+// (dispatchTrustedClick, isTrusted: true — the same primitive the
+// Gemini mode switch and upload trigger use), never with a synthetic
+// in-page .click(). The in-page enable JS is only the fallback when
+// no rect is available. Returns { applied, clickPath } where clickPath
+// is "already_active" | "trusted" | "fallback_dom_click" (null when
+// nothing applied). Best-effort like the other driver helpers: a
+// missing button is { applied: false }, never a throw — the engine
+// treats it as "temp chat not applied" and the turn proceeds normally.
+// clickFn is injectable for tests; production always passes the
+// trusted-click primitive.
+export async function enableTempChat(cdp, sessionId, adapter, {
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  signal,
+  clickFn = null,
+} = {}) {
+  if (signal?.aborted) {
+    const err = new Error("Operation cancelled");
+    err.code = "CANCELLED";
+    throw err;
+  }
+  if (typeof adapter?.buildLocateTempChatButtonJs === "function") {
+    try {
+      const locRes = await cdp.send("Runtime.evaluate", {
+        expression: adapter.buildLocateTempChatButtonJs(),
+        returnByValue: true,
+      }, sessionId);
+      const loc = locRes?.result?.value;
+      if (loc?.found && loc?.active) {
+        return { applied: true, clickPath: "already_active" };
+      }
+      if (loc?.found && Number.isFinite(loc.x) && Number.isFinite(loc.y)) {
+        const click = clickFn || dispatchTrustedClick;
+        await click(cdp, sessionId, { x: loc.x, y: loc.y }, { sleep });
+        await sleep(200);
+        return { applied: true, clickPath: "trusted" };
+      }
+    } catch {}
+  }
+  if (typeof adapter?.buildEnableTempChatJs === "function") {
+    try {
+      const res = await cdp.send("Runtime.evaluate", {
+        expression: adapter.buildEnableTempChatJs(),
+        returnByValue: true,
+      }, sessionId);
+      const val = res?.result?.value;
+      if (val?.applied) {
+        return { applied: true, clickPath: val.alreadyActive ? "already_active" : "fallback_dom_click" };
+      }
+    } catch {}
+  }
+  return { applied: false, clickPath: null };
 }
 
 export async function waitForEditor(cdp, sessionId, adapter, {

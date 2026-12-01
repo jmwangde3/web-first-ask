@@ -212,6 +212,9 @@ export function createCdpRunner({
         ...(turn?.geminiMode === "chat" || turn?.geminiMode === "task"
           ? { geminiMode: turn.geminiMode }
           : {}),
+        // Round 71 (neon): Temporary Chat — forwarded to runCdpTurn
+        // only when explicitly true, like the geminiMode flow above.
+        ...(turn?.tempChat === true ? { tempChat: true } : {}),
         ...(typeof turn?.downloadDir === "string" && turn.downloadDir.trim()
           ? { downloadDir: turn.downloadDir }
           : {}),

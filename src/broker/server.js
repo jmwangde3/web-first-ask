@@ -43,6 +43,13 @@ export function computeRequestHash(turn, promptSha256) {
       // silent idempotent replay of the old turn.
       turn.geminiMode ?? null,
       turn.downloadDir ?? null,
+      // Round 71: tempChat is turn-affecting too — a retry of the same
+      // requestId with tempChat true is a different request (409), not
+      // a silent replay of the old turn. Only a true value joins the
+      // fingerprint, so a default/missing tempChat hashes exactly as
+      // before (stored request records keep replaying) — the same
+      // shape-preserving rule as the files list below.
+      ...(turn.tempChat === true ? [true] : []),
       // Neon hotfix alignment (D3): files are request-affecting too — a
       // retry with different attachments must 409, not replay the old turn.
       // Only non-empty file lists join the fingerprint, so a no-files turn
@@ -102,6 +109,7 @@ function restoreTurnFromStore(record, fallbackCreatedAt) {
     chromePath: null,
     geminiMode: record.geminiMode ?? null,
     downloadDir: record.downloadDir ?? null,
+    tempChat: record.tempChat ?? null,
     prompt: "",
     promptPreview: record.promptPreview ?? "",
     createdAt: record.createdAt ?? fallbackCreatedAt,
@@ -459,6 +467,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         // (invalid values -> INVALID_ARGUMENT -> 400), never defaults them.
         ...(body.geminiMode !== undefined ? { geminiMode: body.geminiMode } : {}),
         ...(body.downloadDir !== undefined ? { downloadDir: body.downloadDir } : {}),
+        // Round 71 (neon): tempChat is forwarded like geminiMode —
+        // createTurn validates it (invalid values -> INVALID_ARGUMENT
+        // -> 400), never defaults it.
+        ...(body.tempChat !== undefined ? { tempChat: body.tempChat } : {}),
         // F8: forward attachment paths so a broker-routed turn can carry
         // files (the F8 zip fallback attaches the repo archive).
         ...(Array.isArray(body.files) && body.files.length ? { files: body.files } : {}),

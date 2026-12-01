@@ -18,6 +18,7 @@ import { DEFAULT_MIN_INTERVAL_MS, enforceCooldown, recordLastTurn } from "../bro
 import { acquireTurnLock } from "../broker/turn-lock.js";
 import { pace as defaultPace } from "../browser/pacer.js";
 import { withSendSlot as defaultWithSendSlot } from "../browser/stagger.js";
+import { createProviderNetworkMonitor as defaultCreateNetworkMonitor } from "../browser/network-monitor.js";
 import { downloadAllFromProvider as defaultDownloadAllFromProvider } from "../browser/downloads.js";
 import { createPauseTracker, summarizePauses, appendPauseEvents } from "../stall-measurement.js";
 import { captureComposerState, appendComposerCapture } from "../browser/composer-capture.js";
@@ -619,6 +620,12 @@ export async function runCdpTurn({
   // only valid with --provider gemini). "chat" is the opt-out. This is
   // NOT the window mode — that is `mode` above.
   geminiMode,
+  // Round 71 (neon): provider-native Temporary Chat for a one-shot
+  // turn — the turn leaves no conversation behind. Opt-in only
+  // (--temp-chat, default off); never combined with --conversation-id
+  // (the CLI rejects that). ChatGPT navigates to its temporary-chat
+  // URL; Gemini enables it via the toolbar button after the tab opens.
+  tempChat = false,
   chromePath,
   settleMs = 4000,
   stallTimeoutMs = 420000,
@@ -931,6 +938,37 @@ export async function runCdpTurn({
     let cdp = null;
     let sessionId = null;
     conversationUrl = adapter.url || "";
+    // Round 71 (main): the passive 429 monitor's state lives OUTSIDE
+    // the try below — a `let` inside try is block-scoped and invisible
+    // to the finally that disposes the monitor. The attach function
+    // itself is defined here too so both the try body and the finally
+    // share the same bindings.
+    let networkRestriction = null;
+    let networkMonitor = null;
+    const createNetworkMonitor = deps.createNetworkMonitor || defaultCreateNetworkMonitor;
+    const attachNetworkMonitor = async (attachedTab) => {
+      if (networkMonitor || !cdp?.ws || !attachedTab?.sessionId) return;
+      try {
+        networkMonitor = createNetworkMonitor({
+          cdp,
+          provider: normalizedProvider,
+          onRestriction: (restriction) => {
+            if (!networkRestriction) networkRestriction = restriction;
+          },
+        });
+        await networkMonitor.attach(attachedTab.sessionId);
+      } catch {
+        networkMonitor = null;
+      }
+    };
+    const networkRestrictionError = () => {
+      if (!networkRestriction) return null;
+      return new WfaError(
+        "PROVIDER_RATE_LIMITED",
+        `Provider rate limited for ${normalizedProvider} (HTTP 429 on a first-party request, signal: network_http_429)`,
+        { details: { signal: "network_http_429", httpStatus: 429, provider: normalizedProvider } }
+      );
+    };
     let storedSession = null;
     let restoreUrl = null;
     let cleanupTargetUrl = null;
@@ -1025,11 +1063,36 @@ export async function runCdpTurn({
         throw err;
       }
 
-      const targetUrl = restoreUrl || adapter.url;
+      // Round 71 (main): passive first-party HTTP 429 monitor — an
+      // additional F14 restriction-signal source (see
+      // src/browser/network-monitor.js). Attached to the work-tab
+      // session before the first navigation, via driver.openTab's
+      // onAttached hook, so it sees the initial document request; the
+      // direct attach below covers injected drivers that ignore the
+      // hook. The monitor only records the FIRST restriction — the
+      // turn checks it before submit (after waitForEditor and right
+      // before the send slot). Best-effort: an attach failure leaves
+      // networkMonitor null and the turn continues with DOM-only
+      // detection. State + attach function are declared before the try
+      // (above); disposed in the turn's finally below.
+      // Round 71 (neon): Temporary Chat — ChatGPT navigates straight
+      // to its temporary-chat URL; Gemini (no such URL) enables it via
+      // the toolbar button after the tab opens, below. A restored
+      // conversation never uses temp chat: restoreUrl wins.
+      const useTempChatUrl = Boolean(tempChat && !restoreUrl && adapter.temporaryChatUrl);
+      let tempChatApplied = useTempChatUrl;
+      const targetUrl = restoreUrl || (useTempChatUrl ? adapter.temporaryChatUrl : adapter.url);
       conversationUrl = targetUrl || "";
-      const tab = await driver.openTab(cdp, targetUrl, { timeoutMs: hardTimeoutMs });
+      const tab = await driver.openTab(cdp, targetUrl, {
+        timeoutMs: hardTimeoutMs,
+        onAttached: attachNetworkMonitor,
+      });
       targetId = tab.targetId;
       sessionId = tab.sessionId;
+      // Injected drivers may implement the older openTab signature and
+      // ignore onAttached — attach as soon as their tab is returned;
+      // the default driver attaches before its first navigation.
+      await attachNetworkMonitor(tab);
       // Round 65 (F10): opt-in input-event trace. The session exists
       // before navigation, so this is the injection point the verifier
       // probes never had — Page.addScriptToEvaluateOnNewDocument runs
@@ -1058,6 +1121,22 @@ export async function runCdpTurn({
           return null;
         }
       };
+      // Round 71 (neon): Gemini Temporary Chat has no dedicated URL —
+      // enable it via the toolbar button now that the tab exists, before
+      // the editor wait. Best-effort: a missing button leaves
+      // tempChatApplied false and the turn proceeds as a normal turn
+      // (the cleanup skip below only applies when it actually applied).
+      if (tempChat && !restoreUrl && !tempChatApplied) {
+        try {
+          const enableTempChatFn = typeof driver.enableTempChat === "function"
+            ? driver.enableTempChat
+            : (deps.driver ? null : defaultDriver.enableTempChat);
+          if (enableTempChatFn) {
+            const tcRes = await enableTempChatFn(cdp, sessionId, adapter, { sleep: sleepFn, signal });
+            tempChatApplied = Boolean(tcRes?.applied);
+          }
+        } catch {}
+      }
       if (typeof onProgress === "function") {
         onProgress({ conversationUrl, targetId });
       }
@@ -1072,6 +1151,14 @@ export async function runCdpTurn({
         sleep: sleepFn,
         signal,
       });
+      // Round 71: a first-party HTTP 429 seen while the page loaded
+      // fails the turn fast here, before any typing — the F14
+      // "stopped before submit" point. The thrown error carries the
+      // network signal in details, so the catch below reports reason
+      // provider_rate_limited with signal network_http_429 through the
+      // same restriction surfacing as the DOM-detected limits page.
+      const editorNetworkError = networkRestrictionError();
+      if (editorNetworkError) throw editorNetworkError;
       if (signal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
@@ -1338,6 +1425,13 @@ export async function runCdpTurn({
         // F6: pacing ranges from config.
         ...(paceConfig !== undefined ? { config: paceConfig } : {}),
       });
+
+      // Round 71: second network-restriction checkpoint — a 429 that
+      // arrived while typing or toggling the mode must also block the
+      // submit, not just one seen during page load. Same fail-fast
+      // shape as the post-editor check above.
+      const submitNetworkError = networkRestrictionError();
+      if (submitNetworkError) throw submitNetworkError;
 
       // A caller-supplied conversationId is a local key, not proof that a
       // cloud conversation exists. First use and invalidated replacements
@@ -1795,6 +1889,9 @@ export async function runCdpTurn({
           // Round 61 (D17): which path pressed the upload trigger.
           ...(attachUploadClickMechanism ? { uploadClickMechanism: attachUploadClickMechanism } : {}),
           ...(submitMethod ? { submitMethod } : {}),
+          // Round 71 (neon): whether this turn actually ran in
+          // Temporary Chat — only present when --temp-chat was passed.
+          ...(tempChat ? { tempChatApplied } : {}),
           ...(conversationTurns !== null && conversationTurns >= 40
             ? {
                 conversationTurns,
@@ -1966,6 +2063,13 @@ export async function runCdpTurn({
       if (cdp && targetId && !submitted && !submitStarted) {
         try {
           await cdp.send("Target.closeTarget", { targetId });
+        } catch {}
+      }
+      // Round 71: stop the passive 429 monitor with the turn — its
+      // listener belongs to this session only and must not outlive it.
+      if (networkMonitor) {
+        try {
+          networkMonitor.dispose();
         } catch {}
       }
       if (cdp) {

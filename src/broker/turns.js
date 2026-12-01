@@ -45,6 +45,9 @@ export function createTurn({
   // through the broker; claude was rejected outright.
   geminiMode = null,
   downloadDir = null,
+  // Round 71 (neon): provider-native Temporary Chat for a one-shot
+  // turn — forwarded to runCdpTurn like geminiMode above.
+  tempChat = false,
   // F8: attachment paths for the turn (absolute file paths; the runner
   // already forwards turn.files to runCdpTurn, but the server allowlist
   // used to drop them, so a broker-routed turn never carried attachments).
@@ -64,6 +67,7 @@ export function createTurn({
       (chromePath !== null && (typeof chromePath !== "string" || !chromePath.trim())) ||
       (geminiMode !== null && geminiMode !== "chat" && geminiMode !== "task") ||
       (downloadDir !== null && (typeof downloadDir !== "string" || !downloadDir.trim())) ||
+      (tempChat !== false && tempChat !== true) ||
       (!Array.isArray(files) || files.length > MAX_TURN_FILES ||
         files.some((f) => typeof f !== "string" || !f.trim() || !path.isAbsolute(f))) ||
       typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))) {
@@ -72,7 +76,7 @@ export function createTurn({
   return {
     id, provider, prompt, conversationId, mode, requestId,
     settleMs, stallTimeoutMs, hardTimeoutMs, minIntervalMs, chromePath,
-    geminiMode, downloadDir, files: [...files],
+    geminiMode, downloadDir, tempChat, files: [...files],
     createdAt,
     state: "queued", startedAt: null, finishedAt: null,
     cooldownWaitMs: null, cooldownWaitAt: null,

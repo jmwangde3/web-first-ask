@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getHomeDir } from "../paths.js";
 import { WfaError } from "../errors.js";
@@ -53,6 +53,7 @@ const VALUE_FLAGS = new Set([
   "conversation-id",
   "request-id",
   "run-id",
+  "max-prompt-bytes",
   "workspace",
   "file",
   "url",
@@ -264,6 +265,18 @@ Options:
   --gemini-mode <chat|task>   F1, Gemini only: Task (default) or Chat mode (sandboxed code runs).
                              --mode stays the window mode; --gemini-mode task is rejected for
                              non-Gemini providers and for fan-out runs.
+  --max-prompt-bytes <n>     Round 71 (neon): prompt-size guard — when the final prompt
+                             (after --code-task rewrites it) exceeds <n> bytes (UTF-8,
+                             default 120000, env WFA_MAX_PROMPT_BYTES), the prompt is
+                             written to home/tmp-prompts/prompt-<ts>-<rand>.txt, attached
+                             as a file, and replaced with an instruction to read it;
+                             the temp file is deleted when the turn reaches a terminal
+                             state. 0 disables the guard. --allow-oversize (wfa code)
+                             does not affect this CLI path.
+  --temp-chat                Round 71 (neon): one-shot turn in the provider's native
+                             Temporary Chat — leaves no conversation behind (ChatGPT:
+                             temporary-chat URL; Gemini: toolbar button). Cannot
+                             combine with --conversation-id. Default off.
   --conversation-id <id>     Optional conversation ID to serialize same-session turns
   --run-id <id>            F7: with wfa cdp cleanup, delete only conversations
                              created by this run (createdRunId); omit to clean
@@ -1541,6 +1554,20 @@ async function handleAsk(argv, deps, extra = {}) {
     }
   }
 
+  // Round 71 (neon): --temp-chat — provider-native Temporary Chat for
+  // a one-shot turn (leaves no conversation behind). Opt-in only,
+  // default off; cannot combine with --conversation-id (a temp chat
+  // has no conversation to restore or resume), and not for fan-out
+  // runs (same boundary as --code-task/--download-dir). Forwarded in
+  // the broker turn payload like geminiMode above.
+  const tempChat = options["temp-chat"] === true;
+  if (tempChat && conversationId !== null) {
+    throw new WfaError("INVALID_ARGUMENT", "--temp-chat cannot be combined with --conversation-id.");
+  }
+  if (tempChat && (options.providers !== undefined || options["retry-provider"] !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "--temp-chat is not supported for fan-out runs yet.");
+  }
+
   let requestId;
   if (options["request-id"] !== undefined) {
     requestId = String(options["request-id"]).trim();
@@ -1664,6 +1691,81 @@ async function handleAsk(argv, deps, extra = {}) {
     }
   }
 
+  // Round 71 (neon): prompt-size guard — the prompt measured here is
+  // the FINAL one (the --code-task block above already rewrote it), so
+  // a code-task prompt that grew past the limit converts too. When the
+  // prompt exceeds --max-prompt-bytes (default 120000 UTF-8 bytes, env
+  // WFA_MAX_PROMPT_BYTES, 0 disables), the full prompt is written to
+  // home/tmp-prompts/prompt-<ts>-<rand>.txt, attached as a file, and
+  // replaced with an instruction to read it — the provider still gets
+  // the whole prompt, just as an attachment instead of pasted text.
+  // This is NOT muse's runner-orchestration PROMPT_OVERSIZE block
+  // (src/runner-orchestration.js:373, wfa code path, --allow-oversize):
+  // that one fails closed; this CLI path converts instead, because a
+  // pasted prompt past the limit is silently truncated upstream while
+  // an attached file is read whole. The temp file lives until the turn
+  // reaches a terminal state (deleted after the result is assembled
+  // below, and on the createTurn-error return); a --no-wait turn keeps
+  // it — the turn is still running — and the prune below bounds the
+  // leak to 24 h. Stale tmp-prompts are pruned best-effort on every
+  // conversion. The persisted N1 payload (below) carries the converted
+  // prompt + attachment, i.e. exactly what is sent.
+  let promptConvertedFile = null;
+  let promptConvertedToFile = null;
+  const deletePromptTempFile = async () => {
+    if (!promptConvertedFile) return;
+    try { await rm(promptConvertedFile, { force: true }); } catch {}
+    promptConvertedFile = null;
+  };
+  const resolveMaxPromptBytes = () => {
+    const raw = options["max-prompt-bytes"] ?? process.env.WFA_MAX_PROMPT_BYTES ?? "120000";
+    const parsed = Number.parseInt(String(raw), 10);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid --max-prompt-bytes: ${raw}. Must be a non-negative integer (0 disables the guard).`);
+    }
+    return parsed;
+  };
+  {
+    const maxPromptBytes = resolveMaxPromptBytes();
+    if (maxPromptBytes > 0 && Buffer.byteLength(prompt, "utf8") > maxPromptBytes) {
+      if (attachedFiles.length >= 20) {
+        throw new WfaError("INVALID_ARGUMENT", "--max-prompt-bytes conversion would add the prompt file, but --file already supplies 20 attachments (the broker limit). Raise --max-prompt-bytes or drop at least one --file.");
+      }
+      const tmpDir = path.join(home, "tmp-prompts");
+      try { await mkdir(tmpDir, { recursive: true }); } catch {}
+      // Prune stale prompt files (>24 h) best-effort; a prune failure
+      // never blocks the conversion.
+      try {
+        const nowMs = Date.now();
+        for (const entry of await readdir(tmpDir)) {
+          if (!/^prompt-\d+-[0-9a-f]+\.txt$/.test(entry)) continue;
+          try {
+            const st = await stat(path.join(tmpDir, entry));
+            if (nowMs - st.mtimeMs > 24 * 60 * 60 * 1000) await rm(path.join(tmpDir, entry), { force: true });
+          } catch {}
+        }
+      } catch {}
+      const tmpName = `prompt-${Date.now()}-${randomUUID().slice(0, 8)}.txt`;
+      const tmpFile = path.join(tmpDir, tmpName);
+      try {
+        await writeFile(tmpFile, prompt, "utf8");
+      } catch (error) {
+        throw new WfaError("PROMPT_FILE_ERROR", `Failed to write the oversized prompt to ${tmpFile}: ${error?.message || String(error)}`);
+      }
+      promptConvertedFile = tmpFile;
+      promptConvertedToFile = {
+        file: tmpName,
+        promptBytes: Buffer.byteLength(prompt, "utf8"),
+        maxPromptBytes,
+      };
+      attachedFiles = [tmpFile, ...attachedFiles];
+      prompt = `Read the full prompt in the attached file ${tmpName} and respond directly to all instructions inside it.`;
+      if (!options.json) {
+        stderr.write(`[cdp] prompt-size guard: prompt is ${promptConvertedToFile.promptBytes} bytes (limit ${maxPromptBytes}); converted to attached file ${tmpName}\n`);
+      }
+    }
+  }
+
   const startTime = Date.now();
   // R36/item 6 (N1): pre-send persistence for an explicit --request-id.
   // The task record lands on disk BEFORE any broker call, so a second
@@ -1690,6 +1792,11 @@ async function handleAsk(argv, deps, extra = {}) {
           hardTimeoutMs,
           ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
           ...(provider === "gemini" ? { geminiMode } : {}),
+          // Round 71 (neon): tempChat is turn-affecting — part of the
+          // payload fingerprint, so a retry of the same requestId with
+          // a different tempChat fails closed (REQUEST_ID_CONFLICT)
+          // instead of replaying the old turn.
+          ...(tempChat ? { tempChat: true } : {}),
           ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
           ...(attachedFiles.length > 0 ? { files: attachedFiles } : {}),
         },
@@ -1745,12 +1852,19 @@ async function handleAsk(argv, deps, extra = {}) {
     // Item 10: always forwarded for Gemini (Task is the default);
     // never for other providers.
     ...(provider === "gemini" ? { geminiMode } : {}),
+    // Round 71 (neon): Temporary Chat — forwarded for the broker to
+    // pass to runCdpTurn. Only when explicitly true; a false value is
+    // the default and stays out of the payload (and the fingerprint).
+    ...(tempChat ? { tempChat: true } : {}),
     // F4: download directory for provider-produced attachments.
     ...(typeof downloadDir === "string" && downloadDir.trim() ? { downloadDir } : {}),
   });
 
   const created = turnRes?.json;
   if (turnRes?.status !== undefined && ![200, 202].includes(turnRes.status)) {
+    // Round 71: the turn was never created, so the converted prompt
+    // file (if any) will never be read — delete it now.
+    await deletePromptTempFile();
     if (options.json) {
       await writeJson(stdout, {
         error: created?.error || created?.code || "BROKER_ERROR",
@@ -1989,6 +2103,10 @@ async function handleAsk(argv, deps, extra = {}) {
     evidence: turn.evidence ?? null,
     ...(repoFallback ? { repoFallback } : {}),
     ...(codeTask ? { codeTask } : {}),
+    // Round 71 (neon): the prompt-size guard converted the prompt to
+    // an attached file — report which file and the byte counts, so a
+    // live run can tell a converted turn from a pasted one.
+    ...(promptConvertedToFile ? { promptConvertedToFile } : {}),
     ...(turn.sendCommittedAt != null ? { sendCommittedAt: turn.sendCommittedAt } : {}),
     // R45/item 3 (F4): the turn record carries downloads[] (engine ->
     // broker turn record), but this reassembly dropped it, so --json
@@ -2062,10 +2180,15 @@ async function handleAsk(argv, deps, extra = {}) {
   // Named sessions (conversationId given) are always kept, non-completed
   // turns are kept, --no-cleanup keeps, and a cleanup failure never fails
   // the ask — the answer is already in hand.
+  // Round 71 (neon): a Temporary Chat session is ephemeral by design —
+  // the provider keeps no conversation behind, so there is nothing to
+  // delete; skip the cleanup when the turn actually ran in temp chat
+  // (evidence.tempChatApplied), and record the skip.
   if (
     result.status === "completed" &&
     conversationId === null &&
     !options["no-cleanup"] &&
+    turn.evidence?.tempChatApplied !== true &&
     typeof turn.conversationUrl === "string" &&
     turn.conversationUrl
   ) {
@@ -2102,6 +2225,36 @@ async function handleAsk(argv, deps, extra = {}) {
       }
     }
   }
+
+  // Round 71 (neon): record the temp-chat cleanup skip — the session
+  // is ephemeral by design, there is nothing to delete. The record
+  // rides the JSON payload (result.cleanup) so a live run can tell a
+  // skipped temp-chat cleanup from a deleted one-off session.
+  if (
+    result.status === "completed" &&
+    conversationId === null &&
+    !options["no-cleanup"] &&
+    turn.evidence?.tempChatApplied === true &&
+    typeof turn.conversationUrl === "string" &&
+    turn.conversationUrl
+  ) {
+    result.cleanup = {
+      status: "skipped",
+      provider,
+      conversationUrl: turn.conversationUrl,
+      reason: "temporary_chat_ephemeral",
+    };
+    if (!options.json) {
+      stderr.write(`[cdp] cleanup: skipped — temporary chat session is ephemeral ${turn.conversationUrl}\n`);
+    }
+  }
+
+  // Round 71: the turn reached a terminal state (waitForTurn returned
+  // it — completed, failed, stalled or needs_human), so the converted
+  // prompt file has been read (or will never be read) and can go. The
+  // --no-wait path returned earlier and keeps the file: that turn is
+  // still running.
+  await deletePromptTempFile();
 
   // Round 59 (F14): the restriction summary for this turn (null unless the
   // reason is a restriction signal). It rides the JSON output top-level
