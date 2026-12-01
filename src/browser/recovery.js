@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,6 +11,15 @@ import {
   findProfileOwner, getListeningPid, isPidAlive, matchCommandLineUserDataDir,
   normalizeFsPath, probeProfileLock, queryProcess, terminateProcessAndWait,
 } from "./proc.js";
+
+
+function parseDebugPortFromCommandLine(commandLine) {
+  if (typeof commandLine !== "string" || !commandLine) return null;
+  const m = /--remote-debugging-port=(\d+)/i.exec(commandLine);
+  if (!m) return null;
+  const port = Number(m[1]);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
 
 function newEvidence(lockResult, hasUncollectedWork) {
   return {
@@ -76,19 +86,45 @@ export async function decideBrowserRecovery(input = {}) {
     return { owner: found.value };
   };
   const free = (owner) => !owner && (evidence.profileLock === "free" || evidence.profileLock === "unknown");
-  const inspectCdp = async () => {
+  const inspectCdp = async (fallbackCommandLine = null) => {
     const found = await call("readDevToolsActivePort", input.profileDir, { timeoutMs: 3000 });
     if (found.failure) return found;
-    const active = found.value;
-    evidence.activePort = active?.port ?? null;
-    if (!active) {
+    let active = found.value;
+    let port = active?.port ?? null;
+    if (!active && fallbackCommandLine) {
+      port = parseDebugPortFromCommandLine(fallbackCommandLine);
+    }
+    evidence.activePort = port;
+    if (!port) {
       evidence.cdp = { ok: false, error: "ACTIVE_PORT_MISSING" };
       return { connected: false };
     }
-    const checked = await call("cdpProbe", active.port, { timeoutMs: 1500, attempts: 3 });
+    const checked = await call("cdpProbe", port, { timeoutMs: 1500, attempts: 3 });
     if (checked.failure) return checked;
     evidence.cdp = checked.value;
     return { connected: evidence.cdp?.ok === true };
+  };
+
+  const tryAdoptVerifiedOwner = async (owner) => {
+    if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return null;
+    const alive = await call("isPidAlive", owner.pid);
+    if (alive.failure) return alive.failure;
+    evidence.pidAlive = alive.value;
+    evidence.commandLineMatch = matchCommandLineUserDataDir(owner.commandLine, input.profileDir);
+    const exeName = typeof owner.executablePath === "string" ? path.basename(owner.executablePath).toLowerCase() : "";
+    const exeLooksChrome = Boolean(exeName && /(?:chrome|chromium|msedge)/i.test(exeName));
+    evidence.executablePathMatch = exeLooksChrome;
+    if (!evidence.pidAlive || evidence.commandLineMatch !== "match" || !exeLooksChrome) return null;
+    const cdp = await inspectCdp(owner.commandLine);
+    if (cdp.failure) return cdp.failure;
+    if (!cdp.connected) return null;
+    const listening = await call("getListeningPid", evidence.activePort);
+    if (listening.failure) return listening.failure;
+    evidence.listeningPid = listening.value;
+    if (evidence.listeningPid != null && evidence.listeningPid !== owner.pid) {
+      return result("RECOVERY_REQUIRED", "port_owner_mismatch", evidence, lock);
+    }
+    return result("ADOPT", "owner_cdp_verified", evidence, lock);
   };
 
   if (lockResult.status === "corrupt" || !["ok", "missing"].includes(lockResult.status)) {
@@ -97,9 +133,10 @@ export async function decideBrowserRecovery(input = {}) {
   if (lockResult.status === "missing") {
     const found = await profile();
     if (found.failure) return found.failure;
-    return free(found.owner)
-      ? result("SAFE_START", "no_lock_profile_free", evidence, lock)
-      : result("RECOVERY_REQUIRED", "no_lock_profile_held", evidence, lock);
+    if (free(found.owner)) return result("SAFE_START", "no_lock_profile_free", evidence, lock);
+    const adopted = await tryAdoptVerifiedOwner(found.owner);
+    if (adopted) return adopted;
+    return result("RECOVERY_REQUIRED", "no_lock_profile_held", evidence, lock);
   }
   if (!lock || !["launching", "ready"].includes(evidence.phase)) {
     return result("RECOVERY_REQUIRED", "lock_corrupt", evidence, lock);
@@ -142,9 +179,10 @@ export async function decideBrowserRecovery(input = {}) {
   if (!evidence.pidAlive) {
     const found = await profile();
     if (found.failure) return found.failure;
-    return free(found.owner)
-      ? result("SAFE_START", "lock_pid_dead_profile_free", evidence, lock)
-      : result("RECOVERY_REQUIRED", "lock_pid_dead_profile_held", evidence, lock);
+    if (free(found.owner)) return result("SAFE_START", "lock_pid_dead_profile_free", evidence, lock);
+    const adopted = await tryAdoptVerifiedOwner(found.owner);
+    if (adopted) return adopted;
+    return result("RECOVERY_REQUIRED", "lock_pid_dead_profile_held", evidence, lock);
   }
   const queried = await call("queryProcess", lock.chromePid);
   if (queried.failure) return queried.failure;
@@ -157,9 +195,10 @@ export async function decideBrowserRecovery(input = {}) {
   if (!checked.valid) {
     const found = await profile();
     if (found.failure) return found.failure;
-    return free(found.owner)
-      ? result("SAFE_START", "identity_mismatch_profile_free", evidence, lock)
-      : result("RECOVERY_REQUIRED", "identity_mismatch_profile_held", evidence, lock);
+    if (free(found.owner)) return result("SAFE_START", "identity_mismatch_profile_free", evidence, lock);
+    const adopted = await tryAdoptVerifiedOwner(found.owner);
+    if (adopted) return adopted;
+    return result("RECOVERY_REQUIRED", "identity_mismatch_profile_held", evidence, lock);
   }
   const cdp = await inspectCdp();
   if (cdp.failure) return cdp.failure;
@@ -220,10 +259,22 @@ export async function recoverBrowser(options = {}) {
       brokerPid: process.pid, brokerInstanceId: randomUUID(), brokerStartedAt: new Date().toISOString(),
     };
     if (decision.action === "ADOPT") {
-      const active = await tools.readDevToolsActivePort(paths.profileDir, { timeoutMs: 3000 });
+      let active = await tools.readDevToolsActivePort(paths.profileDir, { timeoutMs: 3000 });
+      if (!active && decision.reason === "owner_cdp_verified" && Number.isInteger(evidence.activePort) && evidence.activePort > 0) {
+        const probe = await tools.cdpProbe(evidence.activePort, { timeoutMs: 1500, attempts: 2 });
+        if (probe?.ok && typeof probe.webSocketDebuggerUrl === "string") {
+          const wsPath = new URL(probe.webSocketDebuggerUrl).pathname;
+          active = { port: evidence.activePort, wsPath };
+          await writeFile(
+            path.join(paths.profileDir, "DevToolsActivePort"),
+            `${active.port}\n${active.wsPath}\n`,
+            { encoding: "utf8", mode: 0o600 },
+          ).catch(() => {});
+        }
+      }
       if (!active) return required("adopt_missing_active_port");
       let owner = null;
-      if (evidence.phase === "launching") {
+      if (evidence.phase === "launching" || decision.reason === "owner_cdp_verified") {
         owner = await tools.findProfileOwner(paths.profileDir);
         if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 ||
             !owner.creationDate || !owner.executablePath ||
@@ -231,11 +282,21 @@ export async function recoverBrowser(options = {}) {
             matchCommandLineUserDataDir(owner.commandLine, paths.profileDir) !== "match" ||
             !(await tools.isPidAlive(owner.pid))) return required("adopt_owner_lost");
       }
+      const baseLock = current.lock && typeof current.lock === "object"
+        ? current.lock
+        : {
+            schema: 1,
+            chromeLaunchId: randomUUID(),
+            userDataDir: paths.profileDir,
+            requestedDebugPort: active.port,
+            wfaVersion: getWfaVersion(),
+          };
       const updated = {
-        ...current.lock, ...broker, phase: "ready",
-        chromePid: owner?.pid ?? current.lock.chromePid,
-        chromeStartedAt: owner?.creationDate ?? current.lock.chromeStartedAt,
-        chromePath: owner?.executablePath ?? current.lock.chromePath,
+        ...baseLock, ...broker, phase: "ready",
+        chromePid: owner?.pid ?? baseLock.chromePid,
+        chromeStartedAt: owner?.creationDate ?? baseLock.chromeStartedAt,
+        chromePath: owner?.executablePath ?? baseLock.chromePath,
+        userDataDir: paths.profileDir,
         actualDebugPort: active.port,
       };
       if (!Number.isSafeInteger(updated.chromePid) || updated.chromePid <= 0 ||

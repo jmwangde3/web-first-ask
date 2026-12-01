@@ -141,8 +141,9 @@ Commands:
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
   wfa cdp reset-risk-halt [--json]
   wfa cdp status [--json]
+  wfa cdp open   [--provider <chatgpt|gemini|claude> | --url <url>] [--mode visible|background] [--json]
   wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
-                 [--timeout <seconds>] [--json]
+                 [--keep-open] [--timeout <seconds>] [--json]
 
 Options:
   --provider <name>          chatgpt or gemini
@@ -173,6 +174,7 @@ Options:
   --task-id <id>             Broker turn ID for wfa cdp read
   --wait <seconds>           Read-only observation window (default: 0)
   --no-reopen                Do not open a missing conversation tab
+  --keep-open                Keep the managed Chrome window open after wfa cdp login succeeds (no resident broker required)
   --recover-off-origin       Opt-in for wfa cdp login to navigate back after 45s off-origin (disabled by default)
   --no-debug                 Disable automatic debug issue logging (debug mode is ON by default; or set WFA_DEBUG=0)
   --limit <N>                Maximum conversations to delete in one bulk cleanup run
@@ -218,6 +220,129 @@ async function handleStatus(options, deps) {
   }
 
   return { code: 0 };
+}
+
+
+async function handleOpen(argv, deps = {}) {
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  const { options } = parseArgs(argv);
+
+  if (options.help) {
+    printCdpHelp(stdout);
+    return { code: 0 };
+  }
+
+  let mode = "visible";
+  if (options.mode) {
+    mode = String(options.mode).toLowerCase();
+    if (!["visible", "background", "headless"].includes(mode)) {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be visible or background.`);
+    }
+  }
+
+  const provider = options.provider ? String(options.provider).trim().toLowerCase() : null;
+  if (provider && !["chatgpt", "gemini", "claude"].includes(provider)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
+  }
+  const explicitUrl = typeof options.url === "string" && options.url.trim() ? options.url.trim() : null;
+
+  const home = deps.home || getHomeDir();
+  if (provider || explicitUrl) {
+    const activeRiskHalt = await readRiskHalt(home).catch(() => null);
+    if (activeRiskHalt) {
+      const halted = {
+        status: "halted",
+        abortedReason: "risk_control_halted",
+        riskControlDetected: true,
+        stopImmediately: true,
+        riskHalt: activeRiskHalt,
+      };
+      stderr.write(`[wfa][STOP] Global risk-control halt is active (${activeRiskHalt.provider || "unknown"}: ${activeRiskHalt.reason || "risk_control_halted"}). Refusing to navigate to provider; run \`wfa cdp open\` without --provider/--url to inspect existing tabs safely.\n`);
+      if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}\n`);
+      return { code: 1, result: halted };
+    }
+  }
+
+  const recover = deps.recoverBrowser || recoverBrowser;
+  const connect = deps.connectCdp || connectCdp;
+  const driver = deps.driver || defaultDriver;
+
+  const recovery = await recover({
+    home,
+    mode,
+    chromePath: options["chrome-path"],
+    probes: deps.probes,
+  });
+
+  if (!recovery.chrome?.port) {
+    if (recovery.action === "RECOVERY_REQUIRED") {
+      throw new WfaError(
+        "RECOVERY_REQUIRED",
+        `browser.lock needs a human decision: ${recovery.reason} (run \`wfa cdp status\` for evidence)`,
+        { details: recovery.evidence }
+      );
+    }
+    throw new WfaError(
+      "CHROME_START_FAILED",
+      `Chrome port is missing from recovery: ${recovery.reason || "unknown"}`,
+      { details: recovery.evidence }
+    );
+  }
+
+  let cdp = null;
+  let openedUrl = null;
+  let targetId = null;
+  try {
+    cdp = await connect(recovery.chrome.port);
+    if (explicitUrl || provider) {
+      const adapters = deps.adapters || DEFAULT_ADAPTERS;
+      const adapter = provider ? (adapters[provider] || DEFAULT_ADAPTERS[provider]) : null;
+      openedUrl = explicitUrl || adapter?.url || null;
+      if (openedUrl) {
+        const tab = await driver.openTab(cdp, openedUrl, { timeoutMs: 30000 });
+        targetId = tab.targetId;
+      }
+    } else {
+      const targets = await cdp.send("Target.getTargets").catch(() => null);
+      const pageTarget = Array.isArray(targets?.targetInfos)
+        ? targets.targetInfos.find((t) => t.type === "page")
+        : null;
+      targetId = pageTarget?.targetId || null;
+    }
+
+    if (mode === "visible" && targetId) {
+      try {
+        const info = await cdp.send("Browser.getWindowForTarget", { targetId }).catch(() => null);
+        if (info && typeof info.windowId !== "undefined") {
+          await cdp.send("Browser.setWindowBounds", {
+            windowId: info.windowId,
+            bounds: { left: 100, top: 100, windowState: "normal" },
+          }).catch(() => {});
+        }
+      } catch {}
+    }
+
+    const out = {
+      status: "open",
+      action: recovery.action,
+      reason: recovery.reason,
+      pid: recovery.chrome.pid ?? null,
+      port: recovery.chrome.port,
+      mode,
+      ...(openedUrl ? { openedUrl } : {}),
+    };
+    if (options.json) {
+      stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    } else {
+      stdout.write(`[cdp] managed Chrome is open (pid=${out.pid ?? "?"}, port=${out.port}, action=${out.action}). You can inspect it and leave it running for wfa to reuse.\n`);
+    }
+    return { code: 0, result: out };
+  } finally {
+    if (cdp) {
+      try { cdp.close(); } catch {}
+    }
+  }
 }
 
 async function handleLogin(argv, deps) {
@@ -456,14 +581,18 @@ async function handleLogin(argv, deps) {
 
       const readRecord = deps.readBrokerRecord || readBrokerRecord;
       const checkInstanceAlive = deps.isInstanceAlive || isInstanceAlive;
-      let skipClose = false;
-      try {
-        const record = await readRecord(home);
-        if (record && await checkInstanceAlive(record)) {
-          stderr.write("[cdp] a broker is running; leaving the browser open. Run `wfa broker stop` to release it.\n");
-          skipClose = true;
-        }
-      } catch {}
+      let skipClose = Boolean(options["keep-open"]);
+      if (skipClose) {
+        stderr.write("[cdp] --keep-open set; leaving the managed browser open for reuse.\n");
+      } else {
+        try {
+          const record = await readRecord(home);
+          if (record && await checkInstanceAlive(record)) {
+            stderr.write("[cdp] a broker is running; leaving the browser open. Run `wfa broker stop` to release it.\n");
+            skipClose = true;
+          }
+        } catch {}
+      }
 
       if (!skipClose) {
         await Promise.race([
@@ -1963,8 +2092,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "reset-risk-halt", "status", "login"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|reset-risk-halt|status|login>\n`);
+  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "reset-risk-halt", "status", "login", "open"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|reset-risk-halt|status|login|open>\n`);
     return { code: 2 };
   }
 
@@ -2003,6 +2132,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
         return { code: 0 };
       }
       outcome = await handleStatus(options, deps);
+    } else if (subcmd === "open") {
+      outcome = await handleOpen(argv.slice(1), deps);
     } else if (subcmd === "login") {
       const loginFn = deps.runCdpLogin || handleLogin;
       outcome = await loginFn(argv.slice(1), deps);

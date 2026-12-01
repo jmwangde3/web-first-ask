@@ -27,3 +27,4 @@ When the user names `wfa` (or delegates to ChatGPT / Gemini / Claude via browser
 - `read` is strictly read-only (no typing, clicking, submitting, closing tabs, deleting conversations, or retrying).
 - If a provider asks about local context, the local agent answers it first; if a decision is uncertain, ask the user instead of guessing.
 - Clearly separate any requested local analysis from the provider's original answer.
+- `wfa cdp open --mode visible` — open/adopt managed Chrome visibly without a resident broker (`login --keep-open` keeps Chrome open after login).

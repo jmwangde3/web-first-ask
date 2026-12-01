@@ -68,3 +68,5 @@
 | **ChatGPT 网页版** | 可用 GitHub API 读指定 commit 的文件与目录树；**不能 `git clone`**（容器无法解析 `github.com`，强指 IP 也失败） | Git `2.47.3`、Node `22.16.0`、npm `10.9.2` | 传入 `git bundle` 或带 `.git` 的 zip 后，可自建 clone、跑 `git apply --check` / `--stat` 与**完整 `npm test`** |
 | **Gemini Chat 模式** | **不能读 GitHub** | 仅 Python `3.10`（无 `node` / `npm` / `git` / `patch`） | 可解压源码 zip、改代码并用 `diff -u` 生成补丁；**跑不了 `npm test`** |
 | **Gemini Task 模式** | **Pro 账户可 `git clone` 仓库**；免费版账户不可以 | Node `18.20.4`、npm `9.2.0`（不可联网装依赖） | 可在沙箱内操作源码与运行离线测试（注意 Node 版本为 `18.20.4`，不满足 `>=22.15` 的项目需留意兼容性） |
+
+- **浏览器手工查看与可接管性**：支持 `wfa cdp open --mode visible` 与 `wfa cdp login --keep-open` 无需常驻 broker 即可保持受管 Chrome 打开；后续命令在锁缺失/陈旧但 profile 属主 Chrome 与 CDP 端口校验通过时自动 `ADOPT` 复用，无 CDP 端口时严格 fail-closed。
