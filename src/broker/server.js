@@ -8,6 +8,7 @@ import * as defaultResultStore from "./result-store.js";
 import * as defaultRequestStore from "./request-store.js";
 import * as defaultTurnStore from "./turn-store.js";
 import { clearRiskHalt, isRiskControlReason, readRiskHalt, writeRiskHalt } from "../browser/risk-halt.js";
+import { clearGeminiQuarantine, readGeminiQuarantine, writeGeminiQuarantine } from "./gemini-quarantine-store.js";
 
 function coded(code, message = code) {
   const error = new Error(message);
@@ -159,6 +160,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let closePromise;
   let closing = false;
   let riskHalt = await readRiskHalt(home).catch(() => null);
+  let geminiQuarantine = await readGeminiQuarantine(home).catch(() => null);
   let idleSince = Date.now();
   let idleTriggered = false;
   let boundPort = null;
@@ -312,6 +314,18 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         turnId: sourceTurn?.id || null,
       }));
     }
+    const srcProv = String(sourceTurn?.provider || riskHalt?.provider || "").toLowerCase();
+    const srcReason = String(sourceTurn?.reason || riskHalt?.reason || "").toLowerCase();
+    if (srcProv === "gemini" && ["account_restricted", "service_usage_limit", "provider_limits_page", "human_verification_required"].includes(srcReason)) {
+      geminiQuarantine = await writeGeminiQuarantine(home, {
+        triggerTurnId: sourceTurn?.id || riskHalt?.turnId || "unknown",
+        reason: srcReason,
+        url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || riskHalt?.url || null,
+        title: sourceTurn?.evidence?.title || riskHalt?.title || null,
+        message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || riskHalt?.message || null,
+      }).catch(() => geminiQuarantine);
+      log("gemini_quarantine_tripped", { reason: srcReason, turnId: sourceTurn?.id || null });
+    }
     log("risk_control_halt_tripped", { provider: riskHalt.provider, reason: riskHalt.reason, turnId: riskHalt.turnId });
     for (const { id } of snapshot(scheduler).queued) {
       const queuedTurn = turns.get(id);
@@ -372,6 +386,9 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       if (!riskHalt) {
         riskHalt = await readRiskHalt(home).catch(() => null);
       }
+      if (!geminiQuarantine) {
+        geminiQuarantine = await readGeminiQuarantine(home).catch(() => null);
+      }
       const state = snapshot(scheduler);
       const orphanedTurns = await journal.listOrphans(home).catch(() => []);
       send(res, 200, {
@@ -381,13 +398,21 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         turns: [...turns.values()].map(publicView), scheduler: state,
         orphanedTurns,
         ...(riskHalt ? { riskControlDetected: true, stopImmediately: true, riskHalt } : {}),
+        ...(geminiQuarantine ? { geminiQuarantine } : {}),
       });
       return;
     }
     if (req.method === "POST" && pathname === "/risk-halt/clear") {
       riskHalt = null;
       await clearRiskHalt(home);
-      log("risk_control_halt_cleared", {});
+      log("risk_control_halt_cleared", { geminiQuarantineStillActive: Boolean(geminiQuarantine) });
+      send(res, 200, { cleared: true, geminiQuarantineActive: Boolean(geminiQuarantine) });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/gemini-quarantine/clear") {
+      geminiQuarantine = null;
+      await clearGeminiQuarantine(home);
+      log("gemini_quarantine_cleared", {});
       send(res, 200, { cleared: true });
       return;
     }
@@ -419,6 +444,22 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         return;
       }
       const body = await parseBody(req);
+      if (String(body?.provider || "").toLowerCase() === "gemini") {
+        if (!geminiQuarantine) {
+          geminiQuarantine = await readGeminiQuarantine(home).catch(() => null);
+        }
+        if (geminiQuarantine) {
+          send(res, 423, {
+            code: "GEMINI_QUARANTINED",
+            error: "GEMINI_QUARANTINED",
+            riskControlDetected: true,
+            stopImmediately: true,
+            geminiQuarantine,
+            hint: "Gemini is independently quarantined after an account/service restriction (survives global risk-halt release). Run `wfa cdp reset-gemini-quarantine` only after you confirm Gemini has recovered.",
+          });
+          return;
+        }
+      }
       const turn = createTurn({
         provider: body.provider,
         prompt: body.prompt,

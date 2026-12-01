@@ -36,6 +36,7 @@ const DEFAULT_ADAPTERS = {
 };
 
 import { clearRiskHalt, isRiskControlReason, readRiskHalt, writeRiskHalt } from "../browser/risk-halt.js";
+import { clearGeminiQuarantine, readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
 export { isRiskControlReason };
 
 const VALUE_FLAGS = new Set([
@@ -140,6 +141,7 @@ Commands:
   wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible|headless] [--json]
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
   wfa cdp reset-risk-halt [--json]
+  wfa cdp reset-gemini-quarantine [--json]
   wfa cdp status [--json]
   wfa cdp open   [--provider <chatgpt|gemini|claude> | --url <url>] [--mode visible|background] [--json]
   wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
@@ -248,6 +250,21 @@ async function handleOpen(argv, deps = {}) {
   const explicitUrl = typeof options.url === "string" && options.url.trim() ? options.url.trim() : null;
 
   const home = deps.home || getHomeDir();
+  if (provider === "gemini" || (explicitUrl && /gemini\.google\.com/i.test(explicitUrl))) {
+    const q = await readGeminiQuarantine(home).catch(() => null);
+    if (q) {
+      const halted = {
+        status: "halted",
+        abortedReason: "gemini_quarantined",
+        riskControlDetected: true,
+        stopImmediately: true,
+        geminiQuarantine: q,
+      };
+      stderr.write(`[wfa][STOP] Gemini quarantine is active (${q.reason}). Refusing to navigate to Gemini; run \`wfa cdp reset-gemini-quarantine\` only after confirming recovery.\n`);
+      if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}\n`);
+      return { code: 1, result: halted };
+    }
+  }
   if (provider || explicitUrl) {
     const activeRiskHalt = await readRiskHalt(home).catch(() => null);
     if (activeRiskHalt) {
@@ -371,6 +388,21 @@ async function handleLogin(argv, deps) {
   }
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "chatgpt";
+  if (provider === "gemini") {
+    const q = await readGeminiQuarantine(loginHome).catch(() => null);
+    if (q) {
+      const halted = {
+        status: "halted",
+        abortedReason: "gemini_quarantined",
+        riskControlDetected: true,
+        stopImmediately: true,
+        geminiQuarantine: q,
+      };
+      stderr.write(`[wfa][STOP] Gemini quarantine is active (${q.reason}). Refusing to open Gemini login; run \`wfa cdp reset-gemini-quarantine\` only after confirming recovery.\n`);
+      if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}\n`);
+      return { code: 1, result: halted };
+    }
+  }
   if (!["chatgpt", "gemini", "claude"].includes(provider)) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
   }
@@ -2020,6 +2052,29 @@ async function handleResetRiskHalt(argv, deps = {}) {
   return { code: 0, result: payload };
 }
 
+async function handleResetGeminiQuarantine(argv, deps = {}) {
+  const stdout = deps.stdout || process.stdout;
+  const home = deps.home || getHomeDir();
+  const { options } = parseArgs(argv);
+  await clearGeminiQuarantine(home);
+  let brokerCleared = false;
+  try {
+    const discoverFn = deps.discoverBroker || discoverBroker;
+    const rec = await discoverFn(home);
+    if (rec?.host && rec?.port && rec?.token) {
+      const resp = await fetch(`http://${rec.host}:${rec.port}/gemini-quarantine/clear`, {
+        method: "POST",
+        headers: { "x-wfa-token": rec.token, connection: "close" },
+      });
+      brokerCleared = resp.ok;
+    }
+  } catch {}
+  const payload = { cleared: true, brokerCleared };
+  if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  else stdout.write(`Gemini quarantine cleared (brokerCleared=${brokerCleared}).\n`);
+  return { code: 0, result: payload };
+}
+
 async function handleLogIssue(argv, deps = {}) {
   const stdout = deps.stdout || process.stdout;
   const home = deps.home || getHomeDir();
@@ -2092,8 +2147,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "reset-risk-halt", "status", "login", "open"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|reset-risk-halt|status|login|open>\n`);
+  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "reset-risk-halt", "reset-gemini-quarantine", "status", "login", "open"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|reset-risk-halt|reset-gemini-quarantine|status|login|open>\n`);
     return { code: 2 };
   }
 
@@ -2147,6 +2202,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
       outcome = await handleLogIssue(argv.slice(1), deps);
     } else if (subcmd === "reset-risk-halt") {
       outcome = await handleResetRiskHalt(argv.slice(1), deps);
+    } else if (subcmd === "reset-gemini-quarantine") {
+      outcome = await handleResetGeminiQuarantine(argv.slice(1), deps);
     } else {
       outcome = await handleAsk(argv.slice(1), deps);
     }

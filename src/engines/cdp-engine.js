@@ -15,6 +15,7 @@ import { acquireTurnLock } from "../broker/turn-lock.js";
 import { pace as defaultPace } from "../browser/pacer.js";
 import { withSendSlot as defaultWithSendSlot, withStartSlot as defaultWithStartSlot } from "../browser/stagger.js";
 import { isRiskControlReason } from "../browser/risk-halt.js";
+import { createProviderNetworkMonitor } from "../browser/provider-network-monitor.js";
 import { recordDeletedUrl } from "../browser/cleanup-ledger.js";
 
 const DEFAULT_ADAPTERS = {
@@ -295,6 +296,8 @@ export async function runCdpTurn({
   let submittedAt = null;
   let typeRes = null;
   let turnLock = null;
+  let networkMonitor = null;
+  let networkRateLimitHit = null;
 
   const withTerminalStatus = (result) => {
     if (!result || typeof result !== "object") return result;
@@ -476,6 +479,22 @@ export async function runCdpTurn({
       if (typeof onProgress === "function") {
         onProgress({ conversationUrl, targetId });
       }
+      const createMonitorFn = deps.createProviderNetworkMonitor || createProviderNetworkMonitor;
+      if (typeof createMonitorFn === "function" && cdp?.ws) {
+        try {
+          networkMonitor = createMonitorFn({
+            cdp,
+            provider: normalizedProvider,
+            onRestriction: (info) => {
+              if (!networkRateLimitHit) networkRateLimitHit = info;
+            },
+          });
+          await networkMonitor.attach(sessionId);
+        } catch {
+          networkMonitor?.dispose?.();
+          networkMonitor = null;
+        }
+      }
       if (signal?.aborted) {
         const err = new Error("Operation cancelled");
         err.code = "CANCELLED";
@@ -579,7 +598,7 @@ export async function runCdpTurn({
         });
       }
 
-      if (initialState?.pageError?.reason === "provider_rate_limited") {
+      if (networkRateLimitHit || initialState?.pageError?.reason === "provider_rate_limited") {
         return withTerminalStatus({
           status: "needs_human",
           text: "",
@@ -587,7 +606,8 @@ export async function runCdpTurn({
           evidence: {
             title: initialState.title || "",
             adapter: adapter.id,
-            pageError: initialState.pageError,
+            pageError: initialState?.pageError || null,
+            ...(networkRateLimitHit ? { networkRestriction: networkRateLimitHit } : {}),
             riskControlDetected: true,
             stopImmediately: true,
             userAlert: `Provider ${adapter.id} reported a rate/usage limit before submit; stop immediately and report to user.`,
@@ -953,6 +973,7 @@ export async function runCdpTurn({
         createdByWfa,
         ...(createdCleanup ? { createdCleanup } : {}),
         evidence: {
+          ...(networkRateLimitHit ? { networkRestriction: networkRateLimitHit, riskControlDetected: true, stopImmediately: true } : {}),
           ...(activeModel ? { activeModel } : {}),
           ...(tempChat ? { tempChatApplied } : {}),
           ...(modelDowngraded ? { modelDowngraded: true, expectedModel: normalizedExpected, actualModel: activeModel } : {}),
@@ -1113,6 +1134,10 @@ export async function runCdpTurn({
         try {
           await cdp.send("Target.closeTarget", { targetId });
         } catch {}
+      }
+      if (networkMonitor) {
+        try { networkMonitor.dispose(); } catch {}
+        networkMonitor = null;
       }
       if (cdp) {
         try {

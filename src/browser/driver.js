@@ -980,6 +980,199 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
  * @param {string[]} filePaths 需要附加的绝对文件路径数组
  * @param {object} options
  */
+
+const IMAGE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+
+export function createCdpEventWaiter(cdp, method, sessionId, timeoutMs = 5000) {
+  const ws = cdp?.ws;
+  if (!ws || (typeof ws.addEventListener !== "function" && typeof ws.on !== "function")) {
+    throw new WfaError("ATTACH_UPLOAD_FAILED", `CDP WebSocket cannot subscribe to ${method}`);
+  }
+  let settled = false;
+  let eventValue = null;
+  let timer = null;
+  let unsubscribe = () => {};
+  let resolvePromise;
+  const promise = new Promise((resolve) => { resolvePromise = resolve; });
+  const finish = (value) => {
+    if (settled) return;
+    settled = true;
+    eventValue = value;
+    if (timer) clearTimeout(timer);
+    unsubscribe();
+    resolvePromise(value);
+  };
+  const onMessage = (event) => {
+    const raw = event && typeof event === "object" && "data" in event ? event.data : event;
+    let message;
+    try {
+      const text = typeof raw === "string" ? raw : raw?.toString?.();
+      if (!text) return;
+      message = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (message?.method !== method || message?.sessionId !== sessionId) return;
+    finish(message.params || {});
+  };
+  if (typeof ws.addEventListener === "function") {
+    ws.addEventListener("message", onMessage);
+    unsubscribe = () => ws.removeEventListener?.("message", onMessage);
+  } else {
+    ws.on("message", onMessage);
+    unsubscribe = () => {
+      if (typeof ws.off === "function") ws.off("message", onMessage);
+      else ws.removeListener?.("message", onMessage);
+    };
+  }
+  timer = setTimeout(() => finish(null), timeoutMs);
+  return {
+    promise,
+    cancel: () => finish(null),
+    get settled() { return settled; },
+    get value() { return eventValue; },
+  };
+}
+
+export function buildChatgptPhotoMenuProbeJs() {
+  return `(() => {
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const accepted = new Set([
+    "添加照片", "上传照片", "选择照片", "照片", "添加照片和文件", "添加照片与文件",
+    "add photo", "add photos", "upload photo", "upload photos", "choose photo", "choose photos",
+    "add photos & files", "add photos and files"
+  ]);
+  const labelOf = (el) => [el.innerText, el.textContent, el.getAttribute("aria-label"), el.getAttribute("title")]
+    .map((v) => String(v || "").replace(/\\s+/g, " ").trim())
+    .find(Boolean) || "";
+  const nodes = [...document.querySelectorAll('button, [role="menuitem"], [role="button"]')].filter(visible);
+  const matches = nodes.map((el) => {
+    const r = el.getBoundingClientRect();
+    return { label: labelOf(el), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  }).filter((item) => {
+    const norm = item.label.toLowerCase();
+    return [...accepted].some((c) => norm === c || norm.startsWith(c + " "));
+  });
+  return { matchCount: matches.length, match: matches.length === 1 ? matches[0] : null };
+})()`;
+}
+
+export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, filePaths, {
+  signal,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  chooserTimeoutMs = 5000,
+  menuWaitMs = 1500,
+  menuPollIntervalMs = 100,
+} = {}) {
+  let waiter = null;
+  let interceptEnabled = false;
+  let primaryError = null;
+  let result = null;
+  const diagnostics = { trigger: null, menu: null, chooser: null, setFiles: false };
+  try {
+    waiter = createCdpEventWaiter(cdp, "Page.fileChooserOpened", sessionId, chooserTimeoutMs);
+    await cdp.send("Page.enable", {}, sessionId);
+    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
+    interceptEnabled = true;
+
+    const triggerSelector = adapter?.uploadTriggerSelector;
+    if (typeof triggerSelector !== "string" || !triggerSelector) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger selector is missing");
+    }
+    const trigRes = await cdp.send("Runtime.evaluate", {
+      expression: `(() => {
+        const els = [...document.querySelectorAll(${JSON.stringify(triggerSelector)})].filter((el) => {
+          if (!el || !el.isConnected) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        if (els.length !== 1) return { count: els.length, x: null, y: null };
+        const r = els[0].getBoundingClientRect();
+        return { count: 1, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      })()`,
+      returnByValue: true,
+    }, sessionId);
+    diagnostics.trigger = trigRes?.result?.value || null;
+    if (diagnostics.trigger?.count !== 1 || !Number.isFinite(diagnostics.trigger.x)) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger is missing or ambiguous");
+    }
+    await humanClickAt(cdp, sessionId, diagnostics.trigger.x, diagnostics.trigger.y, { sleep, curved: true });
+
+    let chooser = await Promise.race([
+      waiter.promise,
+      sleep(Math.min(300, chooserTimeoutMs)).then(() => null),
+    ]);
+    if (!chooser) {
+      const maxPolls = Math.max(1, Math.ceil(menuWaitMs / Math.max(1, menuPollIntervalMs)));
+      for (let i = 0; i < maxPolls; i += 1) {
+        const mRes = await cdp.send("Runtime.evaluate", {
+          expression: buildChatgptPhotoMenuProbeJs(),
+          returnByValue: true,
+        }, sessionId);
+        diagnostics.menu = mRes?.result?.value || null;
+        if ((diagnostics.menu?.matchCount || 0) > 0) break;
+        if (i + 1 < maxPolls) await sleep(menuPollIntervalMs);
+      }
+      if (waiter.settled) chooser = waiter.value;
+      if (!chooser && diagnostics.menu?.matchCount > 1) {
+        throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo menu has multiple matching actions");
+      }
+      if (!chooser && diagnostics.menu?.matchCount === 1 && Number.isFinite(diagnostics.menu.match?.x)) {
+        await humanClickAt(cdp, sessionId, diagnostics.menu.match.x, diagnostics.menu.match.y, { sleep, curved: true });
+      }
+      if (!chooser) chooser = await waiter.promise;
+    }
+
+    diagnostics.chooser = chooser ? {
+      frameId: chooser.frameId ?? null,
+      mode: chooser.mode ?? null,
+      backendNodeId: chooser.backendNodeId ?? null,
+    } : null;
+    if (!chooser || !Number.isInteger(chooser.backendNodeId) || chooser.backendNodeId <= 0) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT did not open a file chooser for the photo action");
+    }
+    if (filePaths.length > 1 && chooser.mode !== "selectMultiple") {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", `ChatGPT photo chooser does not support multiple files (mode=${chooser.mode || "unknown"})`);
+    }
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+    await cdp.send("DOM.setFileInputFiles", {
+      files: filePaths,
+      backendNodeId: chooser.backendNodeId,
+    }, sessionId);
+    diagnostics.setFiles = true;
+    result = {
+      method: "Page.fileChooserOpened",
+      backendNodeId: chooser.backendNodeId,
+      mode: chooser.mode ?? null,
+      frameId: chooser.frameId ?? null,
+      diagnostics,
+    };
+  } catch (error) {
+    primaryError = error?.code === "CANCELLED"
+      ? error
+      : (error instanceof WfaError ? error : new WfaError("ATTACH_UPLOAD_FAILED", `ChatGPT photo chooser failed: ${error?.message || String(error)}`, { cause: error }));
+  } finally {
+    waiter?.cancel();
+    if (interceptEnabled) {
+      try {
+        await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId);
+      } catch {}
+    }
+  }
+  if (primaryError) throw primaryError;
+  return result;
+}
+
 export async function attachFiles(cdp, sessionId, adapter, filePaths, {
   attachmentVerifyTimeoutMs = 7000,
   attachmentVerifyIntervalMs = 200,
@@ -1059,6 +1252,20 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     trace.beforeUrl = before?.url ?? null;
     trace.beforeReadyState = before?.readyState ?? null;
     trace.beforeChipCount = before?.chipCount ?? null;
+
+    const useChatgptPhotoChooser = Boolean(
+      adapter?.id === "chatgpt"
+      && absolutePaths.some((fp) => IMAGE_EXTENSION_PATTERN.test(fp))
+      && cdp?.ws
+      && (typeof cdp.ws.addEventListener === "function" || typeof cdp.ws.on === "function")
+    );
+    if (useChatgptPhotoChooser) {
+      const chooserEvidence = await prepareChatgptImageFileInput(cdp, sessionId, adapter, absolutePaths, { signal, sleep });
+      trace.uploadClickPath = "file_chooser_opened";
+      trace.fileChooserEvidence = chooserEvidence;
+      trace.backendNodeId = chooserEvidence.backendNodeId;
+      return trace;
+    }
 
     // 2. 若 adapter 需要触发前端上传前置动作（例如 Gemini / ChatGPT 展开菜单），
     // 优先走可信曲线点击（humanClickAt），未就绪再回退到 buildUploadJs（.click() 兜底）并记录路径。
@@ -1314,11 +1521,13 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     }
   }
 
+  const lastChooserEvidence = attempts.map((t) => t?.fileChooserEvidence).filter(Boolean).pop() || null;
   return {
     attached: absolutePaths,
     provider: adapter?.id || "unknown",
     skipped: [],
     attempts,
+    ...(lastChooserEvidence ? { uploadEvidence: lastChooserEvidence } : {}),
   };
 }
 
