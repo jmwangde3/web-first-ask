@@ -4,8 +4,8 @@ function invalid(message) {
   return error;
 }
 
-// 需求6裁决：CDP session 层每 turn 独立（target/session/WebSocket），配合会话级互斥锁，
-// 默认允许每 provider 4 路、全局 8 路并发；与 server.js 显式配置统一，消除 1/1 vs 4/8 分裂。
+// 合并收口裁决（用户拍板 3/6）：CDP session 层每 turn 独立，配合会话级互斥锁，
+// 默认允许每 provider 3 路、全局 6 路并发；与 AGENTS.md 和 server.js 保持一致。
 export const DEFAULT_MAX_PER_PROVIDER = 3;
 export const DEFAULT_MAX_TOTAL = 6;
 

@@ -196,28 +196,33 @@ test("M5 (muse §1.2): waitForDownloadPageReady returns ready immediately when v
   assert.equal(polls, 2);
 });
 
-test("M6 (muse §1.3): waitForEditor fast-fails with LOGIN_REQUIRED after loginSettleMs and 2 consecutive loggedOut polls", async () => {
+test("M6 (muse §1.3 + P53): waitForEditor uses adapter DOM loggedOut signal (no false positive on conversation titled '登录失败排查')", async () => {
+  // Part 1: true positive when adapter readTurnState reports loggedOut=true twice after loginSettleMs
   let clock = 0;
-  let calls = 0;
-  const cdp = {
-    send: async () => {
-      calls += 1;
-      return {
-        result: {
-          value: {
-            found: false,
-            title: "Sign in - ChatGPT",
-            url: "https://chatgpt.com/auth/login",
-            hasPassword: false,
-            bodyLength: 120,
-            emptyBody: false,
+  let polls = 0;
+  const cdpLoggedOut = {
+    send: async (_method, params) => {
+      const expr = String(params?.expression || "");
+      if (expr.includes("hasPassword")) {
+        polls += 1;
+        return {
+          result: {
+            value: {
+              found: false,
+              title: "ChatGPT",
+              url: "https://chatgpt.com/",
+              hasPassword: false,
+              bodyLength: 120,
+              emptyBody: false,
+            },
           },
-        },
-      };
+        };
+      }
+      return { result: { value: { loggedOut: true, hasChallenge: false } } };
     },
   };
   await assert.rejects(
-    () => waitForEditor(cdp, "s-m6", chatgptAdapter, {
+    () => waitForEditor(cdpLoggedOut, "s-m6a", chatgptAdapter, {
       timeoutMs: 30000,
       pollIntervalMs: 500,
       loginSettleMs: 1000,
@@ -226,7 +231,41 @@ test("M6 (muse §1.3): waitForEditor fast-fails with LOGIN_REQUIRED after loginS
     }),
     { code: "LOGIN_REQUIRED" },
   );
-  assert.ok(calls <= 5, `expected fast-fail within 5 polls, got ${calls}`);
+  assert.ok(polls <= 5, `expected fast-fail within 5 polls, got ${polls}`);
+
+  // Part 2: false-positive guard — logged-in conversation titled "登录失败排查" must NOT trigger LOGIN_REQUIRED
+  let clock2 = 0;
+  let polls2 = 0;
+  const cdpTitleWithLogin = {
+    send: async (_method, params) => {
+      const expr = String(params?.expression || "");
+      if (expr.includes("hasPassword")) {
+        polls2 += 1;
+        return {
+          result: {
+            value: {
+              found: polls2 >= 5,
+              title: "登录失败排查 - ChatGPT",
+              url: "https://chatgpt.com/c/conv-123",
+              hasPassword: false,
+              bodyLength: 400,
+              emptyBody: false,
+            },
+          },
+        };
+      }
+      return { result: { value: { loggedOut: false, hasChallenge: false } } };
+    },
+  };
+  const found = await waitForEditor(cdpTitleWithLogin, "s-m6b", chatgptAdapter, {
+    timeoutMs: 10000,
+    pollIntervalMs: 500,
+    loginSettleMs: 1000,
+    now: () => clock2,
+    sleep: async (ms) => { clock2 += ms; },
+  });
+  assert.equal(found, true);
+  assert.equal(polls2, 5);
 });
 
 test("M7 (muse §1.6): Store.withLock reclaims stale own-PID leftover lock not in heldStoreLocks", async (t) => {
@@ -336,4 +375,119 @@ test("M10 (P52): repeat download overwriting an existing same-name file is detec
   const files = await collectDownloads({ downloadDir: dlDir, beforeFiles: before });
   assert.equal(files?.length, 1);
   assert.equal(files[0].name, "brief.md");
+});
+
+test("M11 (P54): tripRiskHalt blocks concurrent /turns synchronously, returns 507 on persist failure while staying fail-closed, and stale /risk-halt/clear returns 409", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-m11-broker-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  let enteredResolve, releaseResolve;
+  const entered = new Promise((r) => { enteredResolve = r; });
+  const release = new Promise((r) => { releaseResolve = r; });
+  let shouldFailWrite = true;
+  const broker = await startBroker({
+    home,
+    mode: "tray",
+    runner: { async run() { return { status: "completed", text: "ok" }; } },
+    deps: {
+      writeRiskHalt: async (_dir, info) => {
+        if (shouldFailWrite) {
+          enteredResolve();
+          await release;
+          throw Object.assign(new Error("EACCES: disk read-only"), { code: "EACCES" });
+        }
+        return { schema: 1, active: true, ...info, trippedAt: new Date().toISOString() };
+      },
+      clearRiskHalt: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      },
+    },
+  });
+  t.after(() => broker.close().catch(() => {}));
+
+  const tripReq = fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", reason: "provider_rate_limited" }),
+  });
+  await entered;
+
+  const concurrentTurn = await fetch(`${broker.url}/turns`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", prompt: "hello" }),
+  });
+  assert.equal(concurrentTurn.status, 423);
+
+  releaseResolve();
+  const tripRes = await tripReq;
+  assert.equal(tripRes.status, 507);
+  const afterFailTurn = await fetch(`${broker.url}/turns`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", prompt: "hello2" }),
+  });
+  assert.equal(afterFailTurn.status, 423);
+
+  shouldFailWrite = false;
+  const clearPromise = fetch(`${broker.url}/risk-halt/clear`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, connection: "close" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const trip2Res = await fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", reason: "account_restricted", forceNewEvent: true }),
+  });
+  assert.equal(trip2Res.status, 200);
+  const clearRes = await clearPromise;
+  assert.equal(clearRes.status, 409);
+  const stillBlocked = await fetch(`${broker.url}/turns`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", prompt: "hello3" }),
+  });
+  assert.equal(stillBlocked.status, 423);
+});
+
+test("M12 (P54): current_turn download scope fails closed (0 clicks) when page has historical buttons but no user markers", () => {
+  const clicked = [];
+  const histBtn = {
+    isConnected: true,
+    disabled: false,
+    getAttribute: (k) => (k === "aria-label" ? "下载文件" : null),
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    click: () => clicked.push("hist"),
+  };
+  const sandbox = {
+    window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+    document: {
+      querySelectorAll: (sel) => (String(sel).includes("user-message") ? [] : [histBtn]),
+    },
+  };
+  const res = vm.runInNewContext(chatgptAdapter.buildDownloadTriggerJs({ scope: "current_turn" }), sandbox);
+  assert.equal(res.clickedCount, 0);
+  assert.equal(res.scoped, false);
+  assert.deepEqual(clicked, []);
+});
+
+test("M13 (P54): triggerAndWaitForDownloads preserves scoped and excludedMarkers on timeout", async (t) => {
+  const dlDir = await mkdtemp(path.join(os.tmpdir(), "wfa-m13-dl-"));
+  t.after(() => rm(dlDir, { recursive: true, force: true }));
+  const cdp = {
+    send: async () => ({
+      result: { value: { clickedCount: 1, labels: ["下载文件"], scoped: true, excludedMarkers: 7 } },
+    }),
+  };
+  const res = await triggerAndWaitForDownloads(cdp, "s-m13", chatgptAdapter, {
+    downloadDir: dlDir,
+    beforeFiles: new Set(),
+    timeoutMs: 30,
+    pollMs: 10,
+    scope: "current_turn",
+  });
+  assert.equal(res.status, "timeout");
+  assert.equal(res.scoped, true);
+  assert.equal(res.excludedMarkers, 7);
 });

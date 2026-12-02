@@ -176,6 +176,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let closePromise;
   let closing = false;
   let riskHalt = await readRiskHaltOrFailClosed(home);
+  let riskHaltGeneration = riskHalt ? 1 : 0;
   let geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
   let idleSince = Date.now();
   let idleTriggered = false;
@@ -313,23 +314,74 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   }
 
   async function tripRiskHalt(sourceTurn) {
-    if (!riskHalt) {
-      riskHalt = await trackSafetyWrite(writeRiskHaltFn(home, {
+    // Synchronously latch in-memory pending stop and bump generation BEFORE any await
+    // so concurrent /turns and drain() cannot slip through while disk write is in flight.
+    let persisted = true;
+    let persistError = null;
+    const needsNewLatch = !riskHalt || riskHalt.persistenceError === true || Boolean(sourceTurn?._forceNewEvent);
+    let pendingPayload = null;
+    let gen = riskHaltGeneration;
+    let eventId = riskHalt?.eventId || null;
+
+    if (needsNewLatch) {
+      riskHaltGeneration += 1;
+      gen = riskHaltGeneration;
+      eventId = randomUUID();
+      pendingPayload = {
+        schema: 1,
+        active: true,
+        pending: true,
+        eventId,
+        generation: gen,
+        trippedAt: new Date().toISOString(),
         provider: sourceTurn?.provider || null,
         reason: sourceTurn?.reason || "risk_control_detected",
         turnId: sourceTurn?.id || null,
         url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || null,
         title: sourceTurn?.evidence?.title || null,
         message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || null,
-      })).catch(() => ({
-        schema: 1,
-        active: true,
-        trippedAt: new Date().toISOString(),
-        provider: sourceTurn?.provider || null,
-        reason: sourceTurn?.reason || "risk_control_detected",
-        turnId: sourceTurn?.id || null,
-      }));
+      };
+      riskHalt = pendingPayload;
     }
+
+    // Immediately abort OTHER active running turns before awaiting disk I/O
+    // (queued turns cannot start while riskHalt is latched because drain() checks riskHalt).
+    for (const [activeId, controller] of controllers) {
+      if (sourceTurn?.id && activeId === sourceTurn.id) continue;
+      controller.abort();
+      if (typeof runner.cancel === "function") {
+        void trackPersist(Promise.resolve().then(() => runner.cancel(activeId)).catch(() => {}));
+      }
+    }
+
+    if (needsNewLatch && pendingPayload) {
+      try {
+        const written = await trackSafetyWrite(writeRiskHaltFn(home, {
+          provider: pendingPayload.provider,
+          reason: pendingPayload.reason,
+          turnId: pendingPayload.turnId,
+          url: pendingPayload.url,
+          title: pendingPayload.title,
+          message: pendingPayload.message,
+        }));
+        if (riskHaltGeneration === gen) {
+          riskHalt = { ...written, eventId, generation: gen, pending: false, persistenceError: false };
+        }
+      } catch (err) {
+        persisted = false;
+        persistError = err;
+        if (riskHaltGeneration === gen) {
+          riskHalt = {
+            ...pendingPayload,
+            pending: false,
+            persistenceError: true,
+            persistenceErrorCode: err?.code || err?.message || "RISK_HALT_WRITE_FAILED",
+          };
+        }
+        log("risk_control_halt_persist_failed", { eventId, error: err?.code || err?.message || "write_failed" });
+      }
+    }
+
     const srcProv = String(sourceTurn?.provider || riskHalt?.provider || "").toLowerCase();
     const srcReason = String(sourceTurn?.reason || riskHalt?.reason || "").toLowerCase();
     if (srcProv === "gemini" && ["account_restricted", "service_usage_limit", "provider_limits_page", "human_verification_required"].includes(srcReason)) {
@@ -342,7 +394,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       })).catch(() => geminiQuarantine);
       log("gemini_quarantine_tripped", { reason: srcReason, turnId: sourceTurn?.id || null });
     }
-    log("risk_control_halt_tripped", { provider: riskHalt.provider, reason: riskHalt.reason, turnId: riskHalt.turnId });
+    log("risk_control_halt_tripped", { provider: riskHalt.provider, reason: riskHalt.reason, turnId: riskHalt.turnId, persisted });
+
+    // Transition queued turns after safety-state persistence settles so callers observing
+    // queued->failed see the persisted risk-control-halt.json on disk.
     for (const { id } of snapshot(scheduler).queued) {
       const queuedTurn = turns.get(id);
       if (queuedTurn && queuedTurn.state === "queued") {
@@ -363,14 +418,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         })());
       }
     }
-    // Also abort any OTHER active running turns immediately so parallel fan-out stops at once.
-    for (const [activeId, controller] of controllers) {
-      if (sourceTurn?.id && activeId === sourceTurn.id) continue;
-      controller.abort();
-      if (typeof runner.cancel === "function") {
-        Promise.resolve().then(() => runner.cancel(activeId)).catch(() => {});
-      }
-    }
+    return { persisted, error: persistError, riskHalt };
   }
 
   function drain() {
@@ -419,7 +467,18 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       return;
     }
     if (req.method === "POST" && pathname === "/risk-halt/clear") {
+      const expectedGen = riskHaltGeneration;
       await trackSafetyWrite(clearRiskHaltFn(home));
+      if (riskHaltGeneration !== expectedGen) {
+        log("risk_control_halt_clear_stale", { expectedGen, currentGen: riskHaltGeneration });
+        send(res, 409, {
+          cleared: false,
+          code: "STALE_RISK_HALT_CLEAR",
+          error: "A newer risk-control halt arrived while clearing the previous halt.",
+          riskHalt,
+        });
+        return;
+      }
       riskHalt = null;
       log("risk_control_halt_cleared", { geminiQuarantineStillActive: Boolean(geminiQuarantine) });
       send(res, 200, { cleared: true, geminiQuarantineActive: Boolean(geminiQuarantine) });
@@ -434,14 +493,24 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     }
     if (req.method === "POST" && pathname === "/risk-halt/trip") {
       const body = await parseBody(req).catch(() => ({}));
-      await tripRiskHalt({
+      const tripRes = await tripRiskHalt({
         provider: body?.provider || null,
         reason: body?.reason || "risk_control_detected",
         id: body?.turnId || null,
         conversationUrl: body?.url || null,
         evidence: { url: body?.url || null, title: body?.title || null, message: body?.message || null },
+        _forceNewEvent: Boolean(body?.forceNewEvent),
       });
-      send(res, 200, { tripped: true, riskHalt });
+      if (!tripRes.persisted) {
+        send(res, 507, {
+          tripped: false,
+          code: "RISK_HALT_PERSISTENCE_FAILED",
+          error: tripRes.error?.message || "Failed to persist risk-control halt; broker remains fail-closed.",
+          riskHalt: tripRes.riskHalt,
+        });
+        return;
+      }
+      send(res, 200, { tripped: true, riskHalt: tripRes.riskHalt });
       return;
     }
     if (req.method === "POST" && pathname === "/turns") {
@@ -645,9 +714,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         while (pendingPersists.size && Date.now() < deadline) {
           await boundedWait(Promise.allSettled([...pendingPersists]), Math.max(1, deadline - Date.now()));
         }
-        // D17: retain broker.lock & broker.json until all safety-critical latch writes/clears settle.
-        while (pendingSafetyWrites.size) {
-          await Promise.allSettled([...pendingSafetyWrites]);
+        // D17: retain broker.lock & broker.json until all safety-critical latch writes/clears settle (bounded at 15s).
+        const safetyDeadline = Date.now() + 15000;
+        while (pendingSafetyWrites.size && Date.now() < safetyDeadline) {
+          await boundedWait(Promise.allSettled([...pendingSafetyWrites]), Math.max(1, safetyDeadline - Date.now()));
         }
       } finally {
         try {

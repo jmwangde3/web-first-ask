@@ -176,9 +176,11 @@ export class Store {
         const deadOwner = knownLocalPid && !pidAlive(owner.pid);
         const staleOwnLeftover = knownLocalPid && owner.pid === process.pid && Boolean(owner.token) && !heldStoreLocks.has(owner.token);
         if (staleOwnLeftover) {
-          await unlink(this.paths.lock).catch(() => {});
-          await sleep(10);
-          continue;
+          const removed = await unlink(this.paths.lock).then(() => true, () => false);
+          if (removed) {
+            await sleep(10);
+            continue;
+          }
         }
         const unknownOldOwner = !knownLocalPid && Date.now() - info.mtimeMs > UNKNOWN_OWNER_STALE_MS;
         if (deadOwner || unknownOldOwner) {

@@ -667,6 +667,8 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
       reason: "download_timeout",
       clickedCount,
       labels,
+      scoped,
+      excludedMarkers,
       waitedMs: Date.now() - start,
       events: finalEvents,
     };
@@ -836,10 +838,10 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   let lastHasPassword = false;
   let consecutiveChallenged = 0;
   let consecutiveLoggedOut = 0;
+  let lastLoggedOut = false;
 
   const challengePattern = adapter.turnChallengeTitlePattern || adapter.challengeTitlePattern || /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
   const sorryUrlPattern = /\/sorry(?:\/|$|\?)/i;
-  const loginTitlePattern = adapter.loginTitlePattern || /\b(sign in|log in|login)\b|登录|登入/i;
   const loginUrlPattern = /accounts\.google\.com|auth0\.com|\/(?:auth\/)?login(?:\/|$|\?)/i;
 
   while (now() - startTime < timeoutMs) {
@@ -916,20 +918,34 @@ export async function waitForEditor(cdp, sessionId, adapter, {
           consecutiveChallenged = 0;
         }
 
-        const isPollLoggedOut = !isPollChallenged && (loginTitlePattern.test(val.title || "") || loginUrlPattern.test(val.url || ""));
-        if (isPollLoggedOut && (now() - startTime) >= loginSettleMs) {
-          consecutiveLoggedOut += 1;
-          if (consecutiveLoggedOut >= 2) {
-            const err = new WfaError(
-              "LOGIN_REQUIRED",
-              `Login required for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
-              { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, loggedOut: true } },
-            );
-            err.title = lastTitle;
-            err.url = lastUrl;
-            throw err;
+        if (!isPollChallenged && (now() - startTime) >= loginSettleMs) {
+          let isPollLoggedOut = false;
+          if (typeof adapter.buildReadStateJs === "function") {
+            try {
+              const st = await readTurnState(cdp, sessionId, adapter);
+              isPollLoggedOut = Boolean(st?.loggedOut === true && st?.hasChallenge !== true);
+            } catch {}
+          } else {
+            isPollLoggedOut = loginUrlPattern.test(val.url || "");
           }
-        } else if (!isPollLoggedOut) {
+          lastLoggedOut = isPollLoggedOut;
+          if (isPollLoggedOut) {
+            consecutiveLoggedOut += 1;
+            if (consecutiveLoggedOut >= 2) {
+              const err = new WfaError(
+                "LOGIN_REQUIRED",
+                `Login required for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
+                { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, loggedOut: true } },
+              );
+              err.title = lastTitle;
+              err.url = lastUrl;
+              throw err;
+            }
+          } else {
+            consecutiveLoggedOut = 0;
+          }
+        } else {
+          lastLoggedOut = false;
           consecutiveLoggedOut = 0;
         }
       }
@@ -949,6 +965,17 @@ export async function waitForEditor(cdp, sessionId, adapter, {
       { details: { title: lastTitle, adapter: adapter.id, challenge: true, bodyLength: lastBodyLength, parked } }
     );
     err.title = lastTitle;
+    throw err;
+  }
+
+  if (lastLoggedOut) {
+    const err = new WfaError(
+      "LOGIN_REQUIRED",
+      `Login required for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
+      { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, loggedOut: true } },
+    );
+    err.title = lastTitle;
+    err.url = lastUrl;
     throw err;
   }
 

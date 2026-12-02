@@ -2,9 +2,9 @@
 
 ## 1.2.0 - 2026-12-02
 
-- Consolidated `neon` (new `main`) with selected `gpt` (D17 broker shutdown safety-write ownership, D19 `--no-startup-window`, D20 unified submit spacing gate) and `muse` (F4 current-turn download scope, unified controls-first hydration, `waitForEditor` login-wall fast-fail, `store.js` stale own-PID reclaim) improvements; set default broker concurrency to 3 per provider / 6 total.
+- Consolidated `neon` (new `main`) with selected `gpt` (D17 bounded broker shutdown safety-write ownership, D20 unified submit spacing gate) and `muse` (F4 current-turn download scope, controls-first hydration, DOM-based `waitForEditor` login-wall fast-fail, `store.js` stale own-PID reclaim) improvements; retained positive-coordinate `sinkWindowToBottom` cold-launch, global `risk-halt` + independent Gemini quarantine, and set default broker concurrency to 3 per provider / 6 total.
 
-## 1.0.0 - Unreleased
+## 1.0.0 - Historical Baseline
 
 First stable release. The native CDP engine (`wfa cdp`) and its front-end queue
 (`wfa broker`) are now the default browser path, with `ask-bridge` retained only

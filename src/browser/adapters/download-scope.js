@@ -5,6 +5,9 @@
 // message wrappers (e.g. ChatGPT outer/inner group/user-message + attachment
 // block) are treated as one turn while earlier turns' markers trip the guard
 // and prevent clicking historical download controls.
+// Known limitation: in a single-turn conversation, marker containment cannot
+// distinguish a stray download control in page chrome from the turn's own
+// controls (none observed on live ChatGPT; Gemini/Claude DOMs unverified).
 export function buildScopeRootsJs(markerSelector, triggerSelector) {
   return `(() => {
   const markerSel = ${JSON.stringify(markerSelector)};
@@ -36,7 +39,7 @@ export function buildScopeRootsJs(markerSelector, triggerSelector) {
     return false;
   };
   const markers = [...document.querySelectorAll(markerSel)];
-  if (!markers.length) return { roots: [document], scoped: false, excludedMarkers: 0 };
+  if (!markers.length) return { roots: [], scoped: false, reason: "scope_unavailable", excludedMarkers: 0 };
   const last = markers[markers.length - 1];
   const controls = [...document.querySelectorAll(triggerSel)].filter(isVisible);
   if (!controls.length) return { roots: [], scoped: true, excludedMarkers: markers.length - 1 };

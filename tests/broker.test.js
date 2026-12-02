@@ -142,8 +142,7 @@ test("scheduler enforces conversation and global limits while allowing same-prov
 });
 
 test("scheduler defaults to 3 per provider / 6 total, and scopes conversation lease by provider", () => {
-  // 需求6裁决：会话级互斥锁保证同会话串行、不同会话并行，默认并发 4/8；
-  // 与 server.js 统一，消除旧版 1/1 vs 4/8 的分裂。
+  // 合并收口裁决（用户拍板 3/6）：会话级互斥锁保证同会话串行、不同会话并行，默认并发 3/6。
   const defaults = createScheduler();
   assert.equal(defaults.maxPerProvider, 3);
   assert.equal(defaults.maxTotal, 6);
