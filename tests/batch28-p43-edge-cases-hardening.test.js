@@ -7,7 +7,7 @@ import path from "node:path";
 import vm from "node:vm";
 
 import * as chatgptAdapter from "../src/browser/adapters/chatgpt.js";
-import { attachFiles, executeDeleteConversation } from "../src/browser/driver.js";
+import { attachFiles, executeDeleteConversation, triggerAndWaitForDownloads, waitForDownloadPageReady } from "../src/browser/driver.js";
 import { getRiskHaltPath, readRiskHalt } from "../src/browser/risk-halt.js";
 import { writeGeminiQuarantine } from "../src/broker/gemini-quarantine-store.js";
 import { runBrokerCommand } from "../src/broker/cli.js";
@@ -616,4 +616,300 @@ test("P46-2: executeDeleteConversation activates background tab and dispatches t
   assert.equal(calls.some((c) => c.method === "Page.bringToFront"), true);
   assert.equal(calls.some((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseReleased" && Math.abs(c.params.x - 212) <= 2 && Math.abs(c.params.y - 132) <= 2), true);
   assert.equal(evalCount, 2);
+});
+
+test("P47-1: triggerAndWaitForDownloads fast-fails with download_canceled_by_browser on CDP canceled event and distinguishes no_buttons vs timeout", async (t) => {
+  const dlDir = await mkdtemp(path.join(os.tmpdir(), "wfa-p47-dl-"));
+  t.after(() => rm(dlDir, { recursive: true, force: true }));
+
+  // Case A: browser cancels download after receiving full bytes -> fast-fail (no 15s wait)
+  const ws = new EventEmitter();
+  const cdpCancel = {
+    ws,
+    send: async (method) => {
+      if (method === "Runtime.evaluate") {
+        setImmediate(() => {
+          ws.emit("message", JSON.stringify({
+            method: "Browser.downloadWillBegin",
+            params: { guid: "g-1", url: "blob:https://chatgpt.com/abc", suggestedFilename: "patch.md" },
+          }));
+          ws.emit("message", JSON.stringify({
+            method: "Browser.downloadProgress",
+            params: { guid: "g-1", totalBytes: 9145, receivedBytes: 9145, state: "canceled" },
+          }));
+        });
+        return { result: { value: { clickedCount: 1, labels: ["下载文件"] } } };
+      }
+      return {};
+    },
+  };
+  const cancelRes = await triggerAndWaitForDownloads(cdpCancel, "s-dl-1", chatgptAdapter, {
+    downloadDir: dlDir,
+    beforeFiles: new Set(),
+    timeoutMs: 10000,
+    pollMs: 10,
+  });
+  assert.equal(cancelRes.status, "canceled");
+  assert.equal(cancelRes.reason, "download_canceled_by_browser");
+  assert.equal(cancelRes.events.length, 1);
+  assert.equal(cancelRes.events[0].suggestedFilename, "patch.md");
+  assert.equal(cancelRes.events[0].state, "canceled");
+  assert.ok(cancelRes.waitedMs < 2000, "must fast-fail instead of waiting full timeout");
+
+  // Case B: no buttons found -> distinct no_buttons status
+  const cdpNone = {
+    send: async () => ({ result: { value: { clickedCount: 0, labels: [] } } }),
+  };
+  const noneRes = await triggerAndWaitForDownloads(cdpNone, "s-dl-2", chatgptAdapter, {
+    downloadDir: dlDir,
+    beforeFiles: new Set(),
+    timeoutMs: 500,
+    pollMs: 10,
+  });
+  assert.equal(noneRes.status, "no_buttons");
+  assert.equal(noneRes.reason, "download_button_not_found");
+});
+
+test("P47-2: ChatGPT buildDownloadTriggerJs covers image download buttons and supports --match filtering", () => {
+  const clicked = [];
+  const makeBtn = (ariaLabel, cardText) => ({
+    isConnected: true,
+    disabled: false,
+    innerText: "",
+    getAttribute: (k) => (k === "aria-label" ? ariaLabel : null),
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    closest: () => ({ innerText: cardText }),
+    click: () => clicked.push(ariaLabel),
+  });
+  const btns = [
+    makeBtn("下载原图", "generated-hero.png"),
+    makeBtn("Download full size image", "diagram.png"),
+    makeBtn("下载文件", "report.md"),
+  ];
+  const sandbox = {
+    window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+    document: { querySelectorAll: () => btns },
+  };
+
+  // Without filter: clicks all file + image download buttons
+  const allRes = vm.runInNewContext(chatgptAdapter.buildDownloadTriggerJs(), sandbox);
+  assert.equal(allRes.clickedCount, 3);
+  assert.deepEqual(clicked, ["下载原图", "Download full size image", "下载文件"]);
+
+  // With match filter: clicks only matching attachment card
+  clicked.length = 0;
+  const filteredRes = vm.runInNewContext(chatgptAdapter.buildDownloadTriggerJs({ match: "report.md" }), sandbox);
+  assert.equal(filteredRes.clickedCount, 1);
+  assert.deepEqual(clicked, ["下载文件"]);
+});
+
+test("P47-3: wfa cdp download captures files with SHA-256, exits 1 on browser cancel, and enforces Gemini quarantine", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-p47-home-"));
+  const dlDir = await mkdtemp(path.join(os.tmpdir(), "wfa-p47-out-"));
+  t.after(async () => {
+    await rm(home, { recursive: true, force: true });
+    await rm(dlDir, { recursive: true, force: true });
+  });
+
+  // 1) Successful download via --url (provider auto-inferred as chatgpt)
+  const outOk = createMockStream();
+  const resOk = await runCdpCommand(
+    ["download", "--url", "https://chatgpt.com/c/dl-test-1", "--download-dir", dlDir, "--match", "patch", "--json"],
+    {
+      home,
+      stdout: outOk,
+      stderr: createMockStream(),
+      hydrateWaitMs: 0,
+      recoverBrowser: async () => ({ chrome: { port: 9222 } }),
+      connectCdp: async () => ({
+        send: async () => ({}),
+        close: () => {},
+      }),
+      driver: {
+        configureDownloadBehavior: async () => ({ configured: true }),
+        snapshotDownloadDir: async () => new Set(),
+        openTab: async () => ({ targetId: "t-dl-1", sessionId: "s-dl-1" }),
+        closeTab: async () => {},
+        triggerAndWaitForDownloads: async () => {
+          await writeFile(path.join(dlDir, "patch47.md"), "hello patch", "utf8");
+          return { status: "completed", reason: null, clickedCount: 1, labels: ["下载文件"], waitedMs: 12, events: [] };
+        },
+        collectDownloads: async () => [{ name: "patch47.md", path: path.join(dlDir, "patch47.md"), bytes: 11, sha256: "abc123def456" }],
+      },
+    },
+  );
+  assert.equal(resOk.code, 0);
+  const okJson = JSON.parse(outOk.output);
+  assert.equal(okJson.status, "completed");
+  assert.equal(okJson.provider, "chatgpt");
+  assert.equal(okJson.downloads.length, 1);
+  assert.equal(okJson.downloads[0].name, "patch47.md");
+
+  // 2) Browser canceled -> exit 1 with download_canceled_by_browser
+  const outCancel = createMockStream();
+  const resCancel = await runCdpCommand(
+    ["download", "--url", "https://chatgpt.com/c/dl-test-2", "--download-dir", dlDir, "--json"],
+    {
+      home,
+      stdout: outCancel,
+      stderr: createMockStream(),
+      hydrateWaitMs: 0,
+      recoverBrowser: async () => ({ chrome: { port: 9222 } }),
+      connectCdp: async () => ({ send: async () => ({}), close: () => {} }),
+      driver: {
+        configureDownloadBehavior: async () => ({ configured: true }),
+        snapshotDownloadDir: async () => new Set(["patch47.md"]),
+        openTab: async () => ({ targetId: "t-dl-2", sessionId: "s-dl-2" }),
+        closeTab: async () => {},
+        triggerAndWaitForDownloads: async () => ({
+          status: "canceled",
+          reason: "download_canceled_by_browser",
+          clickedCount: 1,
+          labels: ["下载文件"],
+          waitedMs: 20,
+          events: [{ guid: "g-2", suggestedFilename: "blocked.md", state: "canceled" }],
+        }),
+        collectDownloads: async () => null,
+      },
+    },
+  );
+  assert.equal(resCancel.code, 1);
+  const cancelJson = JSON.parse(outCancel.output);
+  assert.equal(cancelJson.status, "canceled");
+  assert.equal(cancelJson.reason, "download_canceled_by_browser");
+
+  // 3) Gemini quarantine blocks download without launching Chrome
+  await writeGeminiQuarantine(home, { triggerTurnId: "t-q", reason: "account_restricted" });
+  let recoverCalled = 0;
+  const outQ = createMockStream();
+  const resQ = await runCdpCommand(
+    ["download", "--url", "https://gemini.google.com/app/abc", "--download-dir", dlDir, "--json"],
+    {
+      home,
+      stdout: outQ,
+      stderr: createMockStream(),
+      recoverBrowser: async () => { recoverCalled += 1; return {}; },
+    },
+  );
+  assert.equal(resQ.code, 1);
+  assert.equal(recoverCalled, 0);
+  assert.equal(JSON.parse(outQ.output).abortedReason, "gemini_quarantined");
+});
+
+test("P47-4: wfa cdp --help documents wfa cdp download and --match", async () => {
+  const out = createMockStream();
+  const res = await runCdpCommand(["--help"], { stdout: out, stderr: createMockStream() });
+  assert.equal(res.code, 0);
+  assert.match(out.output, /wfa cdp download/);
+  assert.match(out.output, /--match <substring>/);
+});
+
+test("P48-1: waitForDownloadPageReady polls past loading state until conversation messages hydrate and triggerAndWaitForDownloads retries buttons within buttonWaitMs", async (t) => {
+  const dlDir = await mkdtemp(path.join(os.tmpdir(), "wfa-p48-dl-"));
+  t.after(() => rm(dlDir, { recursive: true, force: true }));
+
+  // Simulate ChatGPT taking 3 polls before readyState becomes interactive and answerTurns=3
+  let poll = 0;
+  const cdpHydrate = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate" && params?.expression === "document.readyState") {
+        poll += 1;
+        return { result: { value: poll < 3 ? "loading" : "interactive" } };
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { answerTurns: poll < 3 ? 0 : 3, userTurns: poll < 3 ? 0 : 3, loggedOut: false, hasChallenge: false } } };
+      }
+      return {};
+    },
+  };
+  const hRes = await waitForDownloadPageReady(cdpHydrate, "s-h1", chatgptAdapter, {
+    timeoutMs: 5000,
+    pollMs: 1,
+    settleMs: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(hRes.ready, true);
+  assert.equal(hRes.readyState, "interactive");
+  assert.equal(hRes.answerTurns, 3);
+  assert.equal(poll, 3);
+
+  // buttonWaitMs retries when buttons appear on 2nd poll
+  let btnPolls = 0;
+  const ws = new EventEmitter();
+  const cdpDelayedBtn = {
+    ws,
+    send: async (method) => {
+      if (method === "Runtime.evaluate") {
+        btnPolls += 1;
+        if (btnPolls === 1) return { result: { value: { clickedCount: 0, labels: [] } } };
+        setImmediate(() => {
+          ws.emit("message", JSON.stringify({
+            method: "Browser.downloadWillBegin",
+            params: { guid: "g-p48", url: "blob:https://chatgpt.com/xyz", suggestedFilename: "patch48.md" },
+          }));
+          ws.emit("message", JSON.stringify({
+            method: "Browser.downloadProgress",
+            params: { guid: "g-p48", totalBytes: 100, receivedBytes: 100, state: "canceled" },
+          }));
+        });
+        return { result: { value: { clickedCount: 1, labels: ["下载文件"] } } };
+      }
+      return {};
+    },
+  };
+  const trigRes = await triggerAndWaitForDownloads(cdpDelayedBtn, "s-h2", chatgptAdapter, {
+    downloadDir: dlDir,
+    beforeFiles: new Set(),
+    timeoutMs: 2000,
+    pollMs: 10,
+    buttonWaitMs: 500,
+  });
+  assert.equal(btnPolls, 2);
+  assert.equal(trigRes.status, "canceled");
+  assert.equal(trigRes.reason, "download_canceled_by_browser");
+});
+
+test("P48-2: wfa cdp download returns distinct page_not_ready/page_hydration_timeout when conversation never hydrates", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-p48-home-"));
+  const dlDir = await mkdtemp(path.join(os.tmpdir(), "wfa-p48-out-"));
+  t.after(async () => {
+    await rm(home, { recursive: true, force: true });
+    await rm(dlDir, { recursive: true, force: true });
+  });
+
+  const out = createMockStream();
+  const res = await runCdpCommand(
+    ["download", "--url", "https://chatgpt.com/c/slow-tab", "--download-dir", dlDir, "--json"],
+    {
+      home,
+      stdout: out,
+      stderr: createMockStream(),
+      hydrateWaitMs: 50,
+      recoverBrowser: async () => ({ chrome: { port: 9222 } }),
+      connectCdp: async () => ({ send: async () => ({}), close: () => {} }),
+      driver: {
+        configureDownloadBehavior: async () => ({ configured: true }),
+        snapshotDownloadDir: async () => new Set(),
+        openTab: async () => ({ targetId: "t-slow", sessionId: "s-slow" }),
+        closeTab: async () => {},
+        waitForDownloadPageReady: async () => ({
+          ready: false,
+          reason: "page_hydration_timeout",
+          readyState: "loading",
+          answerTurns: 0,
+          userTurns: 0,
+          waitedMs: 50,
+        }),
+        triggerAndWaitForDownloads: async () => {
+          throw new Error("should not trigger download before page hydrates");
+        },
+        collectDownloads: async () => null,
+      },
+    },
+  );
+  assert.equal(res.code, 1);
+  const json = JSON.parse(out.output);
+  assert.equal(json.status, "page_not_ready");
+  assert.equal(json.reason, "page_hydration_timeout");
+  assert.equal(json.hydration?.readyState, "loading");
 });

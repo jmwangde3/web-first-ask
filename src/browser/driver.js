@@ -332,7 +332,10 @@ export async function collectDownloads({ downloadDir, beforeFiles = new Set() } 
   return collected.length > 0 ? collected : null;
 }
 
-const DEFAULT_DOWNLOAD_TRIGGER_JS = `(() => {
+export function buildDefaultDownloadTriggerJs({ match = null } = {}) {
+  const matchNeedle = typeof match === "string" && match.trim() ? match.trim().toLowerCase() : null;
+  return `(() => {
+  const matchNeedle = ${JSON.stringify(matchNeedle)};
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -350,70 +353,274 @@ const DEFAULT_DOWNLOAD_TRIGGER_JS = `(() => {
     'button[aria-label*="下载图片"]',
     'a[download]',
   ].join(", ");
-  const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled);
+  const matchesFilter = (el) => {
+    if (!matchNeedle) return true;
+    const own = [
+      typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "",
+      typeof el.getAttribute === "function" ? el.getAttribute("download") : "",
+      typeof el.getAttribute === "function" ? el.getAttribute("title") : "",
+      el.innerText || el.textContent || "",
+    ].join(" ").toLowerCase();
+    if (own.includes(matchNeedle)) return true;
+    if (typeof el.closest === "function") {
+      const container = el.closest('[class*="attachment"], [data-testid], article, [data-message-author-role]');
+      if (container && String(container.innerText || container.textContent || "").toLowerCase().includes(matchNeedle)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled && matchesFilter(el));
   const clicked = [];
   for (const el of candidates) {
     try {
       el.click();
-      clicked.push(String(el.getAttribute("aria-label") || el.getAttribute("download") || el.innerText || "").trim() || "download");
+      clicked.push(String((typeof el.getAttribute === "function" && (el.getAttribute("aria-label") || el.getAttribute("download"))) || el.innerText || "").trim() || "download");
     } catch (e) {}
   }
   return { clickedCount: clicked.length, labels: clicked };
 })()`;
+}
+
+export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
+  timeoutMs = 15000,
+  pollMs = 300,
+  settleMs = 300,
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  if (!cdp || typeof cdp.send !== "function" || !sessionId) {
+    return { ready: true, readyState: "unknown", answerTurns: 0, userTurns: 0, waitedMs: 0 };
+  }
+  const start = Date.now();
+  const deadline = start + Math.max(0, timeoutMs);
+  let lastReadyState = "loading";
+  let lastAnswerTurns = 0;
+  let lastUserTurns = 0;
+
+  while (true) {
+    try {
+      const rsRes = await cdp.send("Runtime.evaluate", {
+        expression: "document.readyState",
+        returnByValue: true,
+      }, sessionId);
+      if (typeof rsRes?.result?.value === "string") {
+        lastReadyState = rsRes.result.value;
+      }
+    } catch {}
+
+    let state = null;
+    if (adapter && typeof adapter.buildReadStateJs === "function") {
+      try {
+        state = await readTurnState(cdp, sessionId, adapter);
+      } catch {}
+    }
+    if (state) {
+      lastAnswerTurns = Number(state.answerTurns) || 0;
+      lastUserTurns = Number(state.userTurns) || 0;
+      if (state.loggedOut) {
+        return {
+          ready: false,
+          reason: "login_required",
+          readyState: lastReadyState,
+          answerTurns: lastAnswerTurns,
+          userTurns: lastUserTurns,
+          waitedMs: Date.now() - start,
+        };
+      }
+      if (state.hasChallenge && !state.hasEditor && lastAnswerTurns === 0) {
+        return {
+          ready: false,
+          reason: "human_verification_required",
+          readyState: lastReadyState,
+          answerTurns: lastAnswerTurns,
+          userTurns: lastUserTurns,
+          waitedMs: Date.now() - start,
+        };
+      }
+    }
+
+    const hydrated = lastReadyState !== "loading" && (lastAnswerTurns > 0 || lastUserTurns > 0);
+    if (hydrated) {
+      if (settleMs > 0) await sleepFn(settleMs);
+      return {
+        ready: true,
+        readyState: lastReadyState,
+        answerTurns: lastAnswerTurns,
+        userTurns: lastUserTurns,
+        waitedMs: Date.now() - start,
+      };
+    }
+
+    if (Date.now() >= deadline) {
+      return {
+        ready: false,
+        reason: "page_hydration_timeout",
+        readyState: lastReadyState,
+        answerTurns: lastAnswerTurns,
+        userTurns: lastUserTurns,
+        waitedMs: Date.now() - start,
+      };
+    }
+    await sleepFn(pollMs);
+  }
+}
 
 export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
   downloadDir = null,
   beforeFiles = new Set(),
   timeoutMs = 15000,
   pollMs = 250,
+  buttonWaitMs = 0,
+  match = null,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   if (!cdp || typeof cdp.send !== "function" || !sessionId) {
-    return { clickedCount: 0, labels: [], waitedMs: 0 };
+    return { status: "no_buttons", reason: "download_button_not_found", clickedCount: 0, labels: [], waitedMs: 0, events: [] };
   }
   const expression = typeof adapter?.buildDownloadTriggerJs === "function"
-    ? adapter.buildDownloadTriggerJs()
-    : DEFAULT_DOWNLOAD_TRIGGER_JS;
-  let clickedCount = 0;
-  let labels = [];
+    ? adapter.buildDownloadTriggerJs({ match })
+    : buildDefaultDownloadTriggerJs({ match });
+
+  const tracked = new Map();
+  let onWsMessage = null;
+  if (cdp.ws && typeof cdp.ws.on === "function") {
+    onWsMessage = (raw) => {
+      try {
+        const msg = typeof raw === "string" ? JSON.parse(raw) : JSON.parse(Buffer.from(raw).toString("utf8"));
+        if (!msg || !msg.method) return;
+        if (msg.method === "Browser.downloadWillBegin" || msg.method === "Page.downloadWillBegin") {
+          const p = msg.params || {};
+          if (!p.guid) return;
+          tracked.set(p.guid, {
+            guid: p.guid,
+            url: p.url || null,
+            suggestedFilename: p.suggestedFilename || null,
+            state: "inProgress",
+            totalBytes: 0,
+            receivedBytes: 0,
+          });
+        } else if (msg.method === "Browser.downloadProgress" || msg.method === "Page.downloadProgress") {
+          const p = msg.params || {};
+          if (!p.guid) return;
+          const prev = tracked.get(p.guid) || { guid: p.guid, url: null, suggestedFilename: null };
+          tracked.set(p.guid, {
+            ...prev,
+            state: p.state || prev.state || "inProgress",
+            totalBytes: Number.isFinite(p.totalBytes) ? p.totalBytes : (prev.totalBytes || 0),
+            receivedBytes: Number.isFinite(p.receivedBytes) ? p.receivedBytes : (prev.receivedBytes || 0),
+          });
+        }
+      } catch {}
+    };
+    cdp.ws.on("message", onWsMessage);
+  }
+
+  const detach = () => {
+    if (onWsMessage && cdp.ws) {
+      if (typeof cdp.ws.off === "function") cdp.ws.off("message", onWsMessage);
+      else if (typeof cdp.ws.removeListener === "function") cdp.ws.removeListener("message", onWsMessage);
+      onWsMessage = null;
+    }
+  };
+
   try {
-    const res = await cdp.send("Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-    }, sessionId);
-    const val = res?.result?.value;
-    if (val && typeof val === "object") {
-      clickedCount = Number(val.clickedCount) || 0;
-      labels = Array.isArray(val.labels) ? val.labels : [];
-    }
-  } catch {
-    return { clickedCount: 0, labels: [], waitedMs: 0 };
-  }
-  if (clickedCount <= 0 || !downloadDir) {
-    return { clickedCount, labels, waitedMs: 0 };
-  }
-  const start = Date.now();
-  const deadline = start + timeoutMs;
-  let sawAnyNew = false;
-  while (Date.now() < deadline) {
-    let entries = [];
-    try {
-      entries = await readdir(downloadDir);
-    } catch {}
-    const added = entries.filter((name) => !beforeFiles.has(name));
-    const pending = added.filter((name) => name.endsWith(".crdownload") || name.endsWith(".tmp") || name.endsWith(".part"));
-    const finalized = added.filter((name) => !name.endsWith(".crdownload") && !name.endsWith(".tmp") && !name.endsWith(".part"));
-    if (added.length > 0) sawAnyNew = true;
-    if (finalized.length >= clickedCount && pending.length === 0) {
-      return { clickedCount, labels, waitedMs: Date.now() - start };
-    }
-    if (sawAnyNew && finalized.length > 0 && pending.length === 0) {
+    let clickedCount = 0;
+    let labels = [];
+    const buttonDeadline = Date.now() + Math.max(0, Number(buttonWaitMs) || 0);
+    while (true) {
+      try {
+        const res = await cdp.send("Runtime.evaluate", {
+          expression,
+          returnByValue: true,
+        }, sessionId);
+        const val = res?.result?.value;
+        if (val && typeof val === "object") {
+          clickedCount = Number(val.clickedCount) || 0;
+          labels = Array.isArray(val.labels) ? val.labels : [];
+        }
+      } catch {
+        return { status: "failed", reason: "download_trigger_eval_failed", clickedCount: 0, labels: [], waitedMs: 0, events: [...tracked.values()] };
+      }
+      if (clickedCount > 0 || Date.now() >= buttonDeadline) break;
       await sleepFn(pollMs);
-      return { clickedCount, labels, waitedMs: Date.now() - start };
     }
-    await sleepFn(pollMs);
+    if (clickedCount <= 0) {
+      return { status: "no_buttons", reason: "download_button_not_found", clickedCount: 0, labels, waitedMs: 0, events: [...tracked.values()] };
+    }
+    if (!downloadDir) {
+      return { status: "triggered", reason: null, clickedCount, labels, waitedMs: 0, events: [...tracked.values()] };
+    }
+    const start = Date.now();
+    const deadline = start + timeoutMs;
+    let sawAnyNew = false;
+    while (Date.now() < deadline) {
+      let entries = [];
+      try {
+        entries = await readdir(downloadDir);
+      } catch {}
+      const added = entries.filter((name) => !beforeFiles.has(name));
+      const pending = added.filter((name) => name.endsWith(".crdownload") || name.endsWith(".tmp") || name.endsWith(".part"));
+      const finalized = added.filter((name) => !name.endsWith(".crdownload") && !name.endsWith(".tmp") && !name.endsWith(".part"));
+      if (added.length > 0) sawAnyNew = true;
+
+      const evList = [...tracked.values()];
+      if (evList.length > 0) {
+        const allTerminal = evList.every((e) => e.state === "completed" || e.state === "canceled");
+        const canceledCount = evList.filter((e) => e.state === "canceled").length;
+        const completedCount = evList.filter((e) => e.state === "completed").length;
+        if (allTerminal && canceledCount > 0 && completedCount === 0 && finalized.length === 0) {
+          return {
+            status: "canceled",
+            reason: "download_canceled_by_browser",
+            clickedCount,
+            labels,
+            waitedMs: Date.now() - start,
+            events: evList,
+          };
+        }
+        if (allTerminal && canceledCount > 0 && finalized.length > 0 && pending.length === 0) {
+          return {
+            status: "partial_canceled",
+            reason: "download_canceled_by_browser",
+            clickedCount,
+            labels,
+            waitedMs: Date.now() - start,
+            events: evList,
+          };
+        }
+      }
+
+      if (finalized.length >= clickedCount && pending.length === 0) {
+        return { status: "completed", reason: null, clickedCount, labels, waitedMs: Date.now() - start, events: evList };
+      }
+      if (sawAnyNew && finalized.length > 0 && pending.length === 0) {
+        await sleepFn(pollMs);
+        return { status: "completed", reason: null, clickedCount, labels, waitedMs: Date.now() - start, events: [...tracked.values()] };
+      }
+      await sleepFn(pollMs);
+    }
+    const finalEvents = [...tracked.values()];
+    if (finalEvents.some((e) => e.state === "canceled")) {
+      return {
+        status: "canceled",
+        reason: "download_canceled_by_browser",
+        clickedCount,
+        labels,
+        waitedMs: Date.now() - start,
+        events: finalEvents,
+      };
+    }
+    return {
+      status: "timeout",
+      reason: "download_timeout",
+      clickedCount,
+      labels,
+      waitedMs: Date.now() - start,
+      events: finalEvents,
+    };
+  } finally {
+    detach();
   }
-  return { clickedCount, labels, waitedMs: Date.now() - start };
 }
 
 

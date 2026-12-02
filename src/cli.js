@@ -182,6 +182,7 @@ Commands:
   wfa read        Read a conversation or poll a submitted turn
   wfa cdp ask     Ask a provider via native CDP (--provider chatgpt|gemini)
   wfa cdp read    Read a conversation or poll a submitted turn
+  wfa cdp download  Download attachments from an existing conversation URL or task
   wfa cdp login   Log in to a provider through native CDP
   wfa cdp status  Show native CDP / browser status
   wfa broker      Turn queue: start | stop | status | turns | wait
@@ -194,6 +195,7 @@ Common options (cdp ask):
   --prompt <text> | --prompt-file <path> | stdin
   --conversation-id <id>   Resume the same provider conversation
   --file <path|glob|dir>   Repeatable attachment (native CDP upload)
+  --download-dir <dir>     Capture provider-generated downloads with SHA-256
   --workspace <dir>        Staging root for code replies
   --no-stage               Keep full reply instead of slim receipt
   --mode background|visible|headless

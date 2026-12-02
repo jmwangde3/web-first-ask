@@ -69,6 +69,7 @@ const VALUE_FLAGS = new Set([
   "limit",
   "batch-size",
   "batch-pause-sec",
+  "match",
 ]);
 
 function parseArgs(argv) {
@@ -138,6 +139,9 @@ Commands:
                  [--provider <chatgpt|gemini>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir> [--overwrite] [--json]
+  wfa cdp download (--url <conversation-url> | --task-id <id>) --download-dir <dir>
+                 [--provider <chatgpt|gemini|claude>] [--match <substring>] [--timeout <s>]
+                 [--mode background|visible|headless] [--json]
   wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible|headless] [--json]
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
   wfa cdp reset-risk-halt [--json]
@@ -155,6 +159,7 @@ Options:
   --providers <list>         Comma-separated providers to run concurrently (default: chatgpt,gemini when --provider omitted)
   --artifact-dir <dir>       Output directory for multi-provider artifacts
   --download-dir <dir>       Directory to capture provider-generated downloads with SHA-256 verification
+  --match <substring>        Filter download buttons/cards by filename or label substring (for wfa cdp download)
   --cleanup / --no-cleanup   Auto-delete newly created one-shot conversations (default on for one-shot, off for named)
   --temp-chat                Use provider native Temporary Chat for one-shot turns (cannot combine with --conversation-id)
   --expected-model <name>    Expected model label; warns if UI reports a different model
@@ -2040,6 +2045,241 @@ async function handleCleanup(argv, deps = {}) {
   }
 }
 
+
+function inferProviderFromConversationUrl(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl || "")).hostname.toLowerCase();
+    if (host === "chatgpt.com" || host === "www.chatgpt.com" || host === "chat.openai.com") return "chatgpt";
+    if (host === "gemini.google.com") return "gemini";
+    if (host === "claude.ai" || host === "www.claude.ai") return "claude";
+  } catch {}
+  return null;
+}
+
+async function handleDownload(argv, deps) {
+  const { options } = parseArgs(argv);
+  const stdout = deps.stdout || process.stdout;
+  const stderr = deps.stderr || process.stderr;
+  if (options.help) {
+    printCdpHelp(stdout);
+    return { code: 0 };
+  }
+
+  const home = deps.home || getHomeDir();
+  const riskHalt = await readRiskHalt(home).catch((err) => ({
+    provider: "unknown",
+    reason: err?.code || "risk_halt_state_invalid",
+    corrupted: true,
+  }));
+  if (riskHalt) {
+    const halted = {
+      status: "halted",
+      abortedReason: "risk_control_halted",
+      riskControlDetected: true,
+      stopImmediately: true,
+      riskHalt,
+    };
+    stderr.write(`[wfa][STOP] Persistent risk-control halt is active (${riskHalt.provider}: ${riskHalt.reason}). Refusing to open browser for download.
+`);
+    if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}
+`);
+    return { code: 1, result: halted };
+  }
+
+  const hasTaskId = typeof options["task-id"] === "string" && options["task-id"].trim().length > 0;
+  const hasUrl = typeof options.url === "string" && options.url.trim().length > 0;
+  if (hasTaskId === hasUrl) {
+    throw new WfaError("INVALID_ARGUMENT", "Specify either --url <conversation-url> or --task-id <id>.");
+  }
+
+  const rawDir = options["download-dir"] || options["out-dir"];
+  if (typeof rawDir !== "string" || !rawDir.trim()) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --download-dir <dir> is required.");
+  }
+  const downloadDir = path.resolve(rawDir.trim());
+
+  let provider = options.provider ? String(options.provider).trim().toLowerCase() : null;
+  let targetUrl = hasUrl ? String(options.url).trim() : null;
+
+  if (hasTaskId) {
+    const readResultFn = deps.resultStore?.readResult || deps.readResult || defaultResultStore.readResult;
+    const rec = await readResultFn(home, String(options["task-id"]).trim());
+    if (!rec) {
+      throw new WfaError("TURN_NOT_FOUND", `No persisted record found for task ${options["task-id"]}`);
+    }
+    provider = provider || (rec.provider ? String(rec.provider).toLowerCase() : null);
+    targetUrl = rec.conversationUrl || null;
+  }
+
+  if (!provider && targetUrl) {
+    provider = inferProviderFromConversationUrl(targetUrl);
+  }
+  if (!provider || !DEFAULT_ADAPTERS[provider]) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --provider must be chatgpt, gemini, or claude (or inferable from --url).");
+  }
+  if (!targetUrl) {
+    throw new WfaError("INVALID_ARGUMENT", "Conversation URL is missing for download.");
+  }
+
+  if (provider === "gemini") {
+    const q = await readGeminiQuarantine(home).catch((err) => ({
+      provider: "gemini",
+      reason: err?.code || "gemini_quarantine_state_invalid",
+      corrupted: true,
+    }));
+    if (q) {
+      const halted = {
+        status: "halted",
+        abortedReason: "gemini_quarantined",
+        riskControlDetected: true,
+        stopImmediately: true,
+        geminiQuarantine: q,
+      };
+      stderr.write(`[wfa][STOP] Gemini quarantine is active (${q.reason}). Refusing to open Gemini tab for download.
+`);
+      if (options.json) stdout.write(`${JSON.stringify(halted, null, 2)}
+`);
+      return { code: 1, result: halted };
+    }
+  }
+
+  let timeoutMs = 15000;
+  if (options.timeout !== undefined) {
+    const sec = Number(options.timeout);
+    if (!Number.isFinite(sec) || sec <= 0) {
+      throw new WfaError("INVALID_ARGUMENT", "Option --timeout must be a positive number of seconds.");
+    }
+    timeoutMs = Math.round(sec * 1000);
+  }
+
+  const match = typeof options.match === "string" && options.match.trim() ? options.match.trim() : null;
+  const mode = options.mode ? String(options.mode).toLowerCase() : "background";
+  const adapter = (deps.adapters && deps.adapters[provider]) || DEFAULT_ADAPTERS[provider];
+  const recoverFn = deps.recoverBrowser || recoverBrowser;
+  const connectFn = deps.connectCdp || connectCdp;
+  const driver = deps.driver || defaultDriver;
+  const sleepFn = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+
+  const rec = await recoverFn({ home, mode, probes: deps.probes });
+  if (!rec?.chrome?.port) {
+    throw new WfaError("BROWSER_UNAVAILABLE", "Chrome is not available for attachment download.");
+  }
+
+  let cdp = null;
+  let tab = null;
+  try {
+    cdp = await connectFn(rec.chrome.port);
+    const cfgDl = typeof driver.configureDownloadBehavior === "function"
+      ? driver.configureDownloadBehavior
+      : defaultDriver.configureDownloadBehavior;
+    const snapDl = typeof driver.snapshotDownloadDir === "function"
+      ? driver.snapshotDownloadDir
+      : defaultDriver.snapshotDownloadDir;
+    const triggerDl = typeof driver.triggerAndWaitForDownloads === "function"
+      ? driver.triggerAndWaitForDownloads
+      : defaultDriver.triggerAndWaitForDownloads;
+    const collectDl = typeof driver.collectDownloads === "function"
+      ? driver.collectDownloads
+      : defaultDriver.collectDownloads;
+
+    await cfgDl(cdp, downloadDir);
+    const beforeFiles = await snapDl(downloadDir);
+    tab = await driver.openTab(cdp, targetUrl, { timeoutMs: Math.max(15000, timeoutMs) });
+
+    let hydration = null;
+    const skipHydrate = deps.hydrateWaitMs === 0;
+    if (!skipHydrate) {
+      const waitReadyFn = typeof driver.waitForDownloadPageReady === "function"
+        ? driver.waitForDownloadPageReady
+        : defaultDriver.waitForDownloadPageReady;
+      if (typeof waitReadyFn === "function") {
+        const hydrateTimeoutMs = typeof deps.hydrateWaitMs === "number" && deps.hydrateWaitMs > 0
+          ? deps.hydrateWaitMs
+          : Math.max(15000, timeoutMs);
+        hydration = await waitReadyFn(cdp, tab.sessionId, adapter, {
+          timeoutMs: hydrateTimeoutMs,
+          sleepFn,
+        });
+        if (hydration && hydration.ready === false) {
+          const notReadyOut = {
+            status: "page_not_ready",
+            reason: hydration.reason || "page_hydration_timeout",
+            provider,
+            url: targetUrl,
+            downloadDir,
+            ...(match ? { match } : {}),
+            downloads: [],
+            hydration,
+            downloadDiagnostics: null,
+          };
+          if (options.json) stdout.write(`${JSON.stringify(notReadyOut, null, 2)}
+`);
+          else stderr.write(`[download] page_not_ready (${notReadyOut.reason}): ${targetUrl}
+`);
+          return { code: 1, result: notReadyOut };
+        }
+      }
+    }
+
+    const triggerRes = await triggerDl(cdp, tab.sessionId, adapter, {
+      downloadDir,
+      beforeFiles,
+      timeoutMs,
+      buttonWaitMs: skipHydrate ? 0 : Math.min(2500, timeoutMs),
+      match,
+      sleepFn,
+    });
+    const downloads = (await collectDl({ downloadDir, beforeFiles })) || [];
+
+    let status = "completed";
+    let reason = triggerRes?.reason || null;
+    if (downloads.length === 0) {
+      status = triggerRes?.status === "canceled"
+        ? "canceled"
+        : (triggerRes?.status === "no_buttons" ? "no_buttons" : "timeout");
+      reason = reason || (status === "canceled" ? "download_canceled_by_browser" : (status === "no_buttons" ? "download_button_not_found" : "download_timeout"));
+    } else if (triggerRes?.status === "partial_canceled") {
+      status = "partial";
+    } else {
+      reason = null;
+    }
+
+    const out = {
+      status,
+      reason,
+      provider,
+      url: targetUrl,
+      downloadDir,
+      ...(match ? { match } : {}),
+      downloads,
+      ...(hydration ? { hydration } : {}),
+      downloadDiagnostics: triggerRes || null,
+    };
+    if (options.json) {
+      stdout.write(`${JSON.stringify(out, null, 2)}
+`);
+    } else if (downloads.length > 0) {
+      stdout.write(`[download] ${status}: ${downloads.length} file(s) saved to ${downloadDir}
+`);
+      for (const f of downloads) {
+        stdout.write(`  - ${f.name} (${f.bytes} bytes, sha256=${f.sha256.slice(0, 12)}...)
+`);
+      }
+    } else {
+      stderr.write(`[download] ${status} (${reason}): ${targetUrl}
+`);
+    }
+    return { code: downloads.length > 0 ? 0 : 1, result: out };
+  } finally {
+    if (cdp && tab?.targetId && typeof driver.closeTab === "function") {
+      try { await driver.closeTab(cdp, tab.targetId); } catch {}
+    }
+    if (cdp && typeof cdp.close === "function") {
+      try { cdp.close(); } catch {}
+    }
+  }
+}
+
 async function notifyBrokerRiskHalt(home, info, deps = {}) {
   try {
     const discoverFn = deps.discoverBroker || discoverBroker;
@@ -2172,8 +2412,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "extract", "cleanup", "log-issue", "reset-risk-halt", "reset-gemini-quarantine", "status", "login", "open"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|cleanup|log-issue|reset-risk-halt|reset-gemini-quarantine|status|login|open>\n`);
+  if (!subcmd || !["ask", "read", "extract", "download", "cleanup", "log-issue", "reset-risk-halt", "reset-gemini-quarantine", "status", "login", "open"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|extract|download|cleanup|log-issue|reset-risk-halt|reset-gemini-quarantine|status|login|open>\n`);
     return { code: 2 };
   }
 
@@ -2221,6 +2461,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
       outcome = await handleRead(argv.slice(1), deps);
     } else if (subcmd === "extract") {
       outcome = await handleExtract(argv.slice(1), deps);
+    } else if (subcmd === "download") {
+      outcome = await handleDownload(argv.slice(1), deps);
     } else if (subcmd === "cleanup") {
       outcome = await handleCleanup(argv.slice(1), deps);
     } else if (subcmd === "log-issue") {

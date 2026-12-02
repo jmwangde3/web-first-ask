@@ -939,15 +939,16 @@ export async function runCdpTurn({
       }
 
       let downloads = null;
+      let downloadDiagnostics = null;
       if (downloadDir && finalStatus === "completed") {
         const triggerDl = typeof driver.triggerAndWaitForDownloads === "function"
           ? driver.triggerAndWaitForDownloads
           : defaultDriver.triggerAndWaitForDownloads;
         if (cdp && sessionId && typeof triggerDl === "function") {
-          await triggerDl(cdp, sessionId, adapter, {
+          downloadDiagnostics = await triggerDl(cdp, sessionId, adapter, {
             downloadDir,
             beforeFiles: downloadBeforeFiles || new Set(),
-          }).catch(() => {});
+          }).catch(() => null);
         }
         const collectDl = typeof driver.collectDownloads === "function"
           ? driver.collectDownloads
@@ -1011,6 +1012,7 @@ export async function runCdpTurn({
         text: completion.text || "",
         reason: effectiveReason,
         downloads,
+        ...(downloadDiagnostics ? { downloadDiagnostics } : {}),
         createdByWfa,
         ...(createdCleanup ? { createdCleanup } : {}),
         evidence: {

@@ -673,8 +673,10 @@ export function buildDeleteConversationJs(targetUrl, {
 })()`;
 }
 
-export function buildDownloadTriggerJs() {
+export function buildDownloadTriggerJs({ match = null } = {}) {
+  const matchNeedle = typeof match === "string" && match.trim() ? match.trim().toLowerCase() : null;
   return `(() => {
+  const matchNeedle = ${JSON.stringify(matchNeedle)};
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -686,14 +688,35 @@ export function buildDownloadTriggerJs() {
     'button[aria-label="下载文件"]',
     'button[aria-label="Download file"]',
     'button[aria-label="Download"]',
+    'button[aria-label*="Download full size" i]',
+    'button[aria-label*="下载原图"]',
+    'button[aria-label*="Download image" i]',
+    'button[aria-label*="下载图片"]',
     'a[download]',
   ].join(", ");
-  const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled);
+  const matchesFilter = (el) => {
+    if (!matchNeedle) return true;
+    const own = [
+      typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "",
+      typeof el.getAttribute === "function" ? el.getAttribute("download") : "",
+      typeof el.getAttribute === "function" ? el.getAttribute("title") : "",
+      el.innerText || el.textContent || "",
+    ].join(" ").toLowerCase();
+    if (own.includes(matchNeedle)) return true;
+    if (typeof el.closest === "function") {
+      const container = el.closest('[class*="attachment"], [data-testid], article, [data-message-author-role]');
+      if (container && String(container.innerText || container.textContent || "").toLowerCase().includes(matchNeedle)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled && matchesFilter(el));
   const clicked = [];
   for (const el of candidates) {
     try {
       el.click();
-      clicked.push(String(el.getAttribute("aria-label") || el.getAttribute("download") || el.innerText || "").trim() || "download");
+      clicked.push(String((typeof el.getAttribute === "function" && (el.getAttribute("aria-label") || el.getAttribute("download"))) || el.innerText || "").trim() || "download");
     } catch (e) {}
   }
   return { clickedCount: clicked.length, labels: clicked };
