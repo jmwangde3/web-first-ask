@@ -184,17 +184,51 @@ export async function snapshotDownloadDir(downloadDir, {
 // wait (~3.4 s) and fail DOWNLOAD_CONTROL_NOT_FOUND for a page that
 // simply had not rendered yet. The ask path never hit this: the turn
 // itself takes ~27–35 s, so the page has long since hydrated by the
-// time the capture runs. So the download command waits first: poll
-// until the conversation has rendered (at least one user-turn marker
-// OR one visible download control), bounded by the caller's remaining
-// --timeout budget. A page that never renders fails diagnosably as
-// DOWNLOAD_HYDRATION_TIMEOUT with the last probe state, never as the
-// misleading DOWNLOAD_CONTROL_NOT_FOUND. The marker selector is the
-// adapter's downloadTurnMarkerSelector, falling back to
+// time the capture runs. So the download command waits first, bounded
+// by the caller's remaining --timeout budget. A page that never
+// renders fails diagnosably as DOWNLOAD_HYDRATION_TIMEOUT with the
+// last probe state, never as the misleading
+// DOWNLOAD_CONTROL_NOT_FOUND.
+//
+// Round 85 (F4) — the round-83 readiness rule was "markers > 0 OR
+// controls > 0", and markers render FIRST: round 84's
+// render-timing-2turn.txt shows 3 s — markers 4, controls 0,
+// body 276 — and 6 s — markers 4, controls 2, body 508. The wait saw
+// markers 4 at 459 ms, judged hydrated, and looked the controls up
+// immediately — controls 0. The warm-cache session succeeded only
+// because controls were already 6 when the poll ran at 1,520 ms.
+// So markers alone must NOT satisfy readiness. The corrected rule:
+//   - controls > 0 → ready immediately (the click hook needs
+//     controls; a warm cache lands here on the first probe);
+//   - markers > 0 AND markers + bodyLength unchanged across
+//     DOWNLOAD_HYDRATION_SETTLE_POLLS consecutive polls (2 s at the
+//     250 ms default) with controls still 0 → settled: the page
+//     rendered, there are no controls. The wait returns normally and
+//     the click lookup then fails honestly as
+//     DOWNLOAD_CONTROL_NOT_FOUND with the hydration evidence
+//     attached — NOT a hydration timeout, and without burning the
+//     whole budget.
+//   - otherwise keep polling; a page that never renders still fails
+//     as DOWNLOAD_HYDRATION_TIMEOUT.
+// Why 8 polls / 2 s: the observed markers→controls gap is ~3 s and
+// bodyLength was still growing across it (276 → 508), so a 2 s
+// stability window requires the page to stop changing for two-thirds
+// of the observed gap before we conclude "no controls". Residual
+// risk, accepted: a mid-render plateau longer than 2 s with controls
+// still pending would misreport DOWNLOAD_CONTROL_NOT_FOUND — the live
+// evidence shows continuous growth across the gap, so this is
+// unlikely. readyState is deliberately NOT part of the rule: the
+// warm-cache session had controls 6 while readyState was still
+// "interactive", so gating on "complete" would be wrong. A failed
+// evaluate resets the stable run (an unobserved poll must not count
+// toward settling) and counts as not-ready, as before. The return
+// shape is unchanged ({...last, waitedMs}) — no new field; the error
+// code distinguishes the cases (CONTROL_NOT_FOUND = rendered, no
+// controls; HYDRATION_TIMEOUT = never rendered). The marker selector
+// is the adapter's downloadTurnMarkerSelector, falling back to
 // userMessageSelector (Claude has no downloadTurnMarkerSelector
-// export); with neither, only controls count. A failed evaluate is
-// treated as not-ready, never as a failure — a transient probe error
-// must not fail the wait.
+// export); with neither, only controls count.
+export const DOWNLOAD_HYDRATION_SETTLE_POLLS = 8;
 export function buildDownloadHydrationProbeJs(adapter) {
   const markerSelector = adapter?.downloadTurnMarkerSelector
     || adapter?.userMessageSelector
@@ -229,6 +263,7 @@ export function buildDownloadHydrationProbeJs(adapter) {
 export async function waitForDownloadHydration(cdp, sessionId, adapter, {
   timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_DOWNLOAD_POLL_MS,
+  settlePolls = DOWNLOAD_HYDRATION_SETTLE_POLLS,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => Date.now(),
   signal,
@@ -239,12 +274,22 @@ export async function waitForDownloadHydration(cdp, sessionId, adapter, {
   const startTime = now();
   const expression = buildDownloadHydrationProbeJs(adapter);
   let last = { markers: 0, controls: 0, bodyLength: 0, readyState: "" };
+  // Round 85: settle tracking for the "rendered, no controls" branch.
+  // prev* hold the previous successful probe; stablePolls counts
+  // consecutive polls where markers + bodyLength did not change.
+  let prevMarkers = null;
+  let prevBodyLength = null;
+  let stablePolls = 0;
   for (;;) {
     if (signal?.aborted) {
       const err = new Error("Operation cancelled");
       err.code = "CANCELLED";
       throw err;
     }
+    // probed is false when the evaluate failed or returned nothing
+    // usable: the stale `last` must not count toward readiness or
+    // settling on that iteration (round 85).
+    let probed = false;
     try {
       const res = await cdp.send("Runtime.evaluate", {
         expression,
@@ -258,13 +303,37 @@ export async function waitForDownloadHydration(cdp, sessionId, adapter, {
           bodyLength: Number.isSafeInteger(val.bodyLength) ? val.bodyLength : 0,
           readyState: typeof val.readyState === "string" ? val.readyState : "",
         };
+        probed = true;
       }
     } catch {
       // A transient probe failure is not-ready, never a failure — the
-      // page may simply not have a main world yet. Keep polling.
+      // page may simply not have a main world yet. Keep polling. It
+      // also breaks the stable run: an unobserved poll must not count
+      // toward settling (round 85).
+      stablePolls = 0;
     }
-    if (last.markers > 0 || last.controls > 0) {
-      return { ...last, waitedMs: now() - startTime };
+    if (probed) {
+      // Round 85: controls are the readiness signal — markers alone
+      // render ~3 s before the controls on a cold cache (round 84) and
+      // must not satisfy the wait.
+      if (last.controls > 0) {
+        return { ...last, waitedMs: now() - startTime };
+      }
+      // Settled with no controls: markers present and markers +
+      // bodyLength unchanged across settlePolls consecutive polls. The
+      // page rendered; there is nothing to download. Return normally so
+      // the click lookup fails honestly as DOWNLOAD_CONTROL_NOT_FOUND
+      // with this probe state as evidence — never a hydration timeout.
+      if (last.markers > 0 && last.markers === prevMarkers && last.bodyLength === prevBodyLength) {
+        stablePolls += 1;
+        if (stablePolls >= settlePolls) {
+          return { ...last, waitedMs: now() - startTime };
+        }
+      } else {
+        stablePolls = 0;
+        prevMarkers = last.markers;
+        prevBodyLength = last.bodyLength;
+      }
     }
     if (now() - startTime >= timeoutMs) {
       throw new WfaError("DOWNLOAD_HYDRATION_TIMEOUT",

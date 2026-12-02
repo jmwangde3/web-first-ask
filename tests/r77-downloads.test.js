@@ -993,14 +993,14 @@ test("R77/item 4 CLI: cdp download without --url is INVALID_ARGUMENT; help lists
 const R83_NOT_READY = { markers: 0, controls: 0, bodyLength: 56, readyState: "interactive" };
 const R83_READY = { markers: 4, controls: 2, bodyLength: 482, readyState: "complete" };
 
-function makeProbeCdp(script, { throwFirst = false } = {}) {
+function makeProbeCdp(script, { throwFirst = false, throwAt = [] } = {}) {
   let calls = 0;
   return {
     get calls() { return calls; },
     send: async (method) => {
       if (method !== "Runtime.evaluate") return {};
       calls += 1;
-      if (throwFirst && calls === 1) throw new Error("no main world yet");
+      if ((throwFirst && calls === 1) || throwAt.includes(calls)) throw new Error("no main world yet");
       const value = script[Math.min(calls - 1, script.length - 1)];
       return { result: { value } };
     },
@@ -1162,4 +1162,144 @@ test("R83/item 1 runCdpDownload: a hydrated page with no files still reports the
   // round-82 failure (a page that never rendered at all).
   assert.equal(result.evidence.hydration.markers, 2);
   assert.equal(result.evidence.hydration.controls, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Round 85 (F4) — the round-83 predicate was "markers > 0 OR controls
+// > 0", but markers render FIRST: round 84's render-timing-2turn.txt
+// shows 3 s — markers 4, controls 0, body 276 — and 6 s — markers 4,
+// controls 2, body 508. The wait saw markers 4 at 459 ms, judged
+// hydrated, and looked the controls up immediately — controls 0. The
+// warm-cache session succeeded only because controls were already 6
+// at 1,520 ms. The corrected rule: controls > 0 is ready; markers > 0
+// with markers + bodyLength unchanged across 8 consecutive polls
+// (2 s) and controls still 0 is settled — the page rendered, there
+// are no controls, so the wait returns and the click lookup fails
+// honestly as DOWNLOAD_CONTROL_NOT_FOUND, never a hydration timeout.
+// The probe states below replay the round-84 live numbers.
+// ---------------------------------------------------------------------------
+
+// Round-84 cold cache, replayed: unrendered, then markers first with
+// a still-growing body, then the controls at ~6 s.
+const R85_DELAYED_CONTROLS = [
+  { markers: 0, controls: 0, bodyLength: 56, readyState: "interactive" },
+  { markers: 4, controls: 0, bodyLength: 276, readyState: "interactive" },
+  { markers: 4, controls: 0, bodyLength: 380, readyState: "interactive" },
+  { markers: 4, controls: 0, bodyLength: 508, readyState: "complete" },
+  { markers: 4, controls: 2, bodyLength: 508, readyState: "complete" },
+];
+// Round-84 warm cache (dl-conv.json), replayed verbatim — including
+// readyState "interactive", which must NOT gate readiness.
+const R85_WARM_CACHE = { markers: 8, controls: 6, bodyLength: 1607, readyState: "interactive" };
+// A conversation that rendered but genuinely has no downloadable
+// files: markers present, body settled, controls 0.
+const R85_NO_CONTROLS = { markers: 4, controls: 0, bodyLength: 508, readyState: "complete" };
+
+test("R85/item 1 waitForDownloadHydration: delayed controls — markers early, controls late (round-84 cold cache)", async () => {
+  const cdp = makeProbeCdp(R85_DELAYED_CONTROLS);
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  // The round-83 predicate returned at the second probe (markers 4)
+  // with controls 0 — the wait must NOT settle on markers alone.
+  assert.equal(state.markers, 4);
+  assert.equal(state.controls, 2, "the wait holds until the controls render");
+  assert.equal(state.bodyLength, 508);
+  assert.equal(state.waitedMs, 1000, "four sleeps: the body kept growing, so no settle fired");
+  assert.equal(cdp.calls, 5);
+});
+
+test("R85/item 1 waitForDownloadHydration: genuinely no controls — markers + body stable settles, does NOT time out", async () => {
+  const cdp = makeProbeCdp([R85_NO_CONTROLS]);
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  // Returns (never throws): 1 baseline probe + 8 stable polls.
+  assert.equal(state.markers, 4);
+  assert.equal(state.controls, 0);
+  assert.equal(state.bodyLength, 508);
+  assert.equal(state.waitedMs, 2000, "settles in 2 s, far inside the 60 s budget");
+  assert.equal(cdp.calls, 9);
+});
+
+test("R85/item 1 waitForDownloadHydration: warm cache — controls already present returns on the first probe", async () => {
+  const cdp = makeProbeCdp([R85_WARM_CACHE]);
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  assert.equal(state.markers, 8);
+  assert.equal(state.controls, 6);
+  assert.equal(state.waitedMs, 0);
+  assert.equal(cdp.calls, 1);
+});
+
+test("R85/item 1 waitForDownloadHydration: a failed evaluate resets the stable run", async () => {
+  const cdp = makeProbeCdp([R85_NO_CONTROLS], { throwAt: [3] });
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  // Calls 1–2 build one stable poll; call 3 throws and resets it, so
+  // the settle needs 8 stable polls AFTER the throw: 11 calls, 10
+  // sleeps. Without the reset it would settle at call 10 (2,250 ms).
+  assert.equal(state.controls, 0);
+  assert.equal(state.waitedMs, 2500);
+  assert.equal(cdp.calls, 11);
+});
+
+test("R85/item 1 runCdpDownload: delayed controls wait, then capture (round-84 cold cache)", async () => {
+  const h = downloadHarness({ probeValues: R85_DELAYED_CONTROLS });
+  const result = await runCdpDownload({
+    url: "https://chatgpt.com/c/abc",
+    home: "/tmp/wfa-r77-home",
+    deps: h.deps,
+  });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.downloads, R77_DOWNLOADS);
+  assert.equal(result.evidence.hydration.markers, 4);
+  assert.equal(result.evidence.hydration.controls, 2);
+  // The round-83 predicate returned after 2 probes (markers 4); the
+  // corrected one waits for the controls: 5 probes.
+  assert.equal(h.evaluateCalls, 5);
+});
+
+test("R85/item 1 runCdpDownload: settled with no controls is DOWNLOAD_CONTROL_NOT_FOUND, not a hydration timeout", async () => {
+  const h = downloadHarness({
+    probeValues: [R85_NO_CONTROLS],
+    downloadAllStub: async () => {
+      throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND", "No download control found for chatgpt: download_control_not_found");
+    },
+  });
+  const result = await runCdpDownload({
+    url: "https://chatgpt.com/c/abc",
+    home: "/tmp/wfa-r77-home",
+    deps: h.deps,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "download_control_not_found");
+  assert.equal(result.downloadError.code, "DOWNLOAD_CONTROL_NOT_FOUND");
+  assert.doesNotMatch(result.downloadError.message, /HYDRATION_TIMEOUT/);
+  // The hydration evidence is what distinguishes this from the
+  // round-82/84 failures: the page rendered (markers 4, settled) and
+  // there simply are no controls.
+  assert.equal(result.evidence.hydration.markers, 4);
+  assert.equal(result.evidence.hydration.controls, 0);
+  assert.deepEqual(result.downloads, []);
+  // 1 baseline probe + 8 stable polls before the click lookup ran.
+  assert.equal(h.evaluateCalls, 9);
 });
