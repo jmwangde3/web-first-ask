@@ -7,15 +7,10 @@ import { retryFanoutProvider, runCdpFanout } from "../src/engines/cdp-engine.js"
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
 
 // ---------------------------------------------------------------------------
-// R36/item 1 (F8): the single-provider path auto-submits a bundled
-// fallback turn on REPO_UNREADABLE; the fan-out path never did — a
-// REPO_UNREADABLE fan-out answer was returned as-is. The engine now runs
-// the same fallback per provider (run + retry), and the CLI wires the
-// broker-backed runner into both fan-out handlers. A fallback failure
-// never loses the parent answer, and a thrown turn is never re-checked.
-// No live browser is involved: runTurn and the fallback runner are
-// mocked; the CLI wiring test drives runCdpCommand with a mocked
-// runCdpFanout that captures the runner.
+// Historical R36 injected-runner result mapping and F2 retry veto coverage.
+// The production F8 handler is now advisory only (see cdp-cleanup-f7-f8.test.js).
+// These synthetic runners exercise historical fallback result/record shapes;
+// they do not authorize automatic fallback in the native CLI.
 // ---------------------------------------------------------------------------
 
 async function withHome(fn) {
@@ -247,5 +242,27 @@ test("R36/item 1 F8 CLI wiring: handleFanout passes a broker-backed runner to ru
       settleMs: 1000, stallTimeoutMs: 2000, hardTimeoutMs: 3000,
     });
     assert.equal(innerCalls, 1, "the captured runner delegates to maybeRepoFallback");
+  });
+});
+
+test("F2 F8 failed fallback cannot make the already submitted parent brief retryable", async () => {
+  await withHome(async (home) => {
+    const fanout = await runCdpFanout({ providers: ["chatgpt"], prompt: "fixture", home,
+      runTurn: async () => PARENT_TURN,
+      maybeRepoFallback: async () => ({ ...fallbackOutcome(), fallbackTurn: {
+        id: "turn-fb", state: "failed", reason: "login_required", sendCommittedAt: null,
+      } }),
+    });
+    const file = path.join(fanout.runDir, "fanout.json");
+    const before = await readFile(file);
+    const entry = JSON.parse(before).results[0];
+    assert.equal(entry.sendCommittedAt, null, "child timestamp must not be replaced by parent's");
+    let calls = 0;
+    await assert.rejects(retryFanoutProvider({ runDir: fanout.runDir, provider: "chatgpt", prompt: "fixture", home,
+      runTurn: async () => { calls++; return { status: "completed", text: "unexpected" }; },
+    }), { code: "FANOUT_RETRY_REFUSED" });
+    assert.equal(calls, 0);
+    assert.deepEqual(await readFile(file), before);
+    assert.equal(entry.repoFallback.parentSendCommittedAt, PARENT_TURN.sendCommittedAt);
   });
 });

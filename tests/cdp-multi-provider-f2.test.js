@@ -676,3 +676,65 @@ test("managed runner (round 15): task without geminiMode defaults to Task; expli
     assert.equal(second.task.geminiMode, "chat");
   });
 });
+
+// F2: a legacy pre-submit reason cannot override stronger submission evidence.
+test("F2 retry gate vetoes contrary submission diagnoses and fallback history", () => {
+  const base = { status: "failed", reason: "login_required", sendCommittedAt: null };
+  for (const evidence of [
+    { safeToResend: false },
+    { submissionState: "uncertain" },
+    { submissionState: "committed", safeToResend: true },
+    { submissionState: "unknown_future_state" },
+    { repoFallback: { action: "retry-with-bundle" } },
+    { providerStop: { reason: "provider_rate_limited" } },
+    { providerRestriction: { reason: "human_verification_required" } },
+  ]) assert.equal(isRetryableFanoutFailure({ ...base, ...evidence }), false, JSON.stringify(evidence));
+  assert.equal(isRetryableFanoutFailure(base), true);
+  assert.equal(isRetryableFanoutFailure({ ...base, safeToResend: true, submissionState: "not_submitted" }), true);
+  assert.equal(isRetryableFanoutFailure({ ...base, reason: "timed_out", safeToResend: true }), false);
+});
+
+test("F2 persisted thrown submission diagnosis refuses retry without touching sibling artifacts", async () => {
+  await withHome(async (home) => {
+    const initial = await runCdpFanout({ providers: ["chatgpt", "claude"], prompt: "fixture", home,
+      runTurn: async ({ provider }) => {
+        if (provider === "chatgpt") throw Object.assign(new Error("fixture uncertain"), {
+          code: "LOGIN_REQUIRED", safeToResend: false, submissionState: "uncertain",
+        });
+        return { status: "completed", text: "sibling", sendCommittedAt: 1000 };
+      },
+    });
+    const recordPath = path.join(initial.runDir, "fanout.json");
+    const siblingPath = path.join(initial.runDir, "claude", "response.md");
+    const before = await readFile(recordPath);
+    const sibling = await readFile(siblingPath);
+    const mtime = (await stat(siblingPath)).mtimeMs;
+    const entry = JSON.parse(before).results[0];
+    assert.equal(entry.safeToResend, false);
+    assert.equal(entry.submissionState, "uncertain");
+    let calls = 0;
+    await assert.rejects(retryFanoutProvider({ runDir: initial.runDir, provider: "chatgpt", prompt: "fixture", home,
+      runTurn: async () => { calls++; return { status: "completed", text: "unexpected" }; },
+    }), { code: "FANOUT_RETRY_REFUSED" });
+    assert.equal(calls, 0);
+    assert.deepEqual(await readFile(recordPath), before);
+    assert.deepEqual(await readFile(siblingPath), sibling);
+    assert.equal((await stat(siblingPath)).mtimeMs, mtime);
+  });
+});
+
+test("F2 CLI prints retry hints only for the actual retry gate", async () => {
+  await withHome(async (home) => {
+    const stdout = createMockStream();
+    const deps = { home, stdout, stderr: createMockStream(), requestId: "f2-hints",
+      ...mockBrokerDeps({
+        chatgpt: { state: "failed", reason: "timed_out", sendCommittedAt: null },
+        claude: { state: "failed", reason: "login_required", sendCommittedAt: null },
+      }),
+    };
+    const result = await runCdpCommand(["ask", "--providers", "chatgpt,claude", "--prompt", "fixture", "--no-stage", "--no-cleanup"], deps);
+    assert.equal(result.code, 1);
+    assert.doesNotMatch(stdout.output, /retry chatgpt with:/);
+    assert.match(stdout.output, /retry claude with:/);
+  });
+});

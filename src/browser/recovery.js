@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { getHomeDir } from "../paths.js";
 import { getBrowserPaths, getWfaVersion } from "./paths.js";
 import { archiveLock, readLock, writeLockAtomic } from "./lock.js";
-import { cdpProbe, launchChrome, readDevToolsActivePort } from "./launch.js";
+import { cdpProbe, endpointMatches, launchChrome, readDevToolsActivePort } from "./launch.js";
 import {
   findProfileOwner, getListeningPid, isPidAlive, matchCommandLineUserDataDir,
   normalizeFsPath, probeProfileLock, queryProcess, terminateProcessAndWait,
@@ -22,6 +22,7 @@ function newEvidence(lockResult, hasUncollectedWork) {
     profileLock: null,
     profileOwnerPid: null,
     activePort: null,
+    activeWsPath: null,
     listeningPid: null,
     cdp: null,
     hasUncollectedWork: typeof hasUncollectedWork === "boolean" ? hasUncollectedWork : true,
@@ -81,6 +82,7 @@ export async function decideBrowserRecovery(input = {}) {
     if (found.failure) return found;
     const active = found.value;
     evidence.activePort = active?.port ?? null;
+    evidence.activeWsPath = active?.wsPath ?? null;
     if (!active) {
       evidence.cdp = { ok: false, error: "ACTIVE_PORT_MISSING" };
       return { connected: false };
@@ -88,6 +90,11 @@ export async function decideBrowserRecovery(input = {}) {
     const checked = await call("cdpProbe", active.port, { timeoutMs: 1500, attempts: 3 });
     if (checked.failure) return checked;
     evidence.cdp = checked.value;
+    if (evidence.cdp?.ok === true && !endpointMatches(active, evidence.cdp)) {
+      // A conflicting endpoint is not an unreachable endpoint: never turn
+      // this into a kill/relaunch decision, even with no uncollected work.
+      return { failure: result("RECOVERY_REQUIRED", "cdp_endpoint_mismatch", evidence, lock) };
+    }
     return { connected: evidence.cdp?.ok === true };
   };
 
@@ -154,7 +161,7 @@ export async function decideBrowserRecovery(input = {}) {
           const listening = await call("getListeningPid", evidence.activePort);
           if (listening.failure) return listening.failure;
           evidence.listeningPid = listening.value;
-          if (evidence.listeningPid != null && evidence.listeningPid !== owner.pid) {
+          if (evidence.listeningPid !== owner.pid) {
             return result("RECOVERY_REQUIRED", "port_owner_mismatch", evidence, lock);
           }
           return result("ADOPT", "launch_phase_verified", evidence, lock);
@@ -199,7 +206,7 @@ export async function decideBrowserRecovery(input = {}) {
   const listening = await call("getListeningPid", evidence.activePort);
   if (listening.failure) return listening.failure;
   evidence.listeningPid = listening.value;
-  if (evidence.listeningPid != null && evidence.listeningPid !== lock.chromePid) {
+  if (evidence.listeningPid !== lock.chromePid) {
     return result("RECOVERY_REQUIRED", "port_owner_mismatch", evidence, lock);
   }
   return result("ADOPT", "verified", evidence, lock);
@@ -266,6 +273,9 @@ export async function recoverBrowser(options = {}) {
     if (decision.action === "ADOPT") {
       const active = await tools.readDevToolsActivePort(paths.profileDir, { timeoutMs: 3000 });
       if (!active) return required("adopt_missing_active_port");
+      if (active.port !== evidence.activePort || active.wsPath !== evidence.activeWsPath) {
+        return required("adopt_endpoint_changed");
+      }
       let owner = null;
       if (evidence.phase === "launching" || current.status === "missing") {
         owner = await tools.findProfileOwner(paths.profileDir);
@@ -281,11 +291,16 @@ export async function recoverBrowser(options = {}) {
             matchCommandLineUserDataDir(currentProcess.commandLine, paths.profileDir) !== "match") {
           return required("adopt_owner_changed");
         }
-        const checked = await tools.cdpProbe(active.port, { timeoutMs: 1500, attempts: 2 });
-        if (!checked?.ok) return required("adopt_cdp_unverified");
-        const listeningPid = await tools.getListeningPid(active.port);
-        if (listeningPid !== owner.pid) return required("port_owner_mismatch");
+      } else {
+        const currentProcess = await tools.queryProcess(current.lock.chromePid);
+        if (!currentProcess || !identity(currentProcess, current.lock, paths.profileDir).valid) {
+          return required("adopt_owner_changed");
+        }
       }
+      const checked = await tools.cdpProbe(active.port, { timeoutMs: 1500, attempts: 2 });
+      if (!endpointMatches(active, checked)) return required("adopt_cdp_unverified");
+      const listeningPid = await tools.getListeningPid(active.port);
+      if (listeningPid !== (owner?.pid ?? current.lock.chromePid)) return required("port_owner_mismatch");
       const baseLock = current.status === "missing" ? {
         schema: 1,
         phase: "launching",

@@ -136,6 +136,9 @@ export async function appendDebugEntry(entry, { home = getHomeDir(), disabled = 
   if (disabled || isDebugLogDisabled({ env })) return false;
   const file = debugLogPath(home);
   try {
+    // A single oversized entry cannot be made to fit by evicting older
+    // entries. Reject it before taking the lock or replacing the log.
+    if (Buffer.byteLength(serializeEntries([entry]), "utf8") > DEBUG_LOG_MAX_BYTES) return false;
     await retryTransientFs(() => mkdir(path.dirname(file), { recursive: true }));
     const store = new Store(home);
     // Keep debug-log rotation independent of the task ledger lock while

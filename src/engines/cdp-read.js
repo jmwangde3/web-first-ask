@@ -10,6 +10,7 @@ import * as defaultResultStore from "../broker/result-store.js";
 import * as defaultTurnStore from "../broker/turn-store.js";
 import * as defaultJournal from "../broker/journal.js";
 import { readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
+import { directPageRestriction, reportDirectProviderRestriction } from "../broker/direct-provider-stop.js";
 import { readProviderStop } from "../broker/provider-stop-store.js";
 import {
   diagnoseBrokerUnreachable,
@@ -221,16 +222,25 @@ function mapPageState(page, turn, taskId, metadata) {
       stopVisible: Boolean(page?.stopVisible),
       title: page?.title ?? "",
       pageError: page?.pageError ?? null,
+      ...(page?.providerRestriction ? { providerRestriction: page.providerRestriction } : {}),
+      ...(page?.completionBlocked === true ? { completionBlocked: true, extensionConsent: Boolean(page.extensionConsent), waitingForInput: Boolean(page.waitingForInput) } : {}),
     },
   };
 
-  if (page?.hasChallenge || page?.loggedOut || page?.pageError) {
+  if (page?.providerRestriction || page?.hasChallenge || page?.loggedOut || page?.pageError || page?.completionBlocked === true) {
     return {
       ...base,
       status: "needs_user",
       state: "needs_user",
-      reason: page?.pageError?.reason || (page?.loggedOut ? "login_required" : "human_verification_required"),
+      reason: page?.providerRestriction?.reason || page?.pageError?.reason ||
+        (page?.hasChallenge ? "human_verification_required" : page?.loggedOut ? "login_required" :
+          page?.completionBlocked ? (page?.extensionConsent ? "extension_consent_required" : "provider_waiting_for_input") :
+            "provider_restriction_detected"),
     };
+  }
+
+  if (page?.readOk === false) {
+    return { ...base, status: "unconfirmed", state: "unconfirmed", reason: "page_read_failed" };
   }
 
   if (nonEmptyText && page?.answerActionsVisible === true) {
@@ -313,42 +323,77 @@ function isProviderLandingUrl(value, provider) {
   return parsed.pathname.replace(/\/+$/, "") === "";
 }
 
+// A repeated completed sample must refer to the same turn structure as
+// well as the same text. An identical short answer can occur in two turns.
+function completionIdentity(result) {
+  return JSON.stringify([result.text, result.evidence?.userTurns, result.evidence?.answerTurns]);
+}
+
 async function verifyUrlMatchedTab({
-  cdp, conversationUrl, provider, adapter,
-  listTargetsFn, openTabFn, readStateFn, sleepFn, nowFn, timeoutMs,
+  cdp, conversationUrl, provider, adapter, cachedResult,
+  listTargetsFn, openTabFn, readStateFn, sleepFn, nowFn, timeoutMs, signal, assertProviderReadAllowed, reportPageRestriction,
 }) {
-  // "alive": the fresh tab rendered answer text for this conversation.
-  // "gone": the fresh tab landed on the provider root — the R31 defect B
-  // shape for a deleted session (opening the URL lands on "/").
-  // "unknown": neither signal fired inside the budget (slow load, an
-  // empty conversation, a provider that keeps the URL but shows an
-  // inline not-found state) — the caller falls back to the old behaviour
-  // and attaches to the matched tab. The check must never fail the read:
-  // any error opening, reading, or closing the throwaway tab is "unknown".
+  // A fresh tab must corroborate the cached completion, not merely render
+  // some nonempty text. Unknown or conflicting evidence cannot confirm it.
   let verifyTab = null;
+  let preserveTab = false;
+  const checkCancelled = () => {
+    if (signal?.aborted) throw coded("CANCELLED", "Read operation cancelled");
+  };
+  const checkAllowed = async () => {
+    checkCancelled();
+    try { await assertProviderReadAllowed(); }
+    catch (error) { preserveTab = true; throw error; }
+    checkCancelled();
+  };
   try {
+    await checkAllowed();
     verifyTab = await openTabFn(cdp, conversationUrl, { timeoutMs });
+    checkCancelled();
     const verifyTargetId = verifyTab?.targetId;
     const verifySessionId = verifyTab?.sessionId;
-    if (!verifyTargetId || !verifySessionId) return "unknown";
+    if (!verifyTargetId || !verifySessionId) return { verdict: "unknown" };
+    const expectedUrl = normalizeConversationUrl(conversationUrl, provider);
+    const expectedIdentity = completionIdentity(cachedResult);
     const deadline = nowFn() + STALE_TAB_VERIFY_TIMEOUT_MS;
     while (true) {
+      await checkAllowed();
+      let current = null;
       try {
         const targets = await listTargetsFn(cdp);
-        const current = targets.find((target) => target.targetId === verifyTargetId);
-        if (current && isProviderLandingUrl(current.url, provider)) return "gone";
+        current = targets.find((target) => target.targetId === verifyTargetId);
       } catch {}
-      try {
-        const page = await readStateFn(cdp, verifySessionId, adapter);
-        if (typeof page?.answerText === "string" && page.answerText.trim().length > 0) return "alive";
-      } catch {}
-      if (nowFn() >= deadline) return "unknown";
+      checkCancelled();
+      let page = null;
+      try { page = await readStateFn(cdp, verifySessionId, adapter); } catch {}
+      const result = mapPageState(page, null, cachedResult.taskId, {
+        provider, conversationUrl, targetId: verifyTargetId,
+        requiresCompletionActions: adapter.requiresCompletionActions === true,
+      });
+      if (result.status === "needs_user") {
+        // Do not hide a restriction or intervention page by closing it.
+        preserveTab = true;
+        const stop = await reportPageRestriction(page);
+        if (stop) result.evidence.providerStop = stop;
+        checkCancelled();
+        return { verdict: "needs_user", result };
+      }
+      await checkAllowed();
+      if (current && isProviderLandingUrl(current.url, provider)) return { verdict: "gone" };
+      // The page's own URL, when provided, must agree with the target URL.
+      const pageMatches = !page?.url || normalizeConversationUrl(page.url, provider) === expectedUrl;
+      if (expectedUrl && current && normalizeConversationUrl(current.url, provider) === expectedUrl &&
+          pageMatches && result.status === "completed" && completionIdentity(result) === expectedIdentity) {
+        return { verdict: "confirmed" };
+      }
+      if (nowFn() >= deadline) return { verdict: "unknown" };
       await sleepFn(Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - nowFn())));
     }
-  } catch {
-    return "unknown";
+  } catch (error) {
+    if (preserveTab || signal?.aborted || error?.code === "CANCELLED") throw error;
+    return { verdict: "unknown" };
   } finally {
-    if (verifyTab?.targetId) {
+    if (!preserveTab && !signal?.aborted && verifyTab?.targetId) {
       try {
         await cdp.send("Target.closeTarget", { targetId: verifyTab.targetId });
       } catch {}
@@ -405,6 +450,11 @@ export async function readConversation({
   const readStateFn = driver.readTurnState || defaultDriver.readTurnState;
   const sleepFn = deps.sleep || defaultSleep;
   const nowFn = deps.now || (() => Date.now());
+  const reportPageRestriction = async (page) => {
+    const restriction = directPageRestriction(page);
+    return restriction ? reportDirectProviderRestriction({ home: effectiveHome,
+      provider: resolvedProvider, restriction, source: "read" }) : null;
+  };
 
   let resultRecord = null;
   let persistedTurnRecord = null;
@@ -665,7 +715,7 @@ export async function readConversation({
   // task-bound read may attach to it and to nothing else — when it is
   // gone the read fails closed instead of opening a new tab by URL.
   // URL reads leave this null and keep the open-by-URL path.
-  const boundTargetId = targetId;
+  let boundTargetId = targetId;
   let openedOnce = false;
   // R45/item 11: true when the attached tab was found by URL matching
   // (not by targetId, and never for a task-bound read) — only such a
@@ -677,15 +727,59 @@ export async function readConversation({
   // is polled for answer text; null when no tab was (re)attached in this read.
   let reopenSettleDeadline = null;
   let reopenSettled = false;
-  // D4: text of a completed candidate awaiting a confirming second sample,
+  // D4: identity of a completed candidate awaiting a confirming second sample,
   // and the bound for that confirmation.
-  let completedCandidateText = null;
+  let completedCandidateIdentity = null;
   let completedCandidateDeadline = null;
   let lastPageState = null;
   let lastResult = null;
   let lastProgressAt = startTime;
   let lastProgressSignature = "";
   let lastTurnState = turn || persistedTurnRecord || resultRecord;
+
+  async function assertProviderReadAllowed() {
+    let providerStop;
+    try {
+      providerStop = await readProviderStop(effectiveHome);
+    } catch (error) {
+      throw coded("PROVIDER_STOP_STATE_UNREADABLE", `Provider-page read is blocked because the global stop state is unreadable: ${error?.code || error?.message || "unknown error"}`);
+    }
+    let brokerRecordForStop;
+    try {
+      brokerRecordForStop = await readBrokerRecord(effectiveHome);
+    } catch (error) {
+      throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because the broker record cannot be read: ${error?.code || error?.message || "unknown error"}`);
+    }
+    if (!providerStop && brokerRecordForStop && isPidRunning(brokerRecordForStop.pid)) {
+      let brokerStatus;
+      try { brokerStatus = await getBrokerStatus(brokerRecordForStop); }
+      catch (error) {
+        throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because live broker status cannot be verified: ${error?.code || error?.message || "unknown error"}`);
+      }
+      if (brokerStatus?.status !== 200 || !brokerStatus.json || typeof brokerStatus.json !== "object") {
+        throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because live broker status is invalid (${brokerStatus?.status ?? "no status"}).`);
+      }
+      providerStop ||= brokerStatus.json.providerStop || brokerStatus.json.providerStopPending || null;
+      if (!providerStop && brokerStatus.json.geminiQuarantine?.globalStopPending === true) {
+        const quarantine = brokerStatus.json.geminiQuarantine;
+        providerStop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
+      }
+    }
+    if (!providerStop) {
+      try {
+        const quarantine = await readGeminiQuarantine(effectiveHome);
+        if (quarantine?.globalStopPending === true) {
+          providerStop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
+        }
+      } catch {
+        // Gemini-specific unreadable quarantine is enforced by the
+        // provider guard above; it does not imply a global stop.
+      }
+    }
+    if (providerStop) {
+      throw coded("PROVIDER_RESTRICTION_HALT", `Provider-page read is blocked: ${providerStop.provider || "unknown"} reported ${providerStop.reason || "a restriction"} at ${providerStop.detectedAt || "an unknown time"}. Inspect manually and acknowledge only after review.`);
+    }
+  }
 
   try {
     while (true) {
@@ -708,7 +802,7 @@ export async function readConversation({
           // to retain (contrast R36 N2, which retains work tabs a turn
           // created for the user). Best-effort: a failing close never
           // fails the read. Tabs this read attached to are never closed.
-          if (openedOnce && cdp) {
+          if (openedOnce && cdp && selectedTargetId !== latestRecord.targetId && selectedTargetId !== boundTargetId) {
             try {
               await cdp.send("Target.closeTarget", { targetId: selectedTargetId });
             } catch {}
@@ -744,6 +838,35 @@ export async function readConversation({
         }
       }
 
+      // A queued/running task may acquire its target after the first lookup.
+      // Once a target is known, never substitute a same-URL tab or confirm
+      // a completion candidate sampled before the binding was established.
+      if (hasTaskId && targetId) {
+        if ((boundTargetId && boundTargetId !== targetId) ||
+            (sessionId && selectedTargetId !== targetId)) {
+          return {
+            status: "unconfirmed", state: "unconfirmed", taskId,
+            provider: resolvedProvider, conversationUrl, targetId,
+            text: "", reason: "task_target_changed", evidence: null,
+            elapsedMs: nowFn() - startTime, partial: false,
+          };
+        }
+        if (!boundTargetId) {
+          boundTargetId = targetId;
+          selectedTargetId = targetId;
+          if (sessionId) {
+            // The observation tab is now identified as the task's tab.
+            // Retain it and require two new samples under that binding.
+            openedOnce = false;
+            attachedViaUrlMatch = false;
+            completedCandidateIdentity = null;
+            completedCandidateDeadline = null;
+            lastProgressSignature = "";
+            lastProgressAt = nowFn();
+          }
+        }
+      }
+
       const terminalTurnResult = turnStateResult(lastTurnState, taskId);
       if (terminalTurnResult && terminalTurnResult.status !== "unconfirmed") {
         if (terminalTurnResult.status === "needs_user" ||
@@ -752,49 +875,7 @@ export async function readConversation({
         }
       }
 
-      if (conversationUrl || selectedTargetId) {
-        let providerStop;
-        try {
-          providerStop = await readProviderStop(effectiveHome);
-        } catch (error) {
-          throw coded("PROVIDER_STOP_STATE_UNREADABLE", `Provider-page read is blocked because the global stop state is unreadable: ${error?.code || error?.message || "unknown error"}`);
-        }
-        let brokerRecordForStop;
-        try {
-          brokerRecordForStop = await readBrokerRecord(effectiveHome);
-        } catch (error) {
-          throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because the broker record cannot be read: ${error?.code || error?.message || "unknown error"}`);
-        }
-        if (!providerStop && brokerRecordForStop && isPidRunning(brokerRecordForStop.pid)) {
-          let brokerStatus;
-          try { brokerStatus = await getBrokerStatus(brokerRecordForStop); }
-          catch (error) {
-            throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because live broker status cannot be verified: ${error?.code || error?.message || "unknown error"}`);
-          }
-          if (brokerStatus?.status !== 200 || !brokerStatus.json || typeof brokerStatus.json !== "object") {
-            throw coded("BROKER_STATUS_UNAVAILABLE", `Provider-page read is blocked because live broker status is invalid (${brokerStatus?.status ?? "no status"}).`);
-          }
-          providerStop ||= brokerStatus.json.providerStop || null;
-          if (!providerStop && brokerStatus.json.geminiQuarantine?.globalStopPending === true) {
-            const quarantine = brokerStatus.json.geminiQuarantine;
-            providerStop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
-          }
-        }
-        if (!providerStop) {
-          try {
-            const quarantine = await readGeminiQuarantine(effectiveHome);
-            if (quarantine?.globalStopPending === true) {
-              providerStop = { provider: "gemini", reason: quarantine.reason, detectedAt: quarantine.detectedAt };
-            }
-          } catch {
-            // Gemini-specific unreadable quarantine is enforced by the
-            // provider guard above; it does not imply a global stop.
-          }
-        }
-        if (providerStop) {
-          throw coded("PROVIDER_RESTRICTION_HALT", `Provider-page read is blocked: ${providerStop.provider || "unknown"} reported ${providerStop.reason || "a restriction"} at ${providerStop.detectedAt || "an unknown time"}. Inspect manually and acknowledge only after review.`);
-        }
-      }
+      if (conversationUrl || selectedTargetId) await assertProviderReadAllowed();
 
       if (!cdp && (conversationUrl || selectedTargetId)) {
         const recovery = await recoverFn({
@@ -972,13 +1053,27 @@ export async function readConversation({
         };
       }
 
-      // D4: a completed result is only returned once its text has been seen
+      if (cdp && sessionId && lastResult?.status === "needs_user") {
+        const stop = await reportPageRestriction(lastPageState);
+        if (stop) lastResult.evidence.providerStop = stop;
+      }
+      if (signal?.aborted) throw coded("CANCELLED", "Read operation cancelled");
+      // A stop can arrive while the primary page probe is in flight. Do
+      // not return even partial page text as a successful read after it.
+      // Preserve an explicit intervention result, as in fresh verification.
+      if (cdp && sessionId && lastResult?.status !== "needs_user") {
+        await assertProviderReadAllowed();
+        if (signal?.aborted) throw coded("CANCELLED", "Read operation cancelled");
+      }
+
+      // D4: a completed result is only returned once its identity has been seen
       // unchanged on two consecutive samples. The first sighting arms a
       // bounded confirmation window anchored at that sighting; text changes
       // inside the window update the candidate but do not extend it, so a
       // still-growing answer cannot hold the read open indefinitely.
       if (lastResult?.status === "completed") {
-        if (completedCandidateText !== null && lastResult.text === completedCandidateText) {
+        const identity = completionIdentity(lastResult);
+        if (completedCandidateIdentity !== null && identity === completedCandidateIdentity) {
           // R45/item 11: only a completed verdict can be a lie from a
           // stale tab — every other verdict (empty, streaming, thinking,
           // needs_user) is returned exactly as before, so the check costs
@@ -990,16 +1085,18 @@ export async function readConversation({
           // while a fresh tab showed the redirect). Re-validate the
           // completed verdict against server state in a throwaway tab
           // before returning it; a positively-gone session is reported
-          // instead. The matched tab itself is never reloaded, navigated,
-          // or closed — it may be a completed turn's work tab (R36 N2
-          // keeps those) — and "alive" / "unknown" return the completed
-          // result unchanged.
+          // instead. A fresh tab must corroborate the completed text and
+          // turn counts; unknown/conflicting evidence fails closed. The
+          // original matched tab is never reloaded, navigated or closed.
           if (attachedViaUrlMatch && conversationUrl) {
-            const verdict = await verifyUrlMatchedTab({
-              cdp, conversationUrl, provider: resolvedProvider, adapter,
-              listTargetsFn, openTabFn, readStateFn, sleepFn, nowFn, timeoutMs,
+            const verification = await verifyUrlMatchedTab({
+              cdp, conversationUrl, provider: resolvedProvider, adapter, cachedResult: lastResult,
+              listTargetsFn, openTabFn, readStateFn, sleepFn, nowFn, timeoutMs, signal, assertProviderReadAllowed, reportPageRestriction,
             });
-            if (verdict === "gone") {
+            if (verification.verdict === "needs_user") {
+              return { ...verification.result, elapsedMs: nowFn() - startTime };
+            }
+            if (verification.verdict !== "confirmed") {
               return {
                 status: "unconfirmed",
                 state: "unconfirmed",
@@ -1008,7 +1105,7 @@ export async function readConversation({
                 conversationUrl,
                 targetId: selectedTargetId,
                 text: "",
-                reason: "conversation_gone",
+                reason: verification.verdict === "gone" ? "conversation_gone" : "cached_answer_unconfirmed",
                 evidence: null,
                 elapsedMs: nowFn() - startTime,
                 partial: false,
@@ -1017,14 +1114,14 @@ export async function readConversation({
           }
           return { ...lastResult, elapsedMs: nowFn() - startTime };
         }
-        if (completedCandidateText === null) {
+        if (completedCandidateIdentity === null) {
           completedCandidateDeadline = nowFn() + COMPLETION_SETTLE_MS;
         }
-        completedCandidateText = lastResult.text;
+        completedCandidateIdentity = identity;
       } else if (lastResult?.status === "needs_user") {
         return { ...lastResult, elapsedMs: nowFn() - startTime };
       } else {
-        completedCandidateText = null;
+        completedCandidateIdentity = null;
         completedCandidateDeadline = null;
       }
 
@@ -1062,7 +1159,7 @@ export async function readConversation({
         };
         // D4: a completed candidate whose text was still changing when the
         // window closed is a partial stream, not a completed answer.
-        if (completedCandidateText !== null && result?.status === "completed") {
+        if (completedCandidateIdentity !== null && result?.status === "completed") {
           result = {
             ...result,
             status: "streaming",

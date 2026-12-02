@@ -845,6 +845,7 @@ export async function runCdpTurn({
   let submitMethod = null;
   let typeRes = null;
   let attachmentUpload = null;
+  let attachmentIdentity = null;
   let turnLock = null;
   // F1: outcome of the Gemini mode toggle/state read for this turn (null
   // unless provider is gemini and a mode was selected or observed).
@@ -900,17 +901,21 @@ export async function runCdpTurn({
     const addAttachmentUploadEvidence = Boolean(
       evidence && typeof evidence === "object" && attachmentUpload && evidence.attachmentUpload == null
     );
+    const addAttachmentIdentityEvidence = Boolean(
+      evidence && typeof evidence === "object" && attachmentIdentity && evidence.attachmentIdentity == null
+    );
     return {
       ...result,
       ...(result.geminiMode == null
         ? { geminiMode: geminiModeResult?.mode ?? resolvedGeminiMode }
         : {}),
-      ...(addGeminiModeEvidence || addAttachmentUploadEvidence
+      ...(addGeminiModeEvidence || addAttachmentUploadEvidence || addAttachmentIdentityEvidence
         ? {
             evidence: {
               ...evidence,
               ...(addGeminiModeEvidence ? { geminiMode: evidenceGeminiMode } : {}),
               ...(addAttachmentUploadEvidence ? { attachmentUpload } : {}),
+              ...(addAttachmentIdentityEvidence ? { attachmentIdentity } : {}),
             },
           }
         : {}),
@@ -1044,28 +1049,15 @@ export async function runCdpTurn({
       const ensureAnchor = typeof driver.ensureAnchorTab === "function"
         ? driver.ensureAnchorTab
         : (deps.driver ? null : defaultDriver.ensureAnchorTab);
-      let anchorTargetId = null;
       if (typeof ensureAnchor === "function") {
-        // R36/item 6 (N2): the anchor is still ensured (browser
-        // keepalive); its id was only used by the removed work-tab
-        // close, so it is no longer recorded.
-        const anchor = await ensureAnchor(cdp);
-        anchorTargetId = anchor?.targetId ?? null;
-      }
-      // Background mode must keep the dedicated WFA Chrome window minimized
-      // whether this turn launched it or adopted an existing WFA profile.
-      // Apply the state before opening/navigating the work tab; failure must
-      // not fail the turn, but Windows acceptance must verify the result.
-      if (effectiveMode === "background" && anchorTargetId) {
-        try {
-          const info = await cdp.send("Browser.getWindowForTarget", { targetId: anchorTargetId }).catch(() => null);
-          if (info && typeof info.windowId !== "undefined") {
-            await cdp.send("Browser.setWindowBounds", {
-              windowId: info.windowId,
-              bounds: { windowState: "minimized" },
-            }).catch(() => {});
-          }
-        } catch {}
+        // Keep the anchor tab alive, but do not minimize the browser window.
+        // The local fixture showed both minimized and off-screen windows can
+        // report document.visibilityState="hidden" and did not reproduce a
+        // zero-sized control. A prior live ChatGPT observation correlated
+        // minimization with a failed photo-menu interaction; this change
+        // removes WFA's minimize action without claiming that off-screen pages
+        // become visible. Background tabs remain unactivated.
+        await ensureAnchor(cdp);
       }
       if (operationSignal?.aborted) {
         const err = new Error("Operation cancelled");
@@ -1299,6 +1291,7 @@ export async function runCdpTurn({
         try {
           const attachResult = await attachFn(cdp, sessionId, adapter, files, { signal: operationSignal, sleep: sleepFn });
           attachmentUpload = attachResult?.uploadEvidence ?? null;
+          attachmentIdentity = attachResult?.attachmentIdentity ?? null;
           // 多附件批量操作后注入 4-6s 批量节奏（三方裁决 2026-11-24），再进入输入。
           await (deps.pace || defaultPace)("batch", {
             sleep: sleepFn, signal: operationSignal,
@@ -1459,14 +1452,18 @@ export async function runCdpTurn({
           const reverifyFn = typeof driver.verifyAttachments === "function"
             ? driver.verifyAttachments
             : (deps.driver ? null : defaultDriver.verifyAttachments);
-          if (reverifyFn) {
-            const recheck = await reverifyFn(cdp, sessionId, adapter, files, {
+          const strictIdentity = typeof adapter?.buildAttachmentBaselineJs === "function";
+          if (strictIdentity || reverifyFn) {
+            const recheck = reverifyFn ? await reverifyFn(cdp, sessionId, adapter, files, {
               signal: operationSignal,
               sleep: sleepFn,
               timeoutMs: 2000,
               intervalMs: 200,
-            });
-            if (recheck && !recheck.present) {
+            }) : null;
+            if (operationSignal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
+            if (strictIdentity) attachmentIdentity = recheck ?? { present: false, identityConfirmed: false, reason: "identity_probe_unavailable" };
+            if ((strictIdentity && (recheck?.present !== true || recheck?.identityConfirmed !== true ||
+                recheck?.noObservedPending !== true || recheck?.sendReady !== true)) || (recheck && !recheck.present)) {
               // R27 item 3 — the prompt is not submitted, but a chip
               // that is still in the composer (e.g. visible chip with
               // sendReady=false) would be left behind exactly as in the
@@ -1474,7 +1471,7 @@ export async function runCdpTurn({
               // the driver path; a missing remover on a mocked driver
               // simply skips the cleanup.
               let leftoverCleanup = null;
-              if (typeof driver.removeLeftoverAttachmentChips === "function") {
+              if (!strictIdentity && typeof driver.removeLeftoverAttachmentChips === "function") {
                 try {
                   leftoverCleanup = await driver.removeLeftoverAttachmentChips(cdp, sessionId, adapter, files);
                 } catch {
@@ -1485,17 +1482,18 @@ export async function runCdpTurn({
                 reverifyFailed: true,
                 verify: {
                   present: false,
-                  matched: recheck.matched ?? null,
+                  matched: recheck?.matched ?? null,
                   // R27 item 1 — the re-verify evidence carries the same
                   // unified visibility fields as the attach failure, so
                   // a pre-submit failure can also tell "matched but not
                   // visible" from "send button not ready".
-                  visibleMatched: recheck.visibleMatched ?? null,
-                  chipCount: recheck.chipCount ?? 0,
-                  chipVisibleCount: recheck.chipVisibleCount ?? null,
-                  chipTexts: recheck.chipTexts ?? [],
-                  chipVisibility: recheck.chipVisibility ?? null,
-                  sendReady: recheck.sendReady ?? null,
+                  visibleMatched: recheck?.visibleMatched ?? null,
+                  chipCount: recheck?.chipCount ?? 0,
+                  chipVisibleCount: recheck?.chipVisibleCount ?? null,
+                  chipTexts: recheck?.chipTexts ?? [],
+                  chipVisibility: recheck?.chipVisibility ?? null,
+                  sendReady: recheck?.sendReady ?? null,
+                  ...(strictIdentity ? { attachmentIdentity } : {}),
                   leftoverCleanup,
                 },
               };
@@ -2225,6 +2223,15 @@ export function fanoutPromptSha256(prompt) {
 export function isRetryableFanoutFailure(entry) {
   if (!entry || (entry.status !== "failed" && entry.status !== "needs_human")) return false;
   if (entry.sendCommittedAt != null) return false;
+  // A legacy reason is not permission to override contrary submission
+  // evidence. Missing fields are allowed for old definite-failure records.
+  if (entry.safeToResend != null && entry.safeToResend !== true) return false;
+  if (entry.submissionState != null && entry.submissionState !== "not_submitted") return false;
+  if (entry.providerStop || entry.providerRestriction) return false;
+  // A bundle fallback is a follow-up to an earlier provider answer, not
+  // another attempt at an unsent original brief. This also protects older
+  // records whose fallback child replaced the parent's send timestamp.
+  if (entry.repoFallback?.action === "retry-with-bundle") return false;
   return FANOUT_RETRYABLE_REASONS.has(String(entry.reason ?? "").toLowerCase());
 }
 
@@ -2345,7 +2352,8 @@ async function applyRepoFallback({
   }
   if (!outcome?.attempted) {
     if (outcome?.detected) {
-      return { ...result, repoFallback: { action: "none", reason: outcome.decision?.reason } };
+      return { ...result, repoFallback: { action: "none", reason: outcome.decision?.reason,
+        ...(outcome.decision?.recoveryHint ? { recoveryHint: outcome.decision.recoveryHint } : {}) } };
     }
     return result;
   }
@@ -2354,6 +2362,7 @@ async function applyRepoFallback({
     transport: outcome.decision?.transport,
     newRequestId: outcome.decision?.newRequestId,
     parentTurnId: result?.id ?? result?.turnId ?? null,
+    parentSendCommittedAt: result?.sendCommittedAt ?? null,
     ...(outcome.fallbackTurn
       ? { fallbackTurnId: outcome.fallbackTurn.id ?? null, fallbackStatus: outcome.fallbackTurn.state ?? null }
       : {}),

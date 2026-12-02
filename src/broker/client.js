@@ -3,6 +3,7 @@ import { retryTransientFs } from "../util.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { clearBrokerRecord, getBrokerPaths, isInstanceAlive, readBrokerRecord } from "./lifecycle.js";
+import { requestLoopback } from "./loopback-http.js";
 import { readCommit } from "./journal.js";
 import { readTurn } from "./turn-store.js";
 import { readResult } from "./result-store.js";
@@ -470,21 +471,15 @@ async function ensureBrokerRecord({ home, spawnBroker, timeoutMs = 30000 } = {})
 }
 
 export async function request(record, method, route, body, options = {}) {
+  const timeoutMs = options?.timeoutMs ?? 5000;
   if (!record || record.host !== "127.0.0.1" || !Number.isInteger(record.port) ||
       record.port < 1 || record.port > 65535 || typeof record.token !== "string" ||
-      typeof route !== "string" || !route.startsWith("/") || route.startsWith("//")) {
+      typeof route !== "string" || !route.startsWith("/") || route.startsWith("//") ||
+      !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw coded("INVALID_ARGUMENT");
   }
   try {
-    const response = await fetch(`http://127.0.0.1:${record.port}${route}`, {
-      method,
-      headers: { "x-wfa-token": record.token, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(5000),
-    });
-    let json;
-    try { json = await response.json(); } catch { json = null; }
-    return { status: response.status, json };
+    return await requestLoopback(record, method, route, body, Math.max(1, Math.ceil(timeoutMs)));
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
       const timeoutError = coded("BROKER_TIMEOUT", error);
@@ -501,7 +496,7 @@ export async function request(record, method, route, body, options = {}) {
   }
 }
 
-export const getStatus = record => request(record, "GET", "/status");
+export const getStatus = (record, options) => request(record, "GET", "/status", undefined, options);
 export const createTurn = (record, payload) => request(record, "POST", "/turns", payload);
 // R35/W6: optional 3rd parameter forwards { home, turnId, deps } to
 // request() so a BROKER_TIMEOUT from this single call can carry the
@@ -510,7 +505,20 @@ export const createTurn = (record, payload) => request(record, "POST", "/turns",
 // single, non-polling getTurn in read --task-id passes it.
 export const getTurn = (record, id, options) => request(record, "GET", `/turns/${encodeURIComponent(id)}`, undefined, options);
 export const cancelTurn = (record, id) => request(record, "POST", `/turns/${encodeURIComponent(id)}/cancel`);
-export const acknowledgeProviderRestriction = (record) => request(record, "POST", "/provider-stop/acknowledge");
+export async function acknowledgeProviderRestriction(record) {
+  const status = await getStatus(record);
+  if (status.status !== 200) return status;
+  // An older broker ignores the request body; never send a clear to one
+  // which has not advertised event-bound acknowledgement support.
+  if (status.json?.providerStopAcknowledgementBinding !== true) {
+    return { status: 409, json: { code: "PROVIDER_STOP_ACKNOWLEDGE_BINDING_UNSUPPORTED" } };
+  }
+  const stop = status.json.providerStop ?? status.json.providerStopPending ?? null;
+  const expectedStop = stop === null ? null : {
+    provider: stop.provider, triggerTurnId: stop.triggerTurnId, detectedAt: stop.detectedAt,
+  };
+  return request(record, "POST", "/provider-stop/acknowledge", { expectedStop });
+}
 export const quarantineGemini = (record) => request(record, "POST", "/gemini-quarantine/activate");
 export const releaseGeminiQuarantine = (record) => request(record, "POST", "/gemini-quarantine/release");
 

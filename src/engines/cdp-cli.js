@@ -13,12 +13,14 @@ import { sleep as defaultSleep } from "../util.js";
 import { readBrokerRecord, isInstanceAlive } from "../broker/lifecycle.js";
 import { readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
 import { readProviderStop } from "../broker/provider-stop-store.js";
+import { reportDirectProviderRestriction } from "../broker/direct-provider-stop.js";
+import { classifyProviderRestriction } from "../provider-restrictions.js";
 import { ensureBroker, createTurn, waitForTurn, waitForSubmission, diagnoseBrokerUnreachable, getStatus, request } from "../broker/client.js";
 import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
-import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, buildCodeTaskReminder } from "./cdp-engine.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, isRetryableFanoutFailure, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, buildCodeTaskReminder } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
 import { prepareTaskSubmission as defaultPrepareTaskSubmission, completeTaskSubmission as defaultCompleteTaskSubmission, bindTaskTarget as defaultBindTaskTarget, readTaskRecord as defaultReadTaskRecord } from "../task-protocol.js";
@@ -438,15 +440,16 @@ async function handleStatus(options, deps) {
 const OFF_ORIGIN_SIGNIN_FORM_EXPR = `/* wfa-signin-form-check */(() => {
   const selectors = [
     'input[type="password"]',
+    'input[type="email"]',
+    'input[autocomplete="username"]',
+    'input[name="username" i]',
     'input[autocomplete="one-time-code"]',
     'input[autocomplete="current-password"]',
     'input[name*="otp" i]',
     'input[name*="verification" i]',
     'input[id*="otp" i]'
   ];
-  const matched = selectors.filter((s) => {
-    try { return Boolean(document.querySelector(s)); } catch { return false; }
-  });
+  const matched = selectors.filter((s) => Boolean(document.querySelector(s)));
   const text = (document.body?.innerText || "").slice(0, 4000);
   const twoFa = /two[- ]factor|2-step verification|two-step verification|验证码|两步验证|二次验证|人机验证/i.test(text);
   return { hasForm: matched.length > 0 || twoFa, matched, twoFa };
@@ -533,8 +536,11 @@ async function handleLogin(argv, deps) {
     throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
   const home = deps.home || getHomeDir();
-  await assertNoProviderStop(home, "login");
-  if (provider === "gemini") await assertGeminiNotQuarantined(home, "login");
+  const assertLoginAllowed = async () => {
+    await assertNoProviderStop(home, "login");
+    if (provider === "gemini") await assertGeminiNotQuarantined(home, "login");
+  };
+  await assertLoginAllowed();
 
   let mode = "visible";
   if (options.mode) {
@@ -590,9 +596,11 @@ async function handleLogin(argv, deps) {
     const adapter = adapters[provider] || (provider === "gemini" ? geminiAdapter : provider === "claude" ? claudeAdapter : chatgptAdapter);
     const targetUrl = adapter.url || (provider === "gemini" ? "https://gemini.google.com/app" : "https://chatgpt.com/");
 
+    await assertLoginAllowed();
     const tab = await driver.openTab(cdp, targetUrl, { timeoutMs: timeoutSec * 1000 });
     targetId = tab.targetId;
     sessionId = tab.sessionId;
+    await assertLoginAllowed();
 
     if (mode !== "headless") {
       try {
@@ -688,17 +696,36 @@ async function handleLogin(argv, deps) {
     const challengePattern = adapter.challengeTitlePattern || /请稍候|just a moment|verifying|security check|cloudflare|人机验证/i;
 
     while (nowFn() < deadline) {
+      await assertLoginAllowed();
       try {
-        const evalRes = await cdp.send("Runtime.evaluate", {
-          expression: checkExpr,
-          awaitPromise: true,
-          returnByValue: true,
-        }, sessionId);
+        let evalRes;
+        try {
+          evalRes = await cdp.send("Runtime.evaluate", {
+            expression: checkExpr,
+            awaitPromise: true,
+            returnByValue: true,
+          }, sessionId);
+        } catch (error) {
+          if (error?.code === "CDP_CLOSED") throw error;
+          // A transient login-probe failure remains pollable.
+        }
 
-        const val = evalRes?.result?.value;
+        await assertLoginAllowed();
+        const val = evalRes?.exceptionDetails || evalRes?.result?.exceptionDetails ? null : evalRes?.result?.value;
         if (val) {
           finalTitle = val.title || "";
           const isChallenged = challengePattern.test(finalTitle);
+          // Ordinary sign-in titles are not a restriction. Stop on the
+          // shared restriction classifier or explicit challenge titles
+          // before either login success or off-origin recovery.
+          const restriction = classifyProviderRestriction({
+            title: finalTitle,
+            hasChallenge: /请稍候|just a moment|verifying|security check|cloudflare|人机验证/i.test(finalTitle),
+          });
+          if (restriction) {
+            const stop = await reportDirectProviderRestriction({ home, provider, restriction, source: "login" });
+            throw new WfaError("LOGIN_INTERVENTION_REQUIRED", `Login polling stopped: ${restriction.reason}. Global provider stop recorded. Inspect the existing browser page manually; no further recovery navigation or browser close will be attempted.`, { details: { ...restriction, providerStop: stop } });
+          }
 
           if (val.offOrigin) {
             if (!offOriginWarned) {
@@ -729,10 +756,11 @@ async function handleLogin(argv, deps) {
                   expression: OFF_ORIGIN_SIGNIN_FORM_EXPR,
                   returnByValue: true,
                 }, sessionId);
-                formPresent = formRes?.result?.value?.hasForm !== false;
+                formPresent = Boolean(formRes?.exceptionDetails || formRes?.result?.exceptionDetails) || formRes?.result?.value?.hasForm !== false;
               } catch {
                 formPresent = true;
               }
+              await assertLoginAllowed();
               if (formPresent) {
                 offOriginSince = nowFn();
               } else {
@@ -760,11 +788,13 @@ async function handleLogin(argv, deps) {
           }
         }
       } catch (err) {
-        if (err?.code === "CDP_CLOSED") throw err;
+        if (err instanceof WfaError || err?.code === "CDP_CLOSED") throw err;
       }
 
       await sleepFn(pollIntervalMs);
     }
+
+    await assertLoginAllowed();
 
     // R34/W5: background 模式 + 肯定已登出：不烧满超时，直接返回 code 1
     // 并明说改用 --mode visible 人工登录。与 timeout 路径一致，不发
@@ -781,6 +811,7 @@ async function handleLogin(argv, deps) {
 
     if (loggedIn) {
       await sleepFn(1500);
+      await assertLoginAllowed();
 
       const readRecord = deps.readBrokerRecord || readBrokerRecord;
       const checkInstanceAlive = deps.isInstanceAlive || isInstanceAlive;
@@ -793,6 +824,7 @@ async function handleLogin(argv, deps) {
         }
       } catch {}
 
+      await assertLoginAllowed();
       if (!skipClose) {
         await Promise.race([
           cdp.send("Browser.close").catch(() => {}),
@@ -889,6 +921,9 @@ async function handleRead(argv, deps) {
   } else {
     stdout.write(`[read] status=${result.status} provider=${result.provider || provider || "unknown"}\n`);
     if (result.reason) stdout.write(`[read] reason: ${result.reason}\n`);
+    if (result.status === "needs_user" && result.evidence?.providerStop) {
+      stdout.write("[read] Global provider stop recorded. Inspect the provider page manually; do not retry or acknowledge automatically.\n");
+    }
     if (result.out) stdout.write(`[read] out: ${result.out}\n`);
     if (result.text) stdout.write(`${result.text}${result.text.endsWith("\n") ? "" : "\n"}`);
   }
@@ -1230,8 +1265,10 @@ async function printFanout({ fanout, options, stdout }) {
   for (const result of fanout.results) {
     stdout.write(`[cdp] ${result.provider}: ${result.status}${result.reason ? ` (${result.reason})` : ""}${result.resultPath ? ` -> ${result.resultPath}` : ""}\n`);
     if (result.staged) stdout.write(`[cdp] ${result.provider} stageRoot: ${result.staged.stageRoot}\n`);
-    if (result.status !== "completed" && !fanout.providerStop &&
-        !["provider_restriction_halt", "gemini_quarantined"].includes(result.reason)) {
+    if (!fanout.providerStop && result.repoFallback?.recoveryHint) {
+      stdout.write(`[cdp] ${result.provider}: ${result.repoFallback.recoveryHint}\n`);
+    }
+    if (!fanout.providerStop && isRetryableFanoutFailure(result)) {
       stdout.write(`[cdp] retry ${result.provider} with: wfa cdp ask --retry-provider ${result.provider} --run-dir ${fanout.runDir} --prompt-file <brief>\n`);
     }
   }
@@ -1251,8 +1288,7 @@ async function runFanoutOnce({ options, prompt, attachedFiles, mode, geminiMode,
   // R43/item 2: N1 per-child task records (prepare/complete) for every
   // fan-out child.
   const runTurn = makeTaskProtocolRunTurn({ home, deps, runTurn: baseRunTurn });
-  // R36/item 1 (F8): the fan-out path never auto-submitted the bundled
-  // fallback on REPO_UNREADABLE — the runner closes that gap.
+  // F8: use the same advisory on fan-out and single-provider runs.
   const repoFallbackRunner = makeRepoFallbackRunner({
     home, deps, ensureRecord,
     workspace: options.workspace ? path.resolve(String(options.workspace)) : process.cwd(),
@@ -1808,15 +1844,14 @@ async function handleAsk(argv, deps) {
     deps,
   });
 
-  // F8 — REPO_UNREADABLE sentinel: at most one automatic bundled fallback
-  // turn (same conversation, new request id, bundled input, never the
-  // original prompt). The fallback turn's result replaces the parent's; a
-  // planning/submission failure never loses the parent answer.
+  // F8 — the production handler reports REPO_UNREADABLE without a new
+  // submission. Retain the historical result shape for injected runners.
   let repoFallback = null;
   try {
     const fallbackFn = deps.maybeRepoFallback || defaultMaybeRepoFallback;
     const outcome = await fallbackFn({
       turn,
+      bundleAlreadyUsed: Boolean(codeTask),
       provider,
       prompt,
       parentRequestId: requestId,
@@ -1856,9 +1891,11 @@ async function handleAsk(argv, deps) {
         stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; follow-up turn could not be submitted\n`);
       }
     } else if (outcome.detected) {
-      repoFallback = { action: "none", reason: outcome.decision.reason };
+      repoFallback = { action: "none", reason: outcome.decision.reason,
+        ...(outcome.decision.recoveryHint ? { recoveryHint: outcome.decision.recoveryHint } : {}) };
       if (!options.json) {
         stderr.write(`[cdp] repo fallback: REPO_UNREADABLE on turn ${turn.id ?? turnId}; no fallback (${outcome.decision.reason})\n`);
+        if (repoFallback.recoveryHint) stderr.write(`[cdp] ${repoFallback.recoveryHint}\n`);
       }
     }
   } catch (error) {

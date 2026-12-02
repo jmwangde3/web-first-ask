@@ -692,11 +692,13 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
       if (cleaned.length > 0) {
         replacedChars = rawText.length;
       }
-      const r = document.createRange();
-      r.selectNodeContents(el);
-      const s = getSelection();
-      s.removeAllRanges();
-      s.addRange(r);
+      if (focused) {
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        const s = getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+      }
     } else if (kind === "value") {
       const val = el.value || "";
       const cleaned = val.replace(/[\\s\\u00a0\\u200b]/g, "");
@@ -714,7 +716,7 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
   }, sessionId);
   throwIfAborted(signal);
 
-  const val = focusRes?.result?.value;
+  const val = focusRes?.exceptionDetails ? null : focusRes?.result?.value;
   let kind = "none";
   let replacedChars = 0;
   if (val === true) {
@@ -729,17 +731,12 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     throw err;
   }
 
-  // R39/item 2 — click-to-focus fallback: the page reported that
-  // el.focus() did not land (focused === false; a missing field means an
-  // older mock/page that does not report it — assume focused, no
-  // behaviour change). A trusted click on the editor centre focuses
-  // ProseMirror reliably where a bare focus() does not; focus is
-  // re-checked afterwards. If focus still has not landed, fall through
-  // — the insert + read-back below still decide with PROMPT_NOT_TYPED,
-  // and the wrapper retries once.
-  const focusReported = val && typeof val === "object" && typeof val.focused === "boolean";
-  if (focusReported && val.focused === false) {
+  // A failed focus must not send text to another focused element. The
+  // existing single retry remains pre-submit. A successful pointer click
+  // may collapse the old selection, so restore it before inserting text.
+  if (val && typeof val === "object" && val.focused === false) {
     const center = val.rect && Number.isFinite(val.rect.x) && Number.isFinite(val.rect.y) ? val.rect : null;
+    let focused = false;
     if (center) {
       try {
         throwIfAborted(signal);
@@ -748,20 +745,25 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
         const recheckRes = await cdp.send("Runtime.evaluate", {
           expression: `(() => {
             const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
-            if (!el) return { focused: false };
+            if (!el || document.activeElement !== el || (("value" in el) ? "value" : "editable") !== ${JSON.stringify(kind)}) return { focused: false };
+            if (${JSON.stringify(kind)} === "editable") {
+              const r = document.createRange();
+              r.selectNodeContents(el);
+              const s = getSelection();
+              s.removeAllRanges();
+              s.addRange(r);
+            }
             return { focused: document.activeElement === el };
           })()`,
           returnByValue: true,
         }, sessionId);
-        throwIfAborted(signal);
-        const recheck = recheckRes?.result?.value;
-        if (recheck && typeof recheck === "object" && recheck.focused === true) {
-          // Focus landed via the click — insert below proceeds.
-        }
+        focused = !recheckRes?.exceptionDetails && recheckRes?.result?.value?.focused === true;
       } catch {
-        // Click failure is not fatal — insert + read-back still decide.
+        // A failed click or recheck is not positive focus evidence.
       }
     }
+    throwIfAborted(signal);
+    if (!focused) throw new WfaError("PROMPT_NOT_TYPED", `Editor focus not confirmed for ${adapter.id}`);
   }
 
   if (kind === "editable") {
@@ -773,7 +775,8 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     const readBackExpr = `(() => {
       const el = document.querySelector(${JSON.stringify(adapter.editorSelector)});
       if (!el) return null;
-      return el.innerText || el.textContent || "";
+      // An empty rendered string is evidence, not a reason to read hidden text.
+      return typeof el.innerText === "string" ? el.innerText : null;
     })()`;
 
     const readRes = await cdp.send("Runtime.evaluate", {
@@ -782,8 +785,8 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     }, sessionId);
     throwIfAborted(signal);
 
-    const observedText = readRes?.result?.value;
-    if (!isPromptTextMatch(text, observedText)) {
+    const observedText = readRes?.exceptionDetails ? null : readRes?.result?.value;
+    if (typeof observedText !== "string" || !isPromptTextMatch(text, observedText)) {
       // R45/item 1 — clear the failed text so no residue pollutes the
       // next request; the clear is best-effort and never replaces this
       // error.
@@ -812,7 +815,7 @@ async function typePromptOnce(cdp, sessionId, adapter, text, {
     }, sessionId);
     throwIfAborted(signal);
 
-    if (!valRes?.result?.value) {
+    if (valRes?.exceptionDetails || valRes?.result?.value !== true) {
       // R45/item 1 — the setter reported failure; read back whatever
       // value stuck so the error can carry the same folded lengths +
       // first-diff diagnosis as the mismatch branches, then clear the
@@ -1365,6 +1368,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
     chatgptPhotoMenuPollIntervalMs = 100,
     random = Math.random,
     _selectorGroupsHandled = false,
+    _attachmentPriorPaths = [],
   } = options;
   if (signal?.aborted) {
     const err = new Error("Operation cancelled");
@@ -1385,6 +1389,15 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
     }
   }
 
+  const strictIdentity = typeof adapter?.buildAttachmentBaselineJs === "function";
+  const expectedPaths = strictIdentity ? [..._attachmentPriorPaths, ...absolutePaths] : absolutePaths;
+  if (strictIdentity) {
+    const names = expectedPaths.map((fp) => fp.split(/[\\/]/).pop().toLowerCase());
+    if (names.some((name) => !name) || new Set(names).size !== names.length) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", "Ambiguous requested attachment basenames; use distinct filenames.");
+    }
+  }
+
   // D3 r3: providers expose separate document and image file inputs. Split
   // mixed attachment sets by the adapter's grounded selector so each
   // group is injected into the correct input and verified before submit.
@@ -1399,6 +1412,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
     }
     if (groups.size > 1) {
       const results = [];
+      const priorPaths = [..._attachmentPriorPaths];
       try {
         for (const [selector, paths] of groups) {
           const groupedAdapter = { ...adapter, fileInputSelector: selector, fileInputSelectorFor: undefined };
@@ -1411,13 +1425,17 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
           results.push(await attachFiles(cdp, sessionId, groupedAdapter, paths, {
             ...options,
             _selectorGroupsHandled: true,
+            _attachmentPriorPaths: [...priorPaths],
           }));
+          priorPaths.push(...paths);
         }
       } catch (error) {
         // If a later group fails, no prompt will be submitted. Remove any
         // earlier group's chips as well, so a retry starts from a clean
         // composer rather than retaining a partially attached batch.
-        await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths).catch(() => null);
+        // A rejected baseline may be a user's pre-existing draft. Do not
+        // clean a strict-identity batch when its provenance is unknown.
+        if (!strictIdentity) await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths).catch(() => null);
         throw error;
       }
       const uploadEvidence = results.flatMap((result) => result.uploadEvidence ? [result.uploadEvidence] : []);
@@ -1428,11 +1446,28 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
         inputWaitMs: results.reduce((sum, result) => sum + (result.inputWaitMs || 0), 0),
         setterRetries: results.reduce((sum, result) => sum + (result.setterRetries || 0), 0),
         ...(uploadEvidence.length ? { uploadEvidence } : {}),
+        ...(strictIdentity ? { attachmentIdentity: results.at(-1)?.attachmentIdentity } : {}),
       };
     }
     const [selector, paths] = groups.entries().next().value;
     adapter = { ...adapter, fileInputSelector: selector, fileInputSelectorFor: undefined };
     absolutePaths.splice(0, absolutePaths.length, ...paths);
+  }
+
+  if (strictIdentity) {
+    // Require a clean composer on the first group, and exactly the already
+    // verified prefix on later groups. Never satisfy a new upload with an
+    // old preview. No mutation or cleanup occurs on a baseline failure.
+    const baselineResult = await cdp.send("Runtime.evaluate", {
+      expression: adapter.buildAttachmentBaselineJs(_attachmentPriorPaths),
+      returnByValue: true,
+    }, sessionId);
+    if (signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
+    const baseline = baselineResult?.result?.value;
+    if (baselineResult?.exceptionDetails || baselineResult?.result?.exceptionDetails ||
+        baseline?.identityConfirmed !== true || baseline?.noObservedPending !== true) {
+      throw new WfaError("ATTACH_UPLOAD_FAILED", `Attachment baseline is not clean or does not match the verified prefix. diagnostics=${JSON.stringify(baseline ?? null)}`);
+    }
   }
 
   // ChatGPT's live page has several permanently enabled, hidden image inputs.
@@ -1451,7 +1486,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
         menuPollIntervalMs: chatgptPhotoMenuPollIntervalMs,
       });
     } catch (error) {
-      await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths).catch(() => null);
+      if (!strictIdentity) await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths).catch(() => null);
       throw error;
     }
   }
@@ -1534,7 +1569,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
   // the latest attempt, and setterRetries records how many retries
   // actually ran (0 on the first attempt, in the success return and
   // in the failure diagnostics).
-  const maxStaleNodeRetries = chatgptPhotoChooser ? 0 : (
+  const maxStaleNodeRetries = chatgptPhotoChooser || strictIdentity ? 0 : (
     Number.isInteger(attachmentStaleNodeRetryAttempts) && attachmentStaleNodeRetryAttempts >= 0
       ? attachmentStaleNodeRetryAttempts
       : 2
@@ -1720,7 +1755,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
     // R29：verifyAttachments 在 chip 已可见、仅 send 未就绪时，另有最多
     // attachmentSendReadyGraceMs 的宽限（总计不超过 15 s）；chip 不可见
     // 时仍只等 attachmentVerifyTimeoutMs，窗口不无条件拉长。
-    diag = await verifyAttachments(cdp, sessionId, adapter, absolutePaths, {
+    diag = await verifyAttachments(cdp, sessionId, adapter, expectedPaths, {
       signal, sleep, now,
       timeoutMs: attachmentVerifyTimeoutMs,
       intervalMs: attachmentVerifyIntervalMs,
@@ -1744,7 +1779,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
     }
     break;
   }
-  if (diag && !diag.present) {
+  if ((strictIdentity && !diag?.present) || (diag && !diag.present)) {
     // R18: re-describe the input(s) and snapshot the page at failure time,
     // so the next live run can distinguish "setter hit a dead/wrong input"
     // (inputDesc.target vs inputDescAfter.target, filesCount), "page
@@ -1790,13 +1825,19 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
         : attachmentVerifyTimeoutMs;
       failureHead = `Attachment chip visible but send button not ready within ${waitedWindowMs}ms for ${adapter?.id || "unknown"}.`;
     }
+    if (strictIdentity && diag?.identityConfirmed === true && diag?.noObservedPending !== true) {
+      attachFailureReason = "attachment_pending_observed";
+      failureHead = `Attachment identity matched but pending state was observed for ${adapter.id}.`;
+    } else if (strictIdentity && diag?.identityConfirmed !== true) {
+      attachFailureReason = "attachment_identity_unconfirmed";
+    }
     // R27 item 3 — the failed attach's chip stays in the composer
     // otherwise (r26 live: the verifier removed it by hand). Remove
     // only this attach's chips, after the failure snapshots above, so
     // the diagnostics still describe the pre-cleanup page. Cleanup is
     // best-effort and silent: a null only means the cleanup itself
     // failed or the adapter has no remover, never a new failure.
-    const leftoverCleanup = await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths);
+    const leftoverCleanup = strictIdentity ? null : await removeLeftoverAttachmentChips(cdp, sessionId, adapter, absolutePaths);
     // D3（2026-11-26，r3 排查）：旧消息只带 inputFiles / chipCount，丢掉了
     // 恰好能区分失败原因的字段——matched（chip 里有无文件名）、chipTexts
     // （命中的 chip 是不是空壳）、sendReady（chip 对了但发送按钮未就绪）。
@@ -1807,6 +1848,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
       failureHead + " " +
         `diagnostics=${JSON.stringify({
           attachFailureReason,
+          ...(strictIdentity ? { attachmentIdentity: diag } : {}),
           inputFiles: diag?.inputFiles ?? null,
           chipCount: diag?.chipCount ?? 0,
           chipVisibleCount: diag?.chipVisibleCount ?? null,
@@ -1845,6 +1887,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths = [], optio
     // R45/item 7 — how many fresh-nodeId re-injections ran (0 when
     // the first setter's chip verified).
     setterRetries,
+    ...(strictIdentity ? { attachmentIdentity: diag } : {}),
     ...(chatgptPhotoChooser ? {
       uploadEvidence: {
         method: "Page.fileChooserOpened",
@@ -1891,10 +1934,11 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
   // (e.g. the engine pre-submit re-verify) keep the old behaviour.
   sendReadyGraceMs = 0,
 } = {}) {
+  const strictIdentity = typeof adapter?.buildAttachmentBaselineJs === "function";
   const verifyJs = typeof adapter?.buildAttachmentVerifyJs === "function"
     ? adapter.buildAttachmentVerifyJs(filePaths)
     : null;
-  if (!verifyJs) return null;
+  if (!verifyJs) return strictIdentity ? { present: false, identityConfirmed: false, reason: "identity_verifier_missing" } : null;
   let diag = null;
   // R18: how many polls ran and the highest chipCount ever seen — a chip
   // that flickered and vanished (maxChipCount > 0 with a final 0) is a
@@ -1908,6 +1952,7 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
   // fall back to matched + chipCount, the same leniency the attach
   // failure branch uses when it names the reason.
   const chipHalfSatisfied = (d) => {
+    if (strictIdentity && d?.identityConfirmed !== true) return false;
     if (!d || !Number.isFinite(d.chipCount) || d.chipCount <= 0) return false;
     if (Array.isArray(d.visibleMatched)) {
       return d.visibleMatched.length > 0 && d.visibleMatched.every(Boolean);
@@ -1926,6 +1971,14 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
     }, sessionId);
     pollCount += 1;
     diag = res?.result?.value || null;
+    if (strictIdentity) {
+      if (res?.exceptionDetails || res?.result?.exceptionDetails || !diag || typeof diag !== "object") {
+        diag = { present: false, identityConfirmed: false, reason: "identity_probe_unavailable" };
+      } else {
+        diag = { ...diag, present: diag.present === true && diag.identityConfirmed === true &&
+          diag.noObservedPending === true && diag.sendReady === true };
+      }
+    }
     if (diag && Number.isFinite(diag.chipCount)) {
       maxChipCount = Math.max(maxChipCount, diag.chipCount);
     }
@@ -1944,7 +1997,7 @@ export async function verifyAttachments(cdp, sessionId, adapter, filePaths = [],
       await sleep(intervalMs);
     }
   }
-  if (!diag) return null;
+  if (!diag) return strictIdentity ? { present: false, identityConfirmed: false, reason: "identity_probe_unavailable" } : null;
   return { ...diag, pollCount, maxChipCount, waitedMs: now() - startedAt, sendReadyGraceUsed };
 }
 

@@ -28,8 +28,9 @@
 //        wfa cdp ask --provider gemini --mode background --prompt-file .\long-task.md --timeout 900 --json
 //   2. Run `node scripts/summarize-pauses.mjs d5c-pauses\*.jsonl` across all runs.
 //   3. Review both pause percentiles and stall decisions; an alive-continued
-//      event followed by completion is a live pause, `stall_dead` is a dead page,
-//      and continued-wait budget exhaustion requires investigation.
+//      event followed by completion is a live pause, `stall_dead` records a
+//      negative liveness classification, and budget exhaustion requires investigation.
+//      These observations do not establish the underlying cause.
 //   Until those runs exist, STALL_TIMEOUT_DECISION below is PROVISIONAL.
 //   Update (2026-11-26, D5 fix): the "paused but not dead" signal now
 //   exists — src/stall-alive.js classifies the 420 s boundary as alive
@@ -39,7 +40,7 @@
 //   therefore be read for stall decisions as well as pause durations:
 //   `node scripts/summarize-pauses.mjs` prints both. 420 s is now a
 //   classification boundary, not a stall declaration; the decision below
-//   stays PROVISIONAL until those runs separate throttling from freeze.
+//   stays PROVISIONAL pending sufficient representative evidence.
 //   Update (2026-11-26, D5 completion fix): two further bounds. (1) A
 //   pause open for maxOpenPauseMs (default 600 s) is force-closed with a
 //   paired pause_end (reason "pause_timeout") so no pause can sit open
@@ -65,8 +66,8 @@ import path from "node:path";
 // paused-but-alive turn (page responsive, pendingCount > 0) keeps waiting
 // up to a further 600 s continued-wait budget (capped by hardTimeoutMs);
 // a dead turn is still declared stalled at 420 s. The decision becomes
-// final only after live runs separate throttling from freeze via the
-// recorded stall decisions (see the procedure in this file's header).
+// final only with sufficient representative evidence; stall decisions
+// describe observed liveness, not the underlying cause.
 export const PROVISIONAL_STALL_TIMEOUT_MS = 420000;
 
 export const STALL_TIMEOUT_DECISION = Object.freeze({
@@ -87,7 +88,8 @@ export const STALL_TIMEOUT_DECISION = Object.freeze({
   requires: "Pause-distribution measurement across several long background "
     + "runs (see the procedure in this file's header). Read the stall "
     + "decisions, not just the pause percentiles: a stall_alive_continued "
-    + "followed by completion means throttling, a stall_dead means freeze. "
+    + "followed by completion describes a recovered pause, while stall_dead "
+    + "records a negative liveness classification; neither establishes cause. "
     + "If any alive turn exhausts the continued-wait budget, revisit the "
     + "budget with that data; do not raise a bare number without it.",
 });
@@ -258,33 +260,46 @@ export function createPauseTracker({
   };
 }
 
-// Pairs pause_start/pause_end events (FIFO) and summarises the completed
-// pauses. A start with no matching end is an open (censored) pause: counted,
-// but its duration is unknown and excluded from the percentiles. A pause_end
-// with timedOut: true (the maxOpenPauseMs fallback) is also censored, not
-// completed: the pause did not end by progress, so its forced duration must
-// not enter the genuine-pause distribution; it is counted separately as
-// timedOutPauses.
+// Each log is an independent event stream. Within it, a tracker emits at
+// most one open pause per provider/mode/task identity. A run_end censors
+// that pause; a replacement start also censors an unfinished predecessor.
+// Never let another run/file consume its start or manufacture a duration.
 export function summarizePauses(events) {
-  const list = Array.isArray(events) ? events : [];
-  const open = [];
+  return summarizePauseLogs([events]);
+}
+
+export function summarizePauseLogs(logs) {
   const durations = [];
   let openPauses = 0;
   let timedOutPauses = 0;
-  for (const event of list) {
-    if (event?.type === "pause_start") {
-      open.push(event);
-    } else if (event?.type === "pause_end" && open.length) {
-      open.shift();
-      if (event?.timedOut === true) {
-        timedOutPauses += 1;
-      } else {
-        const duration = Number(event.durationMs);
-        if (Number.isFinite(duration) && duration >= 0) durations.push(duration);
+  for (const list of logs) {
+    const open = new Map();
+    for (const event of Array.isArray(list) ? list : []) {
+      const key = JSON.stringify([event?.provider ?? null, event?.mode ?? null, event?.taskId ?? null]);
+      if (event?.type === "pause_start") {
+        if (open.has(key)) openPauses += 1;
+        open.set(key, event);
+      } else if (event?.type === "run_end") {
+        if (open.delete(key)) openPauses += 1;
+      } else if (event?.type === "pause_end" && open.has(key)) {
+        const start = open.get(key);
+        const duration = event.durationMs;
+        // With timestamped events, a delayed/orphan end must not consume
+        // a different start, even if the request identity was reused.
+        if (Number.isFinite(start.atMs) && Number.isFinite(event.atMs) &&
+            Number.isFinite(duration) && duration >= 0 && event.atMs - duration !== start.atMs) continue;
+        open.delete(key);
+        if (!Number.isFinite(duration) || duration < 0) {
+          openPauses += 1;
+        } else if (event.timedOut === true) {
+          timedOutPauses += 1;
+        } else {
+          durations.push(duration);
+        }
       }
     }
+    openPauses += open.size;
   }
-  openPauses = open.length;
   durations.sort((a, b) => a - b);
   const total = durations.reduce((sum, value) => sum + value, 0);
   return {

@@ -8,6 +8,74 @@ unverified when this environment cannot perform them.
 
 ### Patch notes
 
+- Keep detached broker-owned callbacks inside graceful-shutdown ownership: runner cancellation, startup pruning, and the idle hook remain tracked until settlement, even after their originating handler or runner task has completed.
+
+- Bound direct provider-stop observer handoff by a monotonic deadline: pass the remaining budget to instance-lock acquisition and loopback status/report requests, recheck before the single report POST, and fail closed without retry after an ambiguous result.
+
+- Hand off direct provider-stop observations across broker startup and graceful exit: wait for a verified owner endpoint, issue at most one report POST, and only persist locally after the previous instance lock is acquired; an unreachable live owner remains fail-closed.
+
+- Prevent cold background Chrome launches from opening an activating startup window; create the first page through the existing background CDP path.
+
+- Retain broker ownership through every authenticated mutation handler during graceful shutdown, including quarantine and browser-show operations; close excludes only its own shutdown request.
+
+- Record the independent Windows D19 cold-launch focus acceptance as PASS (314 foreground samples, no Chrome foreground, 1115/1115 full suite).
+
+- Retain broker ownership until admitted create handlers and running tasks settle after shutdown cancellation; prevent interrupted admissions from starting a runner.
+
+- Preserve fresh runner-originated restrictions reported during provider-stop acknowledgement using the same guarded replacement as direct read/login; propagated stop-latch results do not create a deferred event.
+
+- Retain the durable stop file when a new restriction report is already deferred at acknowledgement clear time; atomically replace the old latch rather than unlinking it first.
+
+- Retain broker instance ownership during shutdown until admitted stop report/acknowledgement handlers and already-started stop publication settle, even after the ordinary shutdown deadline or client disconnect.
+
+- Publish classified direct-read and login restrictions to the authenticated owning broker, or persist a stop under its instance lock when no broker owns it. Preserve intervention tabs and stop on unconfirmed publication; defer a report received during acknowledgement so a successful old clear cannot erase it.
+
+- Bind provider-stop acknowledgement requests to the observed stop identity (including the pending latch); reject stale or missing identities and refuse acknowledgement against an older broker that lacks this protocol.
+
+- Reject overlapping provider-stop acknowledgements so a delayed duplicate clear cannot erase a later restriction. Keep the latch on clear failure.
+
+- Prevent create-turn admission from crossing a provider-stop event during journal/request/snapshot awaits, even after acknowledgement; retain terminal non-submitted records and repair late queued snapshots.
+
+- Honor the broker pending provider-stop latch in direct reads and recheck the stop gate after primary page sampling, before returning ordinary page results.
+
+- Veto store-based cleanup when aliases within a session key disagree about creation ownership or run provenance; retain the specific skip reason when the plan is rechecked.
+
+- Refuse store-based cleanup of canonical URLs referenced by another conversation key, including retired claims and tombstones; retain conflict diagnostics during preview and execution. Explicit URL cleanup is unchanged.
+
+- Require cold-launch process/profile, browser WebSocket endpoint and listener identity before returning a ready browser. Preserve identity-conflict processes and use guarded termination for ordinary startup failures. Reuse the adoption endpoint check.
+
+- Keep D5 pause statistics scoped to individual log streams and run/task identities, censor unresolved starts, and refuse incomplete or malformed CLI inputs. Retain the provisional wait thresholds.
+
+- Bind browser adoption to the verified active-port file and browser WebSocket endpoint; reject missing listener ownership and recheck process/endpoint identity before publishing the ready lock. No changes to Chrome launch flags.
+
+- Recheck existing provider-stop and quarantine gates during login polling and before recovery navigation or browser close. Stop polling on explicit restriction/challenge titles and reject unknown or exception-bearing sign-in form probes, including email and username fields. Preserve passive manual login by default.
+
+- Make native CDP `REPO_UNREADABLE` handling advisory only: no implicit Git probe, repository packaging or second turn, even after an explicitly packaged code-task turn. Preserve the parent answer and carry the explicit next-step hint through single-provider and fan-out output.
+
+- Bind ChatGPT cleanup lookup to the exact conversation path (ignoring trailing slashes only), never a prefix or a stale active sidebar marker; share the binding with the legacy fallback and retain bounded lazy-load lookup.
+
+- Refuse prompt insertion after an explicitly failed editor-focus check, reselect editable content after a successful focus click, and require rendered string readback or an exact successful value-setter response. Preserve existing multiline normalization and the bounded pre-submit retry.
+
+- Preserve task-read target binding when the broker or local record publishes a target after polling begins. Reject changed targets without stale text, restart completion confirmation on a newly bound existing tab, and retain a tab identified by the durable result.
+
+- Pin broker idle shutdown while authenticated mutations or active result persistence are in flight. Keep idle callbacks single-flight and invalidate their idle interval on intervening work.
+
+- Require direct URL reads to corroborate cached completed text and turn counts in the existing fresh-tab check. Refuse unconfirmed or conflicting evidence, preserve intervention tabs, and apply the existing global-stop and cancellation gates during verification.
+
+- Restrict bulk cleanup to the initially planned and still-eligible created-by-run URLs, report skipped eligibility changes, and deduplicate canonical URL aliases/tombstones within each session.
+
+- Make native fan-out retry eligibility respect explicit negative/uncertain submission evidence, provider restriction markers and prior repository-bundle fallback history. Record the parent send timestamp separately and use the same retry gate for human CLI hints.
+
+- Fail closed when a download-directory baseline cannot be established; require consecutive size/mtime observations and honor cancellation through download setup, polling and hashing. Preserve existing multi-file timeout/partial-result behavior.
+
+- Correct F3 extraction integrity for multiple ANCHOR/REPLACE hunks per FILE declaration, accumulate repeated-file edits in order, and refuse provider paths that collide with the root extraction manifest. Verify exact patch bytes through the offline CLI.
+
+- Suppress automatic broker-startup browser recovery while a restored global restriction stop is active (including an unreadable stop or a reconstructed quarantine-pending stop). Cover real process restarts with synthetic runners and retain normal startup after acknowledgement.
+
+- Refuse an individual debug-log record whose serialized UTF-8 size exceeds the total byte budget; preserve existing records and retain the existing cross-process locking and atomic replacement. Add multi-process count/byte-rotation coverage.
+
+- Match ChatGPT composer attachment identity using the observed distinct image and document structures, exact requested filename/type sets and a verified pre-upload baseline/prefix. Reject ambiguity, preserve the send-ready/pending gate, and report unknown upload completion separately; no live post-submit acceptance is claimed.
+
 - Repaired the provider-stop publication race: the in-memory pending latch blocks new work immediately, while `/status` exposes the durable `providerStop` only after its stop record has been committed. A failed write remains fail-closed and is reported explicitly.
 - Narrowed DOM text classification to visible provider alert containers, title and URL; old conversation history containing words such as “rate limit” or “CAPTCHA” no longer triggers a false global stop.
 - Made `quarantine-gemini` and `release-gemini-quarantine` local-state operations when no broker is running; they no longer start Chrome as a side effect.
@@ -25,7 +93,7 @@ unverified when this environment cannot perform them.
   still fail closed. No unbounded retry or lock stealing was added.
 - Completed the native provider paths for Gemini Task mode, ChatGPT/Gemini
   fan-out, verified `FILE:` extraction, provider downloads, optional Claude
-  adapter registration, repository-bundle fallback, cleanup, pacing, bilingual
+  adapter registration, repository-unreadable reporting, cleanup, pacing, bilingual
   selectors, diagnostics and the reduced agent Skill.
 - Replaced challenge parking with a fail-closed global provider stop that
   preserves the provider page, persists across broker restarts, aborts running
@@ -593,3 +661,9 @@ hardened against the ask-bridge limitations measured on this machine. See
 - Added fail-closed handling for timed-out, recoverable and interrupted tasks.
 - Added explicit response collection and manual task-abandon controls.
 - Added the single Codex `web-first` Skill and Windows/Ubuntu CI.
+
+
+## Unreleased — latest main review (`cfd0fec`)
+
+- Keep background Chrome windows normal and off-screen instead of actively minimizing them; adopted windows are no longer minimized by `runCdpTurn`. A prior live ChatGPT observation correlated minimization with a failed photo-menu interaction, but the later local fixture did not reproduce a zero-sized hit target. Both minimized and off-screen windows reported `document.visibilityState="hidden"` in that fixture, so this change does not claim to make background pages visible.
+- Add a read-only ChatGPT attachment-preview census for the D3 investigation. It records active-composer structure and new-user-turn media metadata without changing upload verification or accepting an attachment.

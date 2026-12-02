@@ -14,13 +14,18 @@ function makeCdp({ targets = [] } = {}) {
   const state = {
     targets: targets.map((target) => ({ ...target })),
     closed: false,
-    async send(method, params = {}) {
+    async send(method, params = {}, sessionId) {
       if (method === "Target.getTargets") return { targetInfos: state.targets.map((target) => ({ ...target })) };
       if (method === "Target.attachToTarget") return { sessionId: `session-${params.targetId}` };
       if (method === "Target.createTarget") {
         const targetId = `created-${state.targets.length + 1}`;
         state.targets.push({ targetId, type: "page", url: params.url || "about:blank" });
         return { targetId };
+      }
+      if (method === "Page.navigate") {
+        const target = state.targets.find((item) => `session-${item.targetId}` === sessionId);
+        if (target) target.url = params.url;
+        return {};
       }
       return {};
     },

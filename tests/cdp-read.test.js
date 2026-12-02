@@ -46,6 +46,11 @@ function makeCdp({ targets = [] } = {}) {
         state.targets.push({ targetId, type: "page", url: params.url || "about:blank" });
         return { targetId };
       }
+      if (method === "Page.navigate") {
+        const target = state.targets.find((item) => `session-${item.targetId}` === sessionId);
+        if (target) target.url = params.url;
+        return {};
+      }
       if (method === "Target.closeTarget") return { success: true };
       if (method === "Runtime.evaluate" && params.expression === "window.location.href") {
         return { result: { value: "https://chatgpt.com/c/thread-1" } };
@@ -138,12 +143,14 @@ test("launchChrome detaches the process and unreferences the child", async () =>
         queryProcess: async () => ({
           creationDate: "2026-11-25T00:00:00.000Z",
           executablePath: "/fake/chrome",
+          commandLine: `chrome --user-data-dir="${profileDir}"`,
         }),
         readDevToolsActivePort: async () => ({
           port: 9222,
           wsPath: "/devtools/browser/detached-test",
         }),
-        cdpProbe: async () => ({ ok: true }),
+        cdpProbe: async () => ({ ok: true, webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/detached-test" }),
+        getListeningPid: async () => child.pid,
         terminateProcessAndWait: async () => {},
       },
     });
@@ -155,7 +162,7 @@ test("launchChrome detaches the process and unreferences the child", async () =>
     const args = buildChromeArgs({ userDataDir: profileDir, mode: "background" });
     assert.ok(args.includes("--window-size=1440,1200"));
     assert.ok(args.includes("--window-position=-2000,-2000"));
-    assert.ok(args.includes("--start-minimized"));
+    assert.ok(!args.includes("--start-minimized"));
     assert.ok(!args.some((arg) => arg.startsWith("--headless")));
   } finally {
     await rm(profileDir, { recursive: true, force: true });
@@ -610,16 +617,18 @@ test("readConversation never marks text completed without answerActionsVisible t
   assert.match(result.reason, /completion_signal_unknown/);
 });
 
-test("readConversation maps login and challenge states to needs_user", async () => {
+test("readConversation maps login and challenge states to needs_user", async t => {
   for (const pageState of [
     { loggedOut: true },
     { hasChallenge: true },
   ]) {
+    const home = await mkdtemp(path.join(os.tmpdir(), "wfa-read-intervention-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
     const cdp = makeCdp({
       targets: [{ targetId: "target-needs-user", type: "page", url: "https://chatgpt.com/c/thread-user" }],
     });
     const result = await readConversation({
-      home: "/tmp/wfa-read-test",
+      home,
       url: "https://chatgpt.com/c/thread-user",
       deps: {
         recoverBrowser: async () => ({ action: "ADOPT", chrome: { port: 9222 } }),

@@ -5,6 +5,7 @@ import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
+import { maybeRepoFallback } from "../src/engines/cdp-repo-fallback.js";
 import { startBroker } from "../src/broker/server.js";
 import { loadSession, saveSession } from "../src/browser/conversation-store.js";
 import { writeGeminiQuarantine } from "../src/broker/gemini-quarantine-store.js";
@@ -460,7 +461,7 @@ test("D11 flags: --all lists the whole created set; --all with --conversation-id
   });
 });
 
-// --- F8: automatic REPO_UNREADABLE fallback on the CDP path ---
+// --- F8: REPO_UNREADABLE is advisory on the CDP path ---
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
 
@@ -514,54 +515,34 @@ const FALLBACK_ANSWER = {
   provider: "chatgpt",
 };
 
-test("F8 CDP ask detects REPO_UNREADABLE and issues exactly one fallback turn with new request id and bundled input", async (t) => {
+test("F8 CDP ask reports the sentinel without implicitly packaging or creating a second turn", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-f8-home-"));
   const repoRoot = await makeGitRepo();
   t.after(async () => {
     await rm(home, { recursive: true, force: true });
     await rm(repoRoot, { recursive: true, force: true });
   });
-
   const broker = mockBroker({ parentTurn: PARENT_SENTINEL, fallbackTurn: FALLBACK_ANSWER });
   const stdout = createMockStream();
-  const stderr = createMockStream();
   const res = await runCdpCommand(
     ["ask", "--provider", "chatgpt", "--prompt", "read the repo and answer the question",
       "--request-id", "parent-req-1", "--conversation-id", "conv-1",
       "--workspace", repoRoot, "--no-stage", "--json"],
-    {
-      home, stdout, stderr,
-      ensureBroker: broker.ensureBroker,
-      createTurn: broker.createTurn,
-      waitForTurn: broker.waitForTurn,
-    },
+    { home, stdout, stderr: createMockStream(), ...broker },
   );
-
   assert.equal(res.code, 0);
-  assert.equal(broker.created.length, 2, "exactly one fallback turn after the parent");
-  assert.deepEqual(broker.waits, ["parent-turn-id", "fallback-turn-id"]);
-
-  const [parentPayload, fallbackPayload] = broker.created;
-  assert.equal(parentPayload.requestId, "parent-req-1");
-  assert.ok(fallbackPayload.requestId.startsWith("repo-fallback-"), "new request id");
-  assert.notEqual(fallbackPayload.requestId, "parent-req-1");
-  assert.equal(fallbackPayload.conversationId, "conv-1", "same conversation");
-  assert.ok(!fallbackPayload.prompt.includes("read the repo and answer the question"), "never the original prompt");
-  assert.ok(fallbackPayload.prompt.includes("Extract the attached repository archive"), "bundled instruction");
-  assert.equal(fallbackPayload.files.length, 1, "attached archive");
-  assert.ok(fallbackPayload.files[0].endsWith(".zip"));
-  const archive = await readFile(fallbackPayload.files[0]);
-  assert.equal(archive.subarray(0, 2).toString("latin1"), "PK", "archive is a zip");
-
+  assert.equal(broker.created.length, 1);
+  assert.deepEqual(broker.waits, ["parent-turn-id"]);
+  assert.equal(broker.created[0].requestId, "parent-req-1");
+  assert.equal(broker.created[0].files?.length ?? 0, 0);
+  await assert.rejects(lstat(path.join(repoRoot, ".wfa")), { code: "ENOENT" });
   const parsed = JSON.parse(stdout.output);
   assert.equal(parsed.status, "completed");
-  assert.equal(parsed.text, "bundled answer", "fallback turn result replaces the parent's");
-  assert.equal(parsed.repoFallback.action, "retry-with-bundle");
-  assert.equal(parsed.repoFallback.transport, "zip");
-  assert.equal(parsed.repoFallback.newRequestId, fallbackPayload.requestId);
-  assert.equal(parsed.repoFallback.parentTurnId, "parent-turn-id");
-  assert.equal(parsed.repoFallback.fallbackTurnId, "fallback-turn-id");
-  assert.equal(parsed.repoFallback.fallbackStatus, "completed");
+  assert.equal(parsed.text, "REPO_UNREADABLE");
+  assert.equal(parsed.id, "parent-turn-id");
+  assert.equal(parsed.repoFallback.action, "none");
+  assert.equal(parsed.repoFallback.reason, "explicit-code-task-required");
+  assert.match(parsed.repoFallback.recoveryHint, /--code-task/);
 });
 
 test("F8 CDP ask issues no fallback turn when the sentinel is absent", async (t) => {
@@ -596,39 +577,44 @@ test("F8 CDP ask issues no fallback turn when the sentinel is absent", async (t)
   assert.equal(parsed.repoFallback, undefined);
 });
 
-test("F8 CDP ask does not loop when the fallback turn itself answers REPO_UNREADABLE", async (t) => {
+test("F8 CDP ask with explicit code-task packages once and never resends the snapshot on a sentinel", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-f8-home-"));
   const repoRoot = await makeGitRepo();
   t.after(async () => {
     await rm(home, { recursive: true, force: true });
     await rm(repoRoot, { recursive: true, force: true });
   });
-
-  const broker = mockBroker({
-    parentTurn: PARENT_SENTINEL,
-    fallbackTurn: { ...FALLBACK_ANSWER, text: "REPO_UNREADABLE" },
-  });
+  const broker = mockBroker({ parentTurn: PARENT_SENTINEL, fallbackTurn: FALLBACK_ANSWER });
   const stdout = createMockStream();
+  const stderr = createMockStream();
+  const archiveFile = path.join(home, "snapshot.txt");
+  await writeFile(archiveFile, "fixture snapshot\n");
+  let prepares = 0;
   const res = await runCdpCommand(
-    ["ask", "--provider", "chatgpt", "--prompt", "read the repo and answer the question",
+    ["ask", "--provider", "chatgpt", "--prompt", "inspect the code",
       "--request-id", "parent-req-1", "--conversation-id", "conv-1",
-      "--workspace", repoRoot, "--no-stage", "--json"],
-    {
-      home, stdout, stderr: createMockStream(),
-      ensureBroker: broker.ensureBroker,
-      createTurn: broker.createTurn,
-      waitForTurn: broker.waitForTurn,
+      "--workspace", repoRoot, "--code-task", "--no-stage", "--json"],
+    { home, stdout, stderr, ...broker,
+      prepareCodeTask: async () => {
+        prepares += 1;
+        return { archiveFile, archiveName: "snapshot.txt", format: "text", stats: { files: 1, textBytes: 17 } };
+      },
     },
   );
-
   assert.equal(res.code, 0);
-  assert.equal(broker.created.length, 2, "one fallback only, even when it also reports unreadable");
+  assert.equal(prepares, 1);
+  assert.equal(broker.created.length, 1);
+  assert.deepEqual(broker.created[0].files, [archiveFile]);
+  assert.deepEqual(broker.waits, ["parent-turn-id"]);
+  await assert.rejects(lstat(path.join(repoRoot, ".wfa")), { code: "ENOENT" });
   const parsed = JSON.parse(stdout.output);
   assert.equal(parsed.text, "REPO_UNREADABLE");
-  assert.equal(parsed.repoFallback.action, "retry-with-bundle");
+  assert.equal(parsed.repoFallback.action, "none");
+  assert.equal(parsed.repoFallback.reason, "bundle-already-sent");
+  assert.match(parsed.repoFallback.recoveryHint, /inspect/i);
 });
 
-test("F8 CDP ask reports no fallback when there is no local repository to bundle", async (t) => {
+test("F8 CDP ask gives the same advisory without probing a non-repository workspace", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-f8-home-"));
   const plainDir = await mkdtemp(path.join(os.tmpdir(), "wfa-f8-plain-"));
   t.after(async () => {
@@ -655,7 +641,87 @@ test("F8 CDP ask reports no fallback when there is no local repository to bundle
   const parsed = JSON.parse(stdout.output);
   assert.equal(parsed.text, "REPO_UNREADABLE", "parent answer is kept");
   assert.equal(parsed.repoFallback.action, "none");
-  assert.equal(parsed.repoFallback.reason, "no-local-repository");
+  assert.equal(parsed.repoFallback.reason, "explicit-code-task-required");
+});
+
+test("F8 default advisor does not invoke repository or broker hooks and ignores intervention results", async () => {
+  let calls = 0;
+  const forbidden = async () => { calls += 1; throw new Error("unexpected side effect"); };
+  const hooks = { probeArchive: forbidden, buildArchive: forbidden, buildBundle: forbidden,
+    createTurn: forbidden, waitForTurn: forbidden };
+  const result = await maybeRepoFallback({ turn: PARENT_SENTINEL, ...hooks });
+  assert.equal(result.attempted, false);
+  assert.equal(result.decision.reason, "explicit-code-task-required");
+  for (const turn of [
+    { ...PARENT_SENTINEL, state: "running" },
+    { ...PARENT_SENTINEL, state: "needs_human", reason: "provider_rate_limited" },
+    { ...PARENT_SENTINEL, evidence: { providerStop: { reason: "provider_rate_limited" } } },
+    { ...PARENT_SENTINEL, providerRestriction: { reason: "security_challenge" } },
+    { ...PARENT_SENTINEL, text: "The literal REPO_UNREADABLE is a sentinel." },
+  ]) {
+    assert.deepEqual(await maybeRepoFallback({ turn, ...hooks }), { attempted: false });
+  }
+  assert.equal(calls, 0);
+});
+
+test("F8 default CLI fan-out preserves the parent sentinel and reports the advisory without a second turn", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-f8-home-"));
+  const repoRoot = await makeGitRepo();
+  t.after(async () => {
+    await rm(home, { recursive: true, force: true });
+    await rm(repoRoot, { recursive: true, force: true });
+  });
+  const broker = mockBroker({ parentTurn: PARENT_SENTINEL, fallbackTurn: FALLBACK_ANSWER });
+  const stdout = createMockStream();
+  const res = await runCdpCommand(
+    ["ask", "--providers", "chatgpt", "--prompt", "inspect the repository",
+      "--request-id", "fan-parent", "--workspace", repoRoot, "--no-stage", "--no-cleanup"],
+    { home, stdout, stderr: createMockStream(), ...broker },
+  );
+  assert.equal(res.code, 0);
+  assert.equal(broker.created.length, 1);
+  assert.deepEqual(broker.waits, ["parent-turn-id"]);
+  const [entry] = res.result.results;
+  assert.equal(entry.turnId, "parent-turn-id");
+  assert.equal(entry.repoFallback.reason, "explicit-code-task-required");
+  assert.match(stdout.output, /--code-task/);
+  assert.equal(await readFile(entry.resultPath, "utf8"), "REPO_UNREADABLE");
+  const record = JSON.parse(await readFile(path.join(res.result.runDir, "fanout.json"), "utf8"));
+  assert.deepEqual(record.results[0].repoFallback, entry.repoFallback);
+  await assert.rejects(lstat(path.join(repoRoot, ".wfa")), { code: "ENOENT" });
+});
+
+test("F8 default CLI retry-provider reports the sentinel without a further automatic retry", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-f8-home-"));
+  const repoRoot = await makeGitRepo();
+  t.after(async () => {
+    await rm(home, { recursive: true, force: true });
+    await rm(repoRoot, { recursive: true, force: true });
+  });
+  const first = mockBroker({ parentTurn: { ...PARENT_SENTINEL, state: "failed", reason: "login_required", text: "", sendCommittedAt: null }, fallbackTurn: FALLBACK_ANSWER });
+  const firstRun = await runCdpCommand(
+    ["ask", "--providers", "chatgpt", "--prompt", "inspect the repository", "--request-id", "retry-parent",
+      "--workspace", repoRoot, "--no-stage", "--no-cleanup", "--json"],
+    { home, stdout: createMockStream(), stderr: createMockStream(), ...first },
+  );
+  assert.equal(firstRun.code, 1);
+  assert.equal(first.created.length, 1);
+  const broker = mockBroker({ parentTurn: { ...PARENT_SENTINEL, sendCommittedAt: 1000 }, fallbackTurn: FALLBACK_ANSWER });
+  const stdout = createMockStream();
+  const res = await runCdpCommand(
+    ["ask", "--retry-provider", "chatgpt", "--run-dir", firstRun.result.runDir,
+      "--prompt", "inspect the repository", "--workspace", repoRoot, "--no-stage", "--no-cleanup", "--json"],
+    { home, stdout, stderr: createMockStream(), ...broker },
+  );
+  assert.equal(res.code, 0);
+  assert.equal(broker.created.length, 1);
+  assert.match(broker.created[0].requestId, /:retry:1$/);
+  assert.deepEqual(broker.waits, ["parent-turn-id"]);
+  const entry = JSON.parse(stdout.output).results[0];
+  assert.equal(entry.repoFallback.reason, "explicit-code-task-required");
+  assert.match(entry.repoFallback.recoveryHint, /--code-task/);
+  assert.equal(await readFile(entry.resultPath, "utf8"), "REPO_UNREADABLE");
+  await assert.rejects(lstat(path.join(repoRoot, ".wfa")), { code: "ENOENT" });
 });
 
 test("F8 broker forwards files through POST /turns so the runner receives the attachment", async (t) => {

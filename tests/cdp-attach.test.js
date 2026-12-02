@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import * as chatgptAdapter from "../src/browser/adapters/chatgpt.js";
 import * as geminiAdapter from "../src/browser/adapters/gemini.js";
-import { attachFiles } from "../src/browser/driver.js";
+import { attachFiles, verifyAttachments } from "../src/browser/driver.js";
 
 test("adapter upload contract exposes valid selectors and buildUploadJs", () => {
   // ChatGPT contract verification
@@ -53,9 +53,10 @@ test("driver.attachFiles: full successful DOM.setFileInputFiles flow with mock C
       if (method === "Runtime.evaluate") {
         const expression = String(params?.expression || "");
         // 附件验证表达式（含 chipCount）返回 chip 已出现；inputFiles 为空仍应判成功。
+        if (expression.includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
         if (expression.includes("chipCount")) {
           return { result: { value: {
-            present: true, sendReady: true, matched: [true], chipCount: 1,
+            present: true, identityConfirmed: true, noObservedPending: true, sendReady: true, matched: [true], chipCount: 1,
             chipTexts: ["package.json"], inputFiles: [],
           } } };
         }
@@ -98,8 +99,9 @@ test("driver.attachFiles: falls back to backendNodeId when DOM.querySelector fai
       }
       if (method === "Runtime.evaluate") {
         const expression = String(params?.expression || "");
+        if (expression.includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
         if (expression.includes("chipCount")) {
-          return { result: { value: { present: true, sendReady: true, matched: [true], chipCount: 1, chipTexts: ["package.json"], inputFiles: [] } } };
+          return { result: { value: { present: true, identityConfirmed: true, noObservedPending: true, sendReady: true, matched: [true], chipCount: 1, chipTexts: ["package.json"], inputFiles: [] } } };
         }
         return { result: { objectId: "obj-99", value: { editorFound: true } } };
       }
@@ -162,10 +164,11 @@ test("driver.attachFiles: chip appears late but within timeout -> success", asyn
     send: async (method, params = {}) => {
       if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
       if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "Runtime.evaluate" && String(params?.expression || "").includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
       if (method === "Runtime.evaluate" && String(params?.expression || "").includes("chipCount")) {
         verifyCalls += 1;
         const present = verifyCalls >= 3;
-        return { result: { value: { present, matched: [present], sendReady: present, chipCount: present ? 1 : 0, chipTexts: present ? ["package.json"] : [], inputFiles: [] } } };
+        return { result: { value: { present, identityConfirmed: present, noObservedPending: true, matched: [present], sendReady: present, chipCount: present ? 1 : 0, chipTexts: present ? ["package.json"] : [], inputFiles: [] } } };
       }
       return {};
     },
@@ -185,6 +188,7 @@ test("driver.attachFiles: chip never appears -> ATTACH_UPLOAD_FAILED (fail-close
     send: async (method, params = {}) => {
       if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
       if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "Runtime.evaluate" && String(params?.expression || "").includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
       if (method === "Runtime.evaluate" && String(params?.expression || "").includes("chipCount")) {
         return { result: { value: { present: false, matched: [false], chipCount: 0, chipTexts: [], inputFiles: [] } } };
       }
@@ -208,6 +212,7 @@ test("driver.attachFiles: input.files present but no chip -> still fails", async
     send: async (method, params = {}) => {
       if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
       if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "Runtime.evaluate" && String(params?.expression || "").includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
       if (method === "Runtime.evaluate" && String(params?.expression || "").includes("chipCount")) {
         return { result: { value: { present: false, matched: [false], chipCount: 0, chipTexts: [], inputFiles: ["package.json"] } } };
       }
@@ -222,4 +227,43 @@ test("driver.attachFiles: input.files present but no chip -> still fails", async
     }),
     (err) => err?.code === "ATTACH_UPLOAD_FAILED"
   );
+});
+
+
+test("D3 strict ChatGPT baseline rejects existing or unavailable attachments without mutations", async () => {
+  for (const response of [
+    { result: { value: { identityConfirmed: false, noObservedPending: true, rootCount: 1 } } },
+    { result: { value: null } },
+    { exceptionDetails: {}, result: { value: { identityConfirmed: true, noObservedPending: true } } },
+    { result: { value: { identityConfirmed: true, noObservedPending: false } } },
+  ]) {
+    const calls = [];
+    const cdp = { send: async (method, params) => { calls.push({ method, params }); return response; } };
+    await assert.rejects(attachFiles(cdp, "sess", chatgptAdapter, [path.resolve("package.json")]), { code: "ATTACH_UPLOAD_FAILED" });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "Runtime.evaluate");
+    assert.match(calls[0].params.expression, /const operation = "baseline"/);
+  }
+});
+
+test("D3 strict ChatGPT duplicate requested basenames fail before CDP", async () => {
+  let calls = 0;
+  const cdp = { send: async () => { calls += 1; throw new Error("unexpected CDP call"); } };
+  await assert.rejects(attachFiles(cdp, "sess", chatgptAdapter, [path.resolve("a/file.png"), path.resolve("b/File.png")]), { code: "ATTACH_UPLOAD_FAILED" });
+  assert.equal(calls, 0);
+});
+
+test("D3 strict ChatGPT verification cannot promote missing or malformed identity evidence", async () => {
+  for (const response of [
+    { result: { value: null } },
+    { result: { value: { present: true, sendReady: true } } },
+    { result: { value: { present: true, identityConfirmed: true, noObservedPending: false, sendReady: true } } },
+    { exceptionDetails: {}, result: { value: { present: true, identityConfirmed: true, noObservedPending: true, sendReady: true } } },
+  ]) {
+    let now = 0;
+    const diag = await verifyAttachments({ send: async () => response }, "sess", chatgptAdapter, [path.resolve("file.png")], {
+      now: () => now, sleep: async () => { now += 200; }, timeoutMs: 400, intervalMs: 200,
+    });
+    assert.equal(diag.present, false);
+  }
 });

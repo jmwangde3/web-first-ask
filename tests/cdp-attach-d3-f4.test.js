@@ -357,20 +357,20 @@ test("D3 gemini buildUploadJs no longer carries the stray sendReady block", () =
   assert.ok(!geminiAdapter.buildUploadJs().includes("sendReady"));
 });
 
-test("D3 chatgpt verify JS already verifies by name: wrong-name chip -> present false", () => {
-  const js = chatgptAdapter.buildAttachmentVerifyJs(["/tmp/bundle.zip"]);
-  const wrong = runPageJs(js, makeVerifyDocument({
-    chips: [makeElement({ text: "other.zip" })],
-    sendButtons: [makeElement()],
-  }));
-  assert.equal(wrong.present, false);
-  assert.deepEqual(wrong.matched, [false]);
-  const right = runPageJs(js, makeVerifyDocument({
-    chips: [makeElement({ text: "bundle.zip" })],
-    sendButtons: [makeElement()],
-  }));
-  assert.equal(right.present, true);
-  assert.deepEqual(right.matched, [true]);
+test("D3 ChatGPT census and verifier are read-only and generated scripts parse", () => {
+  const census = chatgptAdapter.buildAttachmentPreviewCensusJs();
+  const verify = chatgptAdapter.buildAttachmentVerifyJs(["/tmp/bundle.zip"]);
+  for (const js of [census, verify, chatgptAdapter.buildAttachmentBaselineJs()]) {
+    assert.doesNotThrow(() => new Function("document", "window", `return (${js});`));
+    assert.match(js, /composer-attachment-surface/);
+    assert.match(js, /data-attachment-thumbnail-state/);
+    assert.match(js, /aria-busy/);
+    assert.doesNotMatch(js, /group\/user-message|\.click\s*\(|dispatchEvent|setFileInputFiles|Page\.navigate|Target\.activateTarget|\bfetch\s*\(/);
+  }
+  assert.match(census, /legacyAttachmentContainerCount/);
+  assert.match(census, /readOnly: true/);
+  assert.match(verify, /identityConfirmed/);
+  assert.match(verify, /uploadCompletion/);
 });
 
 test("D3 driver.attachFiles (gemini): chip with the wrong filename fails closed with ATTACH_UPLOAD_FAILED", async () => {
@@ -1244,7 +1244,7 @@ function makeEngineDriver(overrides = {}) {
     }),
     attachFiles: async () => ({ attached: [], provider: "gemini" }),
     verifyAttachments: async () => ({
-      present: true, matched: [true], chipCount: 1,
+      present: true, identityConfirmed: true, noObservedPending: true, matched: [true], chipCount: 1,
       chipTexts: ["package.json"], sendReady: true, inputFiles: [],
     }),
     confirmAttachmentsPostSubmit: async () => ({
@@ -1476,9 +1476,10 @@ function makeChatgptPhotoChooserCdp({ emitChooserOnClick = true, menuMatchCount 
             visibleLabels: menuMatchCount ? ["添加照片"] : [],
           } } };
         }
+        if (expression.includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
         if (expression.includes("chipCount")) {
           return { result: { value: {
-            present: true, matched: [true], visibleMatched: [true], chipCount: 1,
+            present: true, identityConfirmed: true, noObservedPending: true, matched: [true], visibleMatched: [true], chipCount: 1,
             chipVisibleCount: 1, chipTexts: ["photo.png"], sendReady: true, inputFiles: [],
           } } };
         }
@@ -1630,9 +1631,10 @@ test("D3 ChatGPT mixed document+image batch keeps the document path and uses the
         if (expression.includes("__wfaFileInputDescribe__")) {
           return { result: { value: { matchedCount: 1, totalFileInputs: 1, target: { disabled: false } } } };
         }
+        if (expression.includes('const operation = "baseline"')) return { result: { value: { identityConfirmed: true, noObservedPending: true } } };
         if (expression.includes("chipCount")) {
           return { result: { value: {
-            present: true, matched: [true], visibleMatched: [true], chipCount: 1,
+            present: true, identityConfirmed: true, noObservedPending: true, matched: [true], visibleMatched: [true], chipCount: 1,
             chipVisibleCount: 1, chipTexts: ["verified"], sendReady: true, inputFiles: [],
           } } };
         }
@@ -1670,6 +1672,15 @@ test("D3 ChatGPT mixed document+image batch keeps the document path and uses the
   assert.equal(result.uploadEvidence.length, 1);
   assert.equal(result.uploadEvidence[0].chooser.backendNodeId, 777);
   assert.deepEqual(result.uploadEvidence[0].fileNames, ["photo.png"]);
+  const probes = calls.filter((call) => call.method === "Runtime.evaluate" && call.params.expression?.includes("__wfaChatgptAttachmentIdentity__"))
+    .map((call) => ({ operation: /const operation = "(.*?)";/.exec(call.params.expression)[1],
+      expected: JSON.parse(/const expected = (.*);/.exec(call.params.expression)[1]).map((entry) => entry.label) }));
+  assert.deepEqual(probes, [
+    { operation: "baseline", expected: [] },
+    { operation: "verify", expected: ["notes.txt"] },
+    { operation: "baseline", expected: ["notes.txt"] },
+    { operation: "verify", expected: ["notes.txt", "photo.png"] },
+  ]);
   const setters = calls.filter((call) => call.method === "DOM.setFileInputFiles");
   assert.equal(setters.length, 2);
   assert.deepEqual(setters[0].params.files, [documentFile]);
@@ -1718,5 +1729,27 @@ test("D3 ChatGPT image chooser fails closed when no photo chooser event or unamb
     assert.equal(mock.calls.some((call) => call.method === "Page.setInterceptFileChooserDialog" && call.params.enabled === false), true);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("D3 strict ChatGPT pre-submit gate refuses missing, ambiguous or pending verification before send intent", async () => {
+  for (const result of [null, undefined,
+    { present: true, identityConfirmed: false, noObservedPending: true, sendReady: true },
+    { present: true, identityConfirmed: true, noObservedPending: false, sendReady: true },
+    { present: true, identityConfirmed: true, noObservedPending: true, sendReady: false },
+  ]) {
+    await withTempDir(async (home) => {
+      const { driver, counters } = makeEngineDriver({ verifyAttachments: result === undefined ? undefined : async () => result });
+      let intents = 0;
+      const deps = { ...makeEngineDeps(driver), onSendIntent: async () => { intents += 1; } };
+      const turn = await runCdpTurn({ provider: "chatgpt", prompt: "offline fixture", home, files: [path.resolve("package.json")], deps });
+      assert.equal(turn.status, "failed");
+      assert.equal(turn.reason, "ATTACH_UPLOAD_FAILED");
+      assert.equal(turn.evidence.stage, "pre_submit_reverify");
+      assert.equal(turn.sendCommittedAt, undefined);
+      assert.equal(counters.submitted, 0);
+      assert.equal(intents, 0);
+    });
   }
 });

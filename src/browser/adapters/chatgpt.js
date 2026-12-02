@@ -205,129 +205,334 @@ const attachmentNameMatchJs = `
   };
 `;
 
-// 附件成功判据（2026-11-24 真机）：setFileInputFiles 后 React 读文件进 state 并清空
-// input.files；composer 出现 class 含 composer-attachment 的 chip，innerText 含文件名。
-// 用 chip 判成功，input.files 仅诊断（清空后恒为 0，不可作判据）。
-export const attachmentChipSelector = '[class*="composer-attachment"], [data-testid*="composer-attachment"]';
-export function buildAttachmentVerifyJs(fileNames) {
-  const LF = String.fromCharCode(10);
-  const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
+// The 2026-12-02 live evidence identifies one labelled surface per file.
+// Nested decorative surfaces and input.files are not attachment receipts.
+export const attachmentChipSelector = '.composer-attachment-surface[aria-label]';
+
+// D3 review diagnostic (2026-12-01): the v6 live report proved that the
+// trusted chooser event and DOM.setFileInputFiles can both succeed while
+// ChatGPT's image preview nodes contain no filename text. This census is
+// deliberately read-only and is NOT an attachment-success predicate. It
+// records the structure and the exact identity signals used by the current
+// pre-submit gate, without asserting upload completion.
+// Capture composer filename labels and thumbnail metadata; image URLs,
+// prompt contents and conversation history are intentionally omitted.
+export function buildAttachmentPreviewCensusJs() {
+  const editorSelector = '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea#mobile-composer-prompt, [role="textbox"][contenteditable="true"]';
+  const candidateSelector = '.composer-attachment-surface, [class~="group/composer-attachment"], button[aria-label]';
+  const surfaceSelector = '.composer-attachment-surface';
   return `(() => {
-  const bases = ${JSON.stringify(bases)};
-  const chips = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
-  const texts = chips.map((el) => String((el && (el.innerText || el.textContent)) || "").trim());
-${attachmentNameMatchJs}
-  const matched = bases.map((b) => texts.some((t) => nameMatches(t, b)));
-  // R27 item 1 — the verify verdict and the diagnostics now share ONE
-  // visibility predicate. Before this, the verdict counted any chip in
-  // the DOM (no rect / style check at all) while the r26 live failure
-  // (chipCount=4, matched=[true], sendReady=false) was reported as
-  // "chip not visible": the message blamed the chip when the send button
-  // was the not-ready half. A chip counts as visible only when it has a
-  // non-zero rect AND its computed style is not display:none /
-  // visibility:hidden|collapse / opacity:0. When getComputedStyle is
-  // unavailable the style half is unknown, not a failure — only the rect
-  // half then decides (this keeps the check usable in stubbed DOMs).
-  // inViewport is diagnostic only: a chip scrolled out of view is still
-  // attached, so it never flips present.
-  const describeChipVisibility = (el) => {
-    let rect = null;
+  const editorSelector = ${JSON.stringify(editorSelector)};
+  const candidateSelector = ${JSON.stringify(candidateSelector)};
+  const surfaceSelector = ${JSON.stringify(surfaceSelector)};
+  const rectOf = (el) => {
     try {
-      const r = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : null;
-      if (r) rect = { x: Math.round(r.x != null ? r.x : (r.left || 0)), y: Math.round(r.y != null ? r.y : (r.top || 0)), width: Math.round(r.width || 0), height: Math.round(r.height || 0) };
-    } catch (e) {}
-    let display = null;
-    let visibility = null;
-    let opacity = null;
+      const r = el && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      return r ? {
+        x: Math.round(Number(r.x != null ? r.x : r.left || 0)),
+        y: Math.round(Number(r.y != null ? r.y : r.top || 0)),
+        width: Math.round(Number(r.width || 0)),
+        height: Math.round(Number(r.height || 0)),
+      } : null;
+    } catch (e) { return null; }
+  };
+  const classOf = (el) => {
+    const value = el && el.className;
+    return String(typeof value === "string" ? value : (value && value.baseVal) || "").slice(0, 240);
+  };
+  const attr = (el, name) => {
+    try { return typeof el.getAttribute === "function" ? el.getAttribute(name) : null; }
+    catch (e) { return null; }
+  };
+  const styleOf = (el) => {
     try {
-      const cs = (typeof window !== "undefined" && typeof window.getComputedStyle === "function") ? window.getComputedStyle(el) : null;
-      if (cs) { display = (cs.display != null ? String(cs.display) : null); visibility = (cs.visibility != null ? String(cs.visibility) : null); opacity = (cs.opacity != null ? String(cs.opacity) : null); }
-    } catch (e) {}
-    const rectOk = Boolean(rect && rect.width > 0 && rect.height > 0);
-    const styleOk = (display === null || display !== "none") && (visibility === null || (visibility !== "hidden" && visibility !== "collapse")) && (opacity === null || (opacity !== "0" && opacity !== "0.0"));
+      const s = typeof window !== "undefined" && typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      return s ? { display: s.display || null, visibility: s.visibility || null, opacity: s.opacity || null, backgroundImageKind: s.backgroundImage && s.backgroundImage !== "none" ? (s.backgroundImage.includes("url(") ? "url" : "other") : "none" } : null;
+    } catch (e) { return null; }
+  };
+  const visibleOf = (el) => {
+    const r = rectOf(el);
+    const s = styleOf(el);
+    const rectVisible = Boolean(r && r.width > 0 && r.height > 0);
+    const styleVisible = !s || (s.display !== "none" && s.visibility !== "hidden" && s.visibility !== "collapse" && s.opacity !== "0" && s.opacity !== "0.0");
     let inViewport = null;
     try {
-      if (rect && typeof window !== "undefined" && Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight)) {
-        inViewport = rect.x < window.innerWidth && (rect.x + rect.width) > 0 && rect.y < window.innerHeight && (rect.y + rect.height) > 0;
+      if (r && Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight)) {
+        inViewport = r.x < window.innerWidth && r.x + r.width > 0 && r.y < window.innerHeight && r.y + r.height > 0;
       }
     } catch (e) {}
-    return { rect, display, visibility, opacity, inViewport, visible: rectOk && styleOk };
+    return { visible: rectVisible && styleVisible, inViewport, rect: r, style: s };
   };
-  const chipVisibility = chips.map((el) => describeChipVisibility(el));
-  const chipVisibleCount = chipVisibility.filter((v) => v.visible).length;
-  const visibleMatched = bases.map((b) => texts.some((t, i) => chipVisibility[i] && chipVisibility[i].visible && nameMatches(t, b)));
-  const input = document.querySelector(${JSON.stringify(fileInputSelector)});
-  const sendBtns = [...document.querySelectorAll(${JSON.stringify(sendSelector)})];
-  const isVisible = (el) => {
-    if (!el) return false;
-    const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-    return !r || (r.width > 0 && r.height > 0);
+  const srcScheme = (value) => {
+    const text = String(value || "");
+    const match = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+    return match ? match[1].toLowerCase() : (text ? "relative-or-opaque" : null);
   };
-  const sendReady = sendBtns.some((b) => isVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
+  const describe = (el) => {
+    const v = visibleOf(el);
+    const imageElements = [];
+    if (String(el && el.tagName || "").toLowerCase() === "img") imageElements.push(el);
+    if (el && typeof el.querySelectorAll === "function") imageElements.push(...el.querySelectorAll("img"));
+    const images = imageElements.slice(0, 6).map((img) => {
+      const iv = visibleOf(img);
+      return { rect: iv.rect, visible: iv.visible, srcScheme: srcScheme(img.currentSrc || img.src), naturalWidth: Number(img.naturalWidth || 0), naturalHeight: Number(img.naturalHeight || 0), hasAlt: Boolean(attr(img, "alt")), alt: attr(img, "alt") };
+    });
+    const children = el && el.children ? [...el.children].slice(0, 8).map((child) => ({ tag: String(child.tagName || "").toLowerCase(), className: classOf(child), rect: rectOf(child) })) : [];
+    const ancestors = [];
+    let parent = el && el.parentElement;
+    while (parent && parent !== scope && ancestors.length < 6) {
+      ancestors.push({ tag: String(parent.tagName || "").toLowerCase(), className: classOf(parent), rect: rectOf(parent) });
+      parent = parent.parentElement;
+    }
+    return {
+      tag: String(el && el.tagName || "").toLowerCase(),
+      className: classOf(el),
+      testId: attr(el, "data-testid"),
+      role: attr(el, "role"),
+      hasAriaLabel: Boolean(attr(el, "aria-label")),
+      ariaLabelLength: String(attr(el, "aria-label") || "").length,
+      ariaLabel: attr(el, "aria-label"),
+      dataState: attr(el, "data-state"),
+      ariaBusy: attr(el, "aria-busy"),
+      thumbnailSource: attr(el, "data-attachment-thumbnail-source"),
+      thumbnailState: attr(el, "data-attachment-thumbnail-state"),
+      hasTitle: Boolean(attr(el, "title")),
+      titleLength: String(attr(el, "title") || "").length,
+      textLength: String((el && (el.innerText || el.textContent)) || "").trim().length,
+      visible: v.visible,
+      inViewport: v.inViewport,
+      rect: v.rect,
+      style: v.style,
+      childCount: el && el.children ? el.children.length : 0,
+      children,
+      ancestors,
+      images,
+    };
+  };
+  const visibleEditors = [...document.querySelectorAll(editorSelector)].filter((el) => visibleOf(el).visible);
+  const activeEditor = visibleEditors.length === 1 ? visibleEditors[0] : null;
+  const editorAncestors = [];
+  let editorParent = activeEditor && activeEditor.parentElement;
+  while (editorParent && editorAncestors.length < 8) {
+    editorAncestors.push({ tag: String(editorParent.tagName || "").toLowerCase(), className: classOf(editorParent), rect: rectOf(editorParent) });
+    editorParent = editorParent.parentElement;
+  }
+  const form = activeEditor && typeof activeEditor.closest === "function" ? activeEditor.closest("form") : null;
+  const scope = form || null;
+  const candidates = scope ? [...scope.querySelectorAll(candidateSelector)].filter((el) => (el.matches(surfaceSelector) || el.classList.contains("group/composer-attachment")) || /^(移除|Remove)/.test(attr(el, "aria-label") || "")) : [];
+  const surfaces = scope ? [...scope.querySelectorAll(surfaceSelector)] : [];
+  const visibleSurfaces = surfaces.filter((el) => visibleOf(el).visible);
+  const uniqueRects = [];
+  for (const el of visibleSurfaces) {
+    const r = rectOf(el);
+    if (!r) continue;
+    const key = [r.x, r.y, r.width, r.height].join(":");
+    if (!uniqueRects.includes(key)) uniqueRects.push(key);
+  }
+  const fileInputs = scope ? [...scope.querySelectorAll('input[type="file"]')].slice(0, 16).map((input) => {
+    const v = visibleOf(input);
+    return { accept: attr(input, "accept"), ariaLabel: attr(input, "aria-label"), multiple: Boolean(input.multiple), disabled: Boolean(input.disabled), filesCount: input.files ? input.files.length : null, visible: v.visible, rect: v.rect };
+  }) : [];
   return {
-    present: chips.length > 0 && visibleMatched.every(Boolean) && sendReady,
-    matched,
-    visibleMatched,
-    chipCount: chips.length,
-    chipVisibleCount,
-    chipTexts: texts.slice(0, 8),
-    chipVisibility: chipVisibility.slice(0, 8),
-    sendReady,
-    inputFiles: input && input.files ? [...input.files].map((f) => f.name) : [],
+    readOnly: true,
+    visibilityState: typeof document.visibilityState === "string" ? document.visibilityState : null,
+    hidden: Boolean(document.hidden),
+    visibleEditorCount: visibleEditors.length,
+    activeComposerResolved: Boolean(activeEditor && form),
+    editorAncestors,
+    composer: {
+      formPresent: Boolean(form),
+      legacyAttachmentContainerCount: scope ? scope.querySelectorAll('[class*="ComposerLayoutAttachments"]').length : 0,
+      candidateCount: candidates.length,
+      surfaceCount: surfaces.length,
+      visibleSurfaceCount: visibleSurfaces.length,
+      uniqueVisibleSurfaceRectCount: uniqueRects.length,
+      uniqueVisibleSurfaceRects: uniqueRects.slice(0, 20),
+      candidates: candidates.slice(0, 40).map(describe),
+    },
+    fileInputs,
+    identity: (${inspectAttachmentComposer.toString()})(${JSON.stringify(editorSelector)}, ${JSON.stringify(sendSelector)}).evidence,
   };
 })()`;
 }
 
-// R27 item 3 — remove the leftover chips of THIS attach only, after a
-// verify failure left them in the composer (r26 live: the failed attach's
-// chip stayed behind and the verifier had to remove it by hand). Only
-// chips whose text matches one of this attach's basenames (same
-// nameMatches as the verify, so an ellipsis-truncated chip is still
-// recognised) are touched; every other chip is left alone. Removal uses
-// the chip's own remove control when one is found (ChatGPT's is labelled
-// "移除 <filename>"); otherwise the chip node itself is removed. The
-// return is diagnostic only — the driver treats a failure here as silent
-// (leftoverCleanup null) and never turns it into a new ask failure.
-export function buildRemoveAttachmentChipsJs(fileNames) {
-  const bases = fileNames.map((fp) => String(fp).split(/[\\/]/).pop());
-  return `(() => {
-  // __wfaRemoveAttachmentChips__
-  const bases = ${JSON.stringify(bases)};
-  const textOf = (el) => String((el && (el.innerText || el.textContent)) || "").trim();
-${attachmentNameMatchJs}
-  const labelOf = (el) => {
-    const attr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
-    return [el.innerText, el.textContent, attr("aria-label"), attr("title")].filter(Boolean).join(" ");
+// D3 (2026-12-02): inspect the active composer's actual per-file identity
+// nodes, not the nested surfaces or text of the whole page. This function
+// runs in the page; keep it self-contained so the same census is used by
+// preflight, verification and the read-only diagnostic tool.
+function inspectAttachmentComposer(editorSelector, sendSelector) {
+  const surfaceSelector = '.composer-attachment-surface';
+  const groupSelector = '[class~="group/composer-attachment"]';
+  const pendingSelector = '[aria-busy="true"], [role="progressbar"], progress';
+  const all = (node, selector) => [...node.querySelectorAll(selector)];
+  const attr = (node, key) => node.getAttribute(key);
+  const rectOf = (node) => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return { x, y, width, height };
   };
-  const isRemoveControl = (el) => /移除|Remove|remove|close|Close|关闭|删除|Delete/i.test(labelOf(el));
-  let removed = 0;
-  const removedFileNames = [];
-  for (const chip of [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})]) {
-    const text = textOf(chip);
-    const hit = bases.find((b) => nameMatches(text, b));
-    if (!hit) continue;
-    let clicked = false;
-    try {
-      const controls = (typeof chip.querySelectorAll === "function") ? [...chip.querySelectorAll("button, [role=\\"button\\"]")] : [];
-      const btn = controls.find(isRemoveControl) || null;
-      if (btn && typeof btn.click === "function") { btn.click(); clicked = true; }
-    } catch (e) {}
-    if (!clicked) {
-      try { if (typeof chip.remove === "function") chip.remove(); } catch (e) {}
+  const visibility = (node, allowTransparentSelf = false) => {
+    const rect = rectOf(node);
+    const style = window.getComputedStyle(node);
+    let visible = rect.width > 0 && rect.height > 0;
+    for (let el = node; el; el = el.parentElement) {
+      const s = window.getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' ||
+          (Number(s.opacity) === 0 && !(el === node && allowTransparentSelf)) ||
+          el.hidden || attr(el, 'aria-hidden') === 'true') visible = false;
     }
-    removed += 1;
-    if (removedFileNames.indexOf(hit) === -1) removedFileNames.push(hit);
+    return { rect, display: style.display, visibility: style.visibility, opacity: style.opacity,
+      inViewport: rect.x < window.innerWidth && rect.x + rect.width > 0 &&
+        rect.y < window.innerHeight && rect.y + rect.height > 0, visible };
+  };
+  const editors = all(document, editorSelector).filter((el) => visibility(el).visible);
+  const scope = editors.length === 1 ? editors[0].closest('form') : null;
+  const issues = [];
+  const units = [];
+  const surfaces = scope ? all(scope, surfaceSelector) : [];
+  const candidates = scope ? all(scope, '[class*="composer-attachment"]') : [];
+  const roots = surfaces.filter((el) => el.hasAttribute('aria-label'));
+  const removeControls = scope ? all(scope, 'button[aria-label]').filter((el) =>
+    /^(?:移除|Remove(?:\s|[“"]))/u.test(attr(el, 'aria-label') || '')) : [];
+  if (!scope) issues.push('active_composer_not_unique');
+  const pendingCount = scope ? all(scope, pendingSelector).length + Number(scope.matches(pendingSelector)) : 0;
+  const names = new Set();
+  const rects = new Set();
+  for (const root of roots) {
+    const label = attr(root, 'aria-label');
+    const image = root.matches('[role="button"][aria-haspopup="dialog"]');
+    const unit = image ? root : root.closest(groupSelector);
+    const kind = image ? 'image' : 'document';
+    if (!label || !unit || !scope.contains(unit) ||
+        (!image && (!root.matches('button') || unit === root)) ||
+        roots.some((other) => other !== root && (other.contains(root) || unit.contains(other)))) {
+      issues.push('ambiguous_attachment_root');
+      continue;
+    }
+    const vis = visibility(unit);
+    if (!vis.visible || !visibility(root, !image).visible) issues.push('hidden_attachment');
+    const rectKey = JSON.stringify(vis.rect);
+    if (rects.has(rectKey) || units.some((other) => other.unit.contains(unit) || unit.contains(other.unit))) {
+      issues.push('overlapping_attachment_identity');
+    }
+    rects.add(rectKey);
+    if (names.has(label)) issues.push('duplicate_attachment_label');
+    names.add(label);
+    const images = all(unit, 'img');
+    const textLabels = image ? [] : all(unit, 'span.truncate').map((el) => (el.textContent || '').trim());
+    const previewImageReady = image ? images.length === 1 && visibility(images[0]).visible &&
+      attr(images[0], 'alt') === label && images[0].complete &&
+      images[0].naturalWidth > 0 && images[0].naturalHeight > 0 : null;
+    if (image ? !previewImageReady : textLabels.length !== 1 || textLabels[0] !== label) {
+      issues.push('attachment_identity_channels_disagree');
+    }
+    // The two observed remove-label formats differ. Match the complete
+    // label within this unit; never identify a file by a substring.
+    const removeLabels = image
+      ? [`移除“${label}”`, `Remove “${label}”`, `Remove "${label}"`]
+      : [`移除 ${label}`, `Remove ${label}`];
+    const controls = removeControls.filter((el) => unit.contains(el));
+    const remove = controls.length === 1 && removeLabels.includes(attr(controls[0], 'aria-label'))
+      ? controls[0] : null;
+    if (!remove) issues.push('attachment_remove_control_not_unique');
+    const thumbnailStates = all(unit, '[data-attachment-thumbnail-state]').map((el) => ({
+      source: attr(el, 'data-attachment-thumbnail-source'), state: attr(el, 'data-attachment-thumbnail-state'),
+    }));
+    units.push({ unit, root, remove, label, kind, visibility: vis, textLabels,
+      imageAlts: images.map((img) => attr(img, 'alt')),
+      previewImageReady, thumbnailStates, rootState: attr(root, 'data-state') });
   }
-  let remainingMatched = 0;
-  try {
-    const still = [...document.querySelectorAll(${JSON.stringify(attachmentChipSelector)})];
-    for (const el of still) {
-      const t = textOf(el);
-      if (bases.some((b) => nameMatches(t, b))) remainingMatched += 1;
+  // Nested decoration is allowed, but every surface/group and every remove
+  // control must belong to exactly one recognized unit. Do not discard
+  // hidden/extra roots to make the requested set match.
+  for (const node of candidates) {
+    if (units.filter(({ unit }) => unit.contains(node)).length !== 1) issues.push('unowned_attachment_surface');
+  }
+  for (const control of removeControls) {
+    if (units.filter(({ remove }) => remove === control).length !== 1) issues.push('unowned_remove_control');
+  }
+  const thumbnailNotReady = units.some(({ thumbnailStates }) =>
+    thumbnailStates.some(({ state }) => state !== 'ready'));
+  const visibleSendButtons = scope ? all(scope, sendSelector).filter((el) => visibility(el).visible) : [];
+  const sendReady = visibleSendButtons.length === 1 && !visibleSendButtons[0].disabled &&
+    attr(visibleSendButtons[0], 'aria-disabled') !== 'true';
+  const evidence = {
+    activeComposerResolved: Boolean(scope), visibleEditorCount: editors.length,
+    issues: [...new Set(issues)], surfaceCount: surfaces.length, rootCount: roots.length,
+    removeControlCount: removeControls.length, pendingCount, thumbnailNotReady, sendReady,
+    // Thumbnail readiness and a decoded local image are NOT upload receipts.
+    // The captured page has no positive upload-completion signal.
+    uploadCompletion: pendingCount > 0 ? 'pending' : 'unknown',
+    attachments: units.map(({ unit, root, remove, ...record }) => ({
+      ...record, removeLabel: remove ? attr(remove, 'aria-label') : null,
+    })),
+  };
+  return { units, evidence };
+}
+
+function expectedAttachmentLabels(fileNames) {
+  return fileNames.map((fp) => ({
+    label: String(fp).split(/[\\/]/).pop(), kind: isImageAttachment(fp) ? 'image' : 'document',
+  }));
+}
+
+function attachmentIdentityExpression(fileNames, operation) {
+  const expected = expectedAttachmentLabels(fileNames);
+  return `(() => {
+    // __wfaChatgptAttachmentIdentity__
+    const operation = ${JSON.stringify(operation)};
+    const expected = ${JSON.stringify(expected)};
+    const { units, evidence } = (${inspectAttachmentComposer.toString()})(${JSON.stringify(editorSelector)}, ${JSON.stringify(sendSelector)});
+    const distinctExpected = expected.every(({ label }) => label) &&
+      new Set(expected.map(({ label }) => label.toLowerCase())).size === expected.length;
+    const hits = expected.map(({ label, kind }) => units.filter((u) => u.label === label && u.kind === kind));
+    const matched = hits.map((items) => items.length === 1);
+    const visibleMatched = hits.map((items) => items.length === 1 && items[0].visibility.visible);
+    const identityConfirmed = distinctExpected && evidence.issues.length === 0 &&
+      units.length === expected.length && visibleMatched.every(Boolean);
+    const noObservedPending = evidence.pendingCount === 0 && !evidence.thumbnailNotReady;
+    return {
+      ...evidence, identityConfirmed, noObservedPending,
+      // 'present' is the existing PRE-SUBMIT gate, not an upload-completion
+      // assertion. Retain the positive send-button gate and veto observed
+      // pending state; expose unknown upload completion separately.
+      present: operation === 'verify' && expected.length > 0 && identityConfirmed && noObservedPending && evidence.sendReady,
+      matched, visibleMatched, chipCount: evidence.rootCount,
+      chipVisibleCount: units.filter((u) => u.visibility.visible).length,
+      chipTexts: units.map((u) => u.label), chipVisibility: units.map((u) => u.visibility),
+    };
+  })()`;
+}
+
+export function buildAttachmentBaselineJs(fileNames = []) {
+  return attachmentIdentityExpression(fileNames, 'baseline');
+}
+
+export function buildAttachmentVerifyJs(fileNames) {
+  return attachmentIdentityExpression(fileNames, 'verify');
+}
+
+export function buildRemoveAttachmentChipsJs(fileNames) {
+  const expected = expectedAttachmentLabels(fileNames);
+  return `(() => {
+    const expected = ${JSON.stringify(expected)};
+    const inspect = () => (${inspectAttachmentComposer.toString()})(${JSON.stringify(editorSelector)}, ${JSON.stringify(sendSelector)});
+    const { units, evidence } = inspect();
+    const matches = (u) => expected.some((e) => e.label === u.label && e.kind === u.kind);
+    const safe = expected.every(({ label }) => label) &&
+      new Set(expected.map(({ label }) => label.toLowerCase())).size === expected.length &&
+      evidence.issues.length === 0 && evidence.pendingCount === 0 && !evidence.thumbnailNotReady &&
+      units.every(matches);
+    const attemptedFileNames = [];
+    if (safe) for (const u of units) {
+      if (u.remove.isConnected) { u.remove.click(); attemptedFileNames.push(u.label); }
     }
-  } catch (e) {}
-  return { removed, removedFileNames, remainingMatched };
-})()`;
+    const after = inspect();
+    const remainingMatched = after.units.filter(matches).length;
+    const removedFileNames = after.evidence.issues.length === 0
+      ? attemptedFileNames.filter((name) => !after.units.some((u) => u.label === name)) : [];
+    return { removed: removedFileNames.length, removedFileNames, remainingMatched,
+      attemptedFileNames, cleanupRefused: !safe, cleanupUnverified: after.evidence.issues.length > 0 };
+  })()`;
 }
 
 // D3 提交后确认（2026-11-26）：与 gemini.js 同形——提交后 composer chip 已
@@ -1221,7 +1426,7 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
       if (sidebarScroll.restored) {
         scroll.restoredToTop = true;
         try { scroll.targetVisibleAfterRestore = Boolean(findSidebarLink()); } catch (e) {}
-        try { scroll.targetInDomAfterRestore = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => a.getAttribute("href") === beforePath); } catch (e) {}
+        try { scroll.targetInDomAfterRestore = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => matchesTargetLink(a)); } catch (e) {}
       }
       return Object.keys(scroll).length ? { scroll } : null;
     };
@@ -1229,18 +1434,22 @@ function deleteSidebarScrollJs({ maxScrolls = 5, throttleMs = 500, graceMs = 300
 `;
 }
 
-// 目标绑定 + beforePath/beforeTitle + 侧边栏链接查找 (旧单次 evaluate 的
-// try 开头, 一字不动). 阶段二也用它做目标绑定与删除验证.
+// Shared target binding and sidebar lookup for the phased and legacy paths.
+// Phase two also uses this binding before deletion verification.
 function deleteMenuButtonLookupHeadJs(targetUrl, scrollOpts) {
-  return `    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
-    if (location.pathname.indexOf(expectedPath) !== 0) {
+  return `    // D16: a path prefix or stale aria-current marker is not conversation identity.
+    // Accept trailing-slash aliases only, as the local conversation store does.
+    const normalizePath = (path) => path.replace(/\\/+$/, "");
+    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
+    if (normalizePath(location.pathname) !== normalizePath(expectedPath)) {
       return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
     }
     const beforePath = location.pathname;
     const beforeTitle = document.title;
+    const matchesTargetLink = (a) => normalizePath(a.getAttribute("href") || "") === normalizePath(expectedPath);
     const findSidebarLink = () => {
       const links = [...document.querySelectorAll('a[href^="/c/"]')];
-      return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
+      return links.find((a) => matchesTargetLink(a) && isVisible(a)) || null;
     };
 ${deleteSidebarScrollJs(scrollOpts)}
 `;
@@ -1253,8 +1462,6 @@ ${deleteSidebarScrollJs(scrollOpts)}
 // 使单次探针在按钮缺失时最多等 ~1s 而不是 14s.
 function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs = 4000 } = {}) {
   return `    const link = await waitFor(() => {
-      const active = [...document.querySelectorAll('a[aria-current="page"][href^="/c/"]')].filter(isVisible);
-      if (active.length === 1) return active[0];
       const found = findSidebarLink();
       if (found) return found;
       // R32: remember whether the target href is in the DOM at all on
@@ -1265,7 +1472,7 @@ function deleteMenuButtonLookupBodyJs({ linkTimeoutMs = 10000, buttonTimeoutMs =
       // visibility check above still decides what counts as found.
       if (!sidebarScroll.targetSeen) {
         try {
-          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => a.getAttribute("href") === beforePath);
+          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => matchesTargetLink(a));
         } catch (e) {}
       }
       // R30: the sidebar lazy-loads — a session below the first screen is
@@ -1917,7 +2124,7 @@ export function buildDeleteMenuPollJs(targetUrl, preClickMenuToken, menuButton =
 export function buildDeleteConversationJs(targetUrl) {
   // 三方审核合并实现（Gemini + agy，2026-11-24）：
   // 1) 目标绑定：location.pathname 必须匹配 targetUrl 的 path，否则拒绝。
-  // 2) 入口：侧边栏当前会话项（aria-current=page，唯一可见），回退精确 href。
+  // 2) 入口：侧边栏中 href 与目标路径严格一致的可见会话项（仅允许末尾斜杠别名）。
   //    菜单按钮只在当前会话项自己的容器内找（r14 item 2：容器内除本会话
   //    外不得有其他 a[href^="/c/"]），不做跨会话的祖先子树横扫。
   //    r16 item 3 兜底：容器内无可见按钮时，在同一容器内按更宽的标签
@@ -2017,27 +2224,15 @@ export function buildDeleteConversationJs(targetUrl) {
     }
   };
   try {
-    const expectedPath = new URL(${JSON.stringify(targetUrl)}).pathname;
-    if (location.pathname.indexOf(expectedPath) !== 0) {
-      return { success: false, reason: "target_url_mismatch", expected: expectedPath, actual: location.pathname };
-    }
-    const beforePath = location.pathname;
-    const beforeTitle = document.title;
-    const findSidebarLink = () => {
-      const links = [...document.querySelectorAll('a[href^="/c/"]')];
-      return links.find((a) => a.getAttribute("href") === beforePath && isVisible(a)) || null;
-    };
-${deleteSidebarScrollJs()}
+${deleteMenuButtonLookupHeadJs(targetUrl)}
     const link = await waitFor(() => {
-      const active = [...document.querySelectorAll('a[aria-current="page"][href^="/c/"]')].filter(isVisible);
-      if (active.length === 1) return active[0];
       const found = findSidebarLink();
       if (found) return found;
       // R32: 与阶段一同一份出现记录 (见 deleteMenuButtonLookupBodyJs) —
       // 目标 href 在某次轮询时是否已在 DOM 里 (即使当时不可见).
       if (!sidebarScroll.targetSeen) {
         try {
-          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => a.getAttribute("href") === beforePath);
+          sidebarScroll.targetSeen = [...document.querySelectorAll('a[href^="/c/"]')].some((a) => matchesTargetLink(a));
         } catch (e) {}
       }
       // R30: 与阶段一同一份滚动逻辑 (deleteSidebarScrollJs) — 侧边栏懒加

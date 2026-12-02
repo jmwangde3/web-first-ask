@@ -289,3 +289,72 @@ test("ADOPT refuses missing port without rewriting the lock", async () => {
 test("invalid caller mode throws INVALID_ARGUMENT", async () => {
   await assert.rejects(recoverBrowser({ mode: "invalid" }), { code: "INVALID_ARGUMENT" });
 });
+
+// D10/D21: never publish a new lock for an endpoint that was not verified.
+test("D21 initial CDP browser path conflict refuses adoption without killing", async () => {
+  for (const lock of [{ status: "ok", lock: ready }, { status: "ok", lock: launching }, { status: "missing", lock: null }]) {
+    const ctx = injectedRecovery(lock, {
+      probeProfileLock: () => "held", findProfileOwner: () => processInfo,
+      cdpProbe: () => ({ ok: true, browser: "Chrome/158", webSocketDebuggerUrl: "ws://127.0.0.1:39123/devtools/browser/other" }),
+    });
+    const out = await recoverBrowser({ home: "/tmp/wfa-fake", hasUncollectedWork: false, probes: ctx.probes });
+    assert.equal(out.action, "RECOVERY_REQUIRED");
+    assert.equal(out.reason, "cdp_endpoint_mismatch");
+    assert.equal(out.chrome, null);
+    assert.deepEqual(ctx.events, []);
+  }
+});
+
+test("D21 adoption rejects a changed active port or browser path before publication", async () => {
+  for (const changed of [{ ...active, port: 39124 }, { ...active, wsPath: "/devtools/browser/other" }]) {
+    let reads = 0;
+    const ctx = injectedRecovery({ status: "ok", lock: ready }, {
+      readDevToolsActivePort: () => (++reads === 1 ? active : changed),
+    });
+    const out = await recoverBrowser({ home: "/tmp/wfa-fake", probes: ctx.probes });
+    assert.equal(out.reason, "adopt_endpoint_changed");
+    assert.equal(out.chrome, null);
+    assert.deepEqual(ctx.events, []);
+  }
+});
+
+test("D21 ready and launching adoption require a known listening PID", async () => {
+  for (const lock of [ready, launching]) {
+    const ctx = injectedRecovery({ status: "ok", lock }, {
+      probeProfileLock: () => "held", findProfileOwner: () => processInfo, getListeningPid: () => null,
+    });
+    const out = await recoverBrowser({ home: "/tmp/wfa-fake", probes: ctx.probes });
+    assert.equal(out.reason, "port_owner_mismatch");
+    assert.equal(out.chrome, null);
+    assert.deepEqual(ctx.events, []);
+  }
+});
+
+test("D21 ready adoption rechecks process, endpoint and listener before writing", async () => {
+  for (const changed of ["process", "cdp", "listener"]) {
+    let queries = 0, probes = 0, listeners = 0;
+    const ctx = injectedRecovery({ status: "ok", lock: ready }, {
+      queryProcess: () => (++queries > 1 && changed === "process" ? { ...processInfo, commandLine: "chrome --user-data-dir=/different" } : processInfo),
+      cdpProbe: () => ({ ok: true, browser: "Chrome/158", webSocketDebuggerUrl: `ws://127.0.0.1:39123/devtools/browser/${++probes > 1 && changed === "cdp" ? "other" : "abc"}` }),
+      getListeningPid: () => (++listeners > 1 && changed === "listener" ? 9999 : 4001),
+    });
+    const out = await recoverBrowser({ home: "/tmp/wfa-fake", probes: ctx.probes });
+    assert.equal(out.reason, { process: "adopt_owner_changed", cdp: "adopt_cdp_unverified", listener: "port_owner_mismatch" }[changed]);
+    assert.equal(out.chrome, null);
+    assert.deepEqual(ctx.events, []);
+  }
+});
+
+test("D21 unchanged ready endpoint is adopted with a second identity check", async () => {
+  let queries = 0, probes = 0, listeners = 0;
+  const ctx = injectedRecovery({ status: "ok", lock: ready }, {
+    queryProcess: () => { queries++; return processInfo; },
+    cdpProbe: () => { probes++; return makeProbes().cdpProbe(); },
+    getListeningPid: () => { listeners++; return 4001; },
+  });
+  const out = await recoverBrowser({ home: "/tmp/wfa-fake", probes: ctx.probes });
+  assert.equal(out.action, "ADOPT");
+  assert.deepEqual([queries, probes, listeners], [2, 2, 2]);
+  assert.deepEqual(out.chrome, { pid: 4001, port: active.port, wsPath: active.wsPath, userDataDir: out.paths.profileDir });
+  assert.deepEqual(ctx.events, ["write:ready"]);
+});

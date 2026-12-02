@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { main } from "../src/cli.js";
 import {
+  appendDebugEntry,
   DEBUG_LOG_MAX_BYTES,
   DEBUG_LOG_MAX_ENTRIES,
   debugLogPath,
@@ -169,4 +170,30 @@ test("byte cap prunes oldest first", async (t) => {
   const entries = await readDebugEntries({ home });
   assert.equal(entries.at(-1).taskId, "task-149");
   assert.ok(entries.length < 150, "oldest entries pruned to respect the byte cap");
+});
+
+
+test("oversized single entry is refused without evicting existing entries", async (t) => {
+  const home = await tempHome(t);
+  // UTF-8 bytes, not JavaScript character count, govern the cap.
+  const oversized = { kind: "repro", taskId: "界".repeat(90000), step: "test" };
+  assert.equal(await appendDebugEntry(oversized, { home }), false);
+  assert.equal((await readdir(home)).length, 0);
+  assert.equal(await recordRepro({ taskId: "existing", step: "test" }, { home }), true);
+  const before = await readFile(debugLogPath(home));
+  assert.equal(await appendDebugEntry(oversized, { home }), false);
+  assert.deepEqual(await readFile(debugLogPath(home)), before);
+});
+
+test("single entry exactly at byte cap is retained; one extra byte is refused", async (t) => {
+  const home = await tempHome(t);
+  const entry = { kind: "repro", step: "" };
+  const overhead = Buffer.byteLength(JSON.stringify(entry) + "\n", "utf8");
+  entry.step = "x".repeat(DEBUG_LOG_MAX_BYTES - overhead);
+  assert.equal(await appendDebugEntry(entry, { home }), true);
+  assert.equal((await stat(debugLogPath(home))).size, DEBUG_LOG_MAX_BYTES);
+  assert.equal(await appendDebugEntry({ ...entry, step: entry.step + "x" }, { home }), false);
+  assert.deepEqual(await readDebugEntries({ home }), [entry]);
+  assert.equal(await recordRepro({ taskId: "new", step: "replacement" }, { home }), true);
+  assert.deepEqual((await readDebugEntries({ home })).map((e) => e.taskId), ["new"]);
 });

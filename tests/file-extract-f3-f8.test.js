@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { lstat, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -367,4 +368,101 @@ test("F8 plan: non-Git checkout declines; Git checkout plans a zip retry", async
     await rm(plain, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
+});
+
+// F3: the parser accepts multiple hunks under one FILE declaration. The
+// independent verifier and extractor must preserve every accepted hunk.
+const HUNK_ONE = "ANCHOR:\n```js\nalpha\n```\nREPLACE:\n```js\nalpha changed\n```\n";
+const HUNK_TWO = "ANCHOR:\n```js\nbeta\n```\nREPLACE:\n```js\nbeta changed\n```\n";
+const MULTI_HUNK = "FILE: src/x.js\n" + HUNK_ONE + HUNK_TWO;
+
+test("F3 verify: two hunks under one FILE declaration count as two blocks", () => {
+  const report = verifyFileBlockIntegrity(MULTI_HUNK);
+  assert.equal(report.ok, true);
+  assert.equal(report.fileHeaders, 1);
+  assert.equal(report.blocks, 2);
+  assert.equal(report.fenceOpens, 4);
+  assert.equal(report.fenceCloses, 4);
+  assert.equal(report.checks.find(c => c.name === "block-count").expected, 2);
+});
+
+test("F3 extract: both hunks survive one or repeated FILE declarations, preserving CRLF", async (t) => {
+  const base = await tmpDir("wfa-f3-multi-hunk-");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const original = "alpha\r\nunchanged\r\nbeta\r\n";
+  const expected = "alpha changed\r\nunchanged\r\nbeta changed\r\n";
+  for (const [name, text] of [["one", MULTI_HUNK], ["repeated", "FILE: src/x.js\n" + HUNK_ONE + "FILE: src/x.js\n" + HUNK_TWO]]) {
+    const result = await extractFileBlocksToDisk(text, { outputDir: path.join(base, name), originals: { "src/x.js": original } });
+    assert.equal(result.blockCount, 2);
+    assert.equal(result.files.length, 1);
+    assert.equal(await readFile(path.join(result.outputDir, "src/x.js"), "utf8"), expected);
+    assert.equal(result.files[0].sha256, sha256(expected));
+    assert.equal(result.files[0].lines, 3);
+    const manifest = JSON.parse(await readFile(result.manifestPath, "utf8"));
+    assert.deepEqual(manifest.files, result.files);
+  }
+});
+
+test("F3 extract: repeated FILE headers accumulate instead of discarding the first edit", async (t) => {
+  const base = await tmpDir("wfa-f3-repeat-hunk-");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const text = "FILE: src/x.js\n" + HUNK_ONE + "FILE: src/x.js\n" + HUNK_TWO;
+  const result = await extractFileBlocksToDisk(text, { outputDir: path.join(base, "out"), originals: { "src/x.js": "alpha\nbeta\n" } });
+  assert.equal(await readFile(path.join(result.outputDir, "src/x.js"), "utf8"), "alpha changed\nbeta changed\n");
+});
+
+test("F3 extract: later missing or ambiguous anchor refuses the entire batch before writing", async (t) => {
+  const base = await tmpDir("wfa-f3-invalid-hunk-");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  for (const [name, original, code] of [["missing", "alpha\ngamma\n", "ANCHOR_NOT_FOUND"], ["ambiguous", "alpha\nbeta\nbeta\n", "ANCHOR_AMBIGUOUS"]]) {
+    const outputDir = path.join(base, name);
+    await assert.rejects(extractFileBlocksToDisk(MULTI_HUNK, { outputDir, originals: { "src/x.js": original } }), { code });
+    await assertNotExists(outputDir);
+  }
+  const outputDir = path.join(base, "truncated");
+  await assert.rejects(extractFileBlocksToDisk(MULTI_HUNK.slice(0, -4), { outputDir, originals: { "src/x.js": "alpha\nbeta\n" } }), { code: "FILE_BLOCK_INTEGRITY_FAILED" });
+  await assertNotExists(outputDir);
+});
+
+test("F3 extract: reserved manifest path and descendants refuse the entire batch", async (t) => {
+  const base = await tmpDir("wfa-f3-manifest-");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  for (const [index, name] of ["manifest.json", "Manifest.JSON", "./manifest.json/child.txt", "manifest.json\\child.txt"].entries()) {
+    const outputDir = path.join(base, String(index));
+    const text = MULTI_FILE + `\nFILE: ${name}\n\`\`\`text\nprovider content\n\`\`\`\n`;
+    await assert.rejects(extractFileBlocksToDisk(text, { outputDir }), { code: "EXTRACT_RESERVED_PATH" });
+    await assertNotExists(outputDir);
+  }
+  const result = await extractFileBlocksToDisk("FILE: src/manifest.json\n```json\n{}\n```\n", { outputDir: path.join(base, "nested") });
+  assert.equal(await readFile(path.join(result.outputDir, "src/manifest.json"), "utf8"), "{}\n");
+});
+
+test("F3 CLI extract: synthetic patch retains exact context bytes and passes git apply --check", async (t) => {
+  const base = await tmpDir("wfa-f3-cli-patch-");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const repo = path.join(base, "repo");
+  const home = path.join(base, "home");
+  const outputDir = path.join(base, "extracted");
+  const input = path.join(base, "answer.md");
+  await mkdir(repo);
+  await mkdir(home);
+  const source = "one\n\nold\n";
+  const patch = ["diff --git a/a.txt b/a.txt", "--- a/a.txt", "+++ b/a.txt", "@@ -1,3 +1,3 @@", " one", " ", "-old", "+new", ""].join("\n");
+  const answer = "FILE: change.patch\n```diff\n" + patch + "```\n";
+  await writeFile(path.join(repo, "a.txt"), source);
+  await writeFile(input, answer);
+  execFileSync("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+  const cli = fileURLToPath(new URL("../bin/wfa.js", import.meta.url));
+  const stdout = execFileSync(process.execPath, [cli, "cdp", "extract", "--input", input, "--out-dir", outputDir, "--workspace", repo, "--json"], {
+    cwd: base, env: { ...process.env, WFA_HOME: home }, encoding: "utf8", windowsHide: true,
+  });
+  const receipt = JSON.parse(stdout);
+  const extracted = path.join(outputDir, "change.patch");
+  assert.deepEqual(await readFile(extracted), Buffer.from(patch, "utf8"));
+  assert.equal(receipt.files[0].sha256, sha256(patch));
+  assert.equal(receipt.sourceSha256, sha256(answer));
+  assert.deepEqual(JSON.parse(await readFile(receipt.manifestPath, "utf8")).files, receipt.files);
+  execFileSync("git", ["apply", "--check", extracted], { cwd: repo, windowsHide: true });
+  assert.equal(await readFile(path.join(repo, "a.txt"), "utf8"), source);
+  t.diagnostic(JSON.stringify({ patchBytes: Buffer.byteLength(patch), patchSha256: sha256(patch), applyCheck: 0, repositoryUnchanged: true }));
 });

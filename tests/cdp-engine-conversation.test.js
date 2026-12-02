@@ -136,16 +136,13 @@ async function runEngine(home, conversationId, deps, extra = {}) {
   });
 }
 
-test("background mode minimizes an adopted WFA Chrome window before opening the work tab", async () => {
+test("background mode keeps the anchor tab but does not minimize the adopted WFA Chrome window", async () => {
   await withHome(async home => {
     const windowCalls = [];
     const deps = createEngineDeps({ windowCalls, ensureAnchor: true });
     const result = await runEngine(home, undefined, deps, { mode: "background" });
     assert.equal(result.status, "completed");
-    assert.deepEqual(windowCalls, [
-      { method: "Browser.getWindowForTarget", params: { targetId: "anchor-target" } },
-      { method: "Browser.setWindowBounds", params: { windowId: 77, bounds: { windowState: "minimized" } } },
-    ]);
+    assert.deepEqual(windowCalls, []);
   });
 });
 

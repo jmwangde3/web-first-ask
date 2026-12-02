@@ -45,14 +45,27 @@ export function buildDownloadRecord({ fileName, path: filePath, sizeBytes, sha25
   };
 }
 
-export async function sha256File(filePath) {
+function throwIfCancelled(signal) {
+  if (signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { code: "CANCELLED" });
+}
+
+function sameFileObservation(a, b) {
+  return a != null && b != null && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+export async function sha256File(filePath, { signal } = {}) {
+  throwIfCancelled(signal);
   const hash = createHash("sha256");
   await new Promise((resolve, reject) => {
-    const stream = createReadStream(filePath);
+    const stream = createReadStream(filePath, { signal });
     stream.on("error", reject);
     stream.on("data", (chunk) => hash.update(chunk));
     stream.on("end", resolve);
+  }).catch((error) => {
+    throwIfCancelled(signal);
+    throw error;
   });
+  throwIfCancelled(signal);
   return hash.digest("hex");
 }
 
@@ -61,7 +74,9 @@ export async function sha256File(filePath) {
 export async function verifyDownloadedFile(filePath, {
   expectedSizeBytes = null,
   expectedSha256 = null,
+  signal,
 } = {}) {
+  throwIfCancelled(signal);
   let info;
   try {
     info = await stat(filePath);
@@ -73,7 +88,8 @@ export async function verifyDownloadedFile(filePath, {
   if (!info?.isFile()) {
     throw new WfaError("DOWNLOAD_VERIFY_FAILED", `Downloaded path is not a file: ${filePath}`);
   }
-  const sha256 = await sha256File(filePath);
+  const sha256 = await sha256File(filePath, { signal });
+  throwIfCancelled(signal);
   if (expectedSizeBytes != null && info.size !== expectedSizeBytes) {
     throw new WfaError("DOWNLOAD_VERIFY_FAILED",
       `Download size mismatch for ${path.basename(filePath)}: expected ${expectedSizeBytes} bytes, got ${info.size}`, {
@@ -100,20 +116,27 @@ export async function verifyDownloadedFile(filePath, {
 // Browser.setDownloadBehavior (default browser context, no session).
 export async function enableDownloadBehavior(cdp, sessionId, downloadPath, {
   mkdir: makeDir = mkdir,
+  signal,
 } = {}) {
+  throwIfCancelled(signal);
   if (!cdp || typeof cdp.send !== "function") {
     throw new WfaError("DOWNLOAD_CAPTURE_FAILED", "A CDP client is required to enable downloads");
   }
   const absolute = path.resolve(downloadPath);
   await makeDir(absolute, { recursive: true });
+  throwIfCancelled(signal);
   try {
     await cdp.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: absolute }, sessionId);
+    throwIfCancelled(signal);
     return { downloadPath: absolute, method: "Page.setDownloadBehavior" };
   } catch (pageErr) {
+    throwIfCancelled(signal);
     try {
       await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: absolute });
+      throwIfCancelled(signal);
       return { downloadPath: absolute, method: "Browser.setDownloadBehavior" };
     } catch (browserErr) {
+      throwIfCancelled(signal);
       throw new WfaError("DOWNLOAD_CAPTURE_FAILED",
         `Could not enable downloads via Page or Browser.setDownloadBehavior: ${browserErr?.message || pageErr?.message || "unknown"}`, {
           details: {
@@ -133,20 +156,22 @@ export async function snapshotDownloadDir(downloadDir, {
   let names;
   try {
     names = await readDir(downloadDir);
-  } catch {
-    return snapshot;
+  } catch (error) {
+    throw new WfaError("DOWNLOAD_CAPTURE_FAILED", `Cannot establish download baseline for ${downloadDir}: ${error?.message || String(error)}`);
   }
   for (const name of names) {
     try {
       const info = await statFile(path.join(downloadDir, name));
       if (info?.isFile?.()) snapshot.set(name, { size: info.size, mtimeMs: info.mtimeMs });
-    } catch {}
+    } catch (error) {
+      throw new WfaError("DOWNLOAD_CAPTURE_FAILED", `Cannot establish download baseline for ${name}: ${error?.message || String(error)}`);
+    }
   }
   return snapshot;
 }
 
 // Wait for a file that was not in `before` (or changed since) to appear and
-// stay the same size across two consecutive polls. In-progress Chrome
+// stay the same size and mtime across two consecutive polls. In-progress Chrome
 // downloads live in `*.crdownload` and are ignored until the final file
 // appears; a file that never stabilises is a timeout, not a success.
 export async function waitForDownloadedFile(downloadDir, {
@@ -157,17 +182,23 @@ export async function waitForDownloadedFile(downloadDir, {
   now = () => Date.now(),
   readdir: readDir = readdir,
   stat: statFile = stat,
+  signal,
 } = {}) {
   const deadline = now() + timeoutMs;
-  const stable = new Map();
+  let stable = new Map();
+  throwIfCancelled(signal);
   while (now() < deadline) {
+    throwIfCancelled(signal);
+    const current = new Map();
     let names;
     try {
       names = await readDir(downloadDir);
     } catch (err) {
       throw new WfaError("DOWNLOAD_CAPTURE_FAILED", `Cannot list download directory ${downloadDir}: ${err?.message || String(err)}`);
     }
+    throwIfCancelled(signal);
     for (const name of [...names].sort()) {
+      throwIfCancelled(signal);
       if (isTempDownloadName(name)) continue;
       let info;
       try {
@@ -175,16 +206,20 @@ export async function waitForDownloadedFile(downloadDir, {
       } catch {
         continue;
       }
+      throwIfCancelled(signal);
       if (!info?.isFile?.() || info.size <= 0) continue;
       const prev = before.get(name);
-      if (prev && prev.size === info.size && prev.mtimeMs === info.mtimeMs) continue;
-      if (stable.get(name) === info.size) {
+      if (sameFileObservation(prev, info)) continue;
+      if (sameFileObservation(stable.get(name), info)) {
         return { fileName: name, path: path.join(downloadDir, name), sizeBytes: info.size };
       }
-      stable.set(name, info.size);
+      current.set(name, { size: info.size, mtimeMs: info.mtimeMs });
     }
+    stable = current;
+    throwIfCancelled(signal);
     await sleep(pollIntervalMs);
   }
+  throwIfCancelled(signal);
   throw new WfaError("DOWNLOAD_TIMEOUT", `No new download appeared in ${downloadDir} within ${timeoutMs}ms`);
 }
 
@@ -214,19 +249,18 @@ export async function downloadFromProvider(cdp, sessionId, adapter, {
   if (!downloadDir || typeof downloadDir !== "string") {
     throw new WfaError("DOWNLOAD_CAPTURE_FAILED", "A download directory is required to capture a provider attachment");
   }
-  if (signal?.aborted) {
-    const err = new Error("Operation cancelled");
-    err.code = "CANCELLED";
-    throw err;
-  }
+  throwIfCancelled(signal);
 
-  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
+  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir, { signal });
+  throwIfCancelled(signal);
   const before = await snapshotDownloadDir(downloadPath);
+  throwIfCancelled(signal);
 
   const clickRes = await cdp.send("Runtime.evaluate", {
     expression: adapter.buildDownloadClickJs(fileName),
     returnByValue: true,
   }, sessionId);
+  throwIfCancelled(signal);
   const clicked = clickRes?.result?.value;
   if (!clicked?.clicked) {
     throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
@@ -236,9 +270,10 @@ export async function downloadFromProvider(cdp, sessionId, adapter, {
   }
 
   const found = await waitForDownloadedFile(downloadPath, {
-    before, timeoutMs, pollIntervalMs, sleep, now,
+    before, timeoutMs, pollIntervalMs, sleep, now, signal,
   });
-  const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
+  const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256, signal });
+  throwIfCancelled(signal);
   return buildDownloadRecord({ ...verified, provider: adapter?.id || null });
 }
 
@@ -277,19 +312,18 @@ export async function downloadAllFromProvider(cdp, sessionId, adapter, {
   if (!downloadDir || typeof downloadDir !== "string") {
     throw new WfaError("DOWNLOAD_CAPTURE_FAILED", "A download directory is required to capture a provider attachment");
   }
-  if (signal?.aborted) {
-    const err = new Error("Operation cancelled");
-    err.code = "CANCELLED";
-    throw err;
-  }
+  throwIfCancelled(signal);
 
-  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
+  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir, { signal });
+  throwIfCancelled(signal);
   const before = await snapshotDownloadDir(downloadPath);
+  throwIfCancelled(signal);
 
   const clickRes = await cdp.send("Runtime.evaluate", {
     expression: adapter.buildDownloadClickJs(null),
     returnByValue: true,
   }, sessionId);
+  throwIfCancelled(signal);
   const clicked = clickRes?.result?.value;
   if (!clicked?.clicked) {
     throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
@@ -305,12 +339,13 @@ export async function downloadAllFromProvider(cdp, sessionId, adapter, {
   const records = [];
   const seen = new Map(before);
   while (records.length < expectedCount) {
+    throwIfCancelled(signal);
     const remaining = deadline - now();
     if (remaining <= 0) break;
     let found;
     try {
       found = await waitForDownloadedFile(downloadPath, {
-        before: seen, timeoutMs: remaining, pollIntervalMs, sleep, now,
+        before: seen, timeoutMs: remaining, pollIntervalMs, sleep, now, signal,
       });
     } catch (err) {
       // No further file within the remaining budget. Zero records
@@ -320,7 +355,8 @@ export async function downloadAllFromProvider(cdp, sessionId, adapter, {
       if (err?.code === "DOWNLOAD_TIMEOUT" && records.length > 0) break;
       throw err;
     }
-    const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
+    const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256, signal });
+    throwIfCancelled(signal);
     records.push(buildDownloadRecord({ ...verified, provider: adapter?.id || null }));
     try {
       const info = await stat(found.path);
@@ -329,6 +365,7 @@ export async function downloadAllFromProvider(cdp, sessionId, adapter, {
       seen.set(found.fileName, { size: found.sizeBytes, mtimeMs: 0 });
     }
   }
+  throwIfCancelled(signal);
   if (records.length === 0) {
     throw new WfaError("DOWNLOAD_TIMEOUT", `No download appeared in ${downloadPath} within ${timeoutMs}ms`);
   }

@@ -462,10 +462,10 @@ export async function markInvalid(home, provider, conversationId, reason) {
 // retired 条目）；既有会话（createdByRun 为 false 或缺失）永远不在其中。
 // 传 runId 时进一步限定为该次运行打开的会话；不传则为该 key 下全部
 // 本工具创建且尚未删除的会话。
-export async function listCreatedConversations(home, provider, conversationId, { runId } = {}) {
+async function collectCreatedConversationPlan(home, provider, conversationId, { runId } = {}) {
   assertIdentity(provider, conversationId);
   const session = await loadSession(home, provider, conversationId);
-  if (!session) return [];
+  if (!session) return { targets: [], skipped: [] };
 
   const matchesRun = (entry) => runId === undefined || entry?.createdRunId === runId;
   const targets = [];
@@ -473,14 +473,16 @@ export async function listCreatedConversations(home, provider, conversationId, {
   const retiredDeleted = new Set(
     (Array.isArray(session.retired) ? session.retired : [])
       .filter((r) => r?.deletedAt != null)
-      .map((r) => r.conversationUrl),
+      .map((r) => normalizeConversationUrl(provider, r.conversationUrl)),
   );
+  const seen = new Set();
   if (
     session.createdByRun === true &&
     matchesRun(session) &&
     isValidConversationUrl(provider, session.conversationUrl) &&
-    !retiredDeleted.has(session.conversationUrl)
+    !retiredDeleted.has(normalizeConversationUrl(provider, session.conversationUrl))
   ) {
+    seen.add(normalizeConversationUrl(provider, session.conversationUrl));
     targets.push({
       conversationUrl: session.conversationUrl,
       createdRunId: session.createdRunId ?? null,
@@ -489,13 +491,14 @@ export async function listCreatedConversations(home, provider, conversationId, {
   }
 
   for (const entry of Array.isArray(session.retired) ? session.retired : []) {
+    const canonical = normalizeConversationUrl(provider, entry?.conversationUrl);
     if (
       entry?.createdByRun === true &&
       matchesRun(entry) &&
       entry.deletedAt == null &&
-      isValidConversationUrl(provider, entry.conversationUrl) &&
-      !targets.some((t) => t.conversationUrl === entry.conversationUrl)
+      canonical && !retiredDeleted.has(canonical) && !seen.has(canonical)
     ) {
+      seen.add(canonical);
       targets.push({
         conversationUrl: entry.conversationUrl,
         createdRunId: entry.createdRunId ?? null,
@@ -504,7 +507,53 @@ export async function listCreatedConversations(home, provider, conversationId, {
     }
   }
 
-  return targets;
+  if (!targets.length) return { targets, skipped: [] };
+
+  // A canonical URL must have consistent creation provenance across all
+  // aliases in this key, including entries outside the requested run.
+  // Missing creation ownership is treated as pre-existing, not as consent.
+  const provenance = new Map();
+  const inconsistent = new Set();
+  for (const entry of [session, ...session.retired]) {
+    const canonical = normalizeConversationUrl(provider, entry.conversationUrl);
+    if (!canonical) continue;
+    const signature = JSON.stringify([entry.createdByRun === true, entry.createdRunId ?? null]);
+    if (provenance.has(canonical) && provenance.get(canonical) !== signature) {
+      inconsistent.add(canonical);
+    }
+    provenance.set(canonical, signature);
+  }
+
+  // A URL referenced under another key has ambiguous ownership, even if
+  // that key is outside the requested run or has matching provenance.
+  // Include retired aliases and tombstones, not just eligible targets.
+  const claimedElsewhere = new Set();
+  for (const identity of await listSessionIdentities(home, { providers: [provider] })) {
+    if (identity.conversationId === conversationId) continue;
+    const other = await loadSession(home, provider, identity.conversationId);
+    if (!other) continue;
+    for (const entry of [other, ...other.retired]) {
+      const canonical = normalizeConversationUrl(provider, entry.conversationUrl);
+      if (canonical) claimedElsewhere.add(canonical);
+    }
+  }
+  const eligible = [];
+  const skipped = [];
+  for (const target of targets) {
+    const canonical = normalizeConversationUrl(provider, target.conversationUrl);
+    if (inconsistent.has(canonical)) {
+      skipped.push({ conversationUrl: target.conversationUrl, reason: "same_key_ownership_conflict" });
+    } else if (claimedElsewhere.has(canonical)) {
+      skipped.push({ conversationUrl: target.conversationUrl, reason: "cross_key_ownership_conflict" });
+    } else {
+      eligible.push(target);
+    }
+  }
+  return { targets: eligible, skipped };
+}
+
+export async function listCreatedConversations(home, provider, conversationId, options = {}) {
+  return (await collectCreatedConversationPlan(home, provider, conversationId, options)).targets;
 }
 
 // R45/item 12 — find a local deleted/gone record for one URL. A named
@@ -552,16 +601,34 @@ export async function cleanupCreatedConversations(home, provider, conversationId
   deleteConversation,
   dryRun = false,
   onResult,
+  plannedUrls,
 } = {}) {
   assertIdentity(provider, conversationId);
-  const targets = await listCreatedConversations(home, provider, conversationId, { runId });
+  const { targets: eligible, skipped: conflicts } = await collectCreatedConversationPlan(home, provider, conversationId, { runId });
+  // A bulk sweep may only shrink its initial plan, never expand it after
+  // recovery or inter-batch waits. Re-check current eligibility by URL identity.
+  const byCanonical = new Map(eligible.map((target) => [normalizeConversationUrl(provider, target.conversationUrl), target]));
+  const targets = plannedUrls === undefined ? eligible : [];
+  const skipped = plannedUrls === undefined ? conflicts : [];
+  if (plannedUrls !== undefined) {
+    const conflictReasons = new Map(conflicts.map(({ conversationUrl, reason }) => [normalizeConversationUrl(provider, conversationUrl), reason]));
+    const seen = new Set();
+    for (const url of plannedUrls) {
+      const canonical = normalizeConversationUrl(provider, url);
+      if (seen.has(canonical)) continue;
+      seen.add(canonical);
+      const target = byCanonical.get(canonical);
+      if (target) targets.push(target);
+      else skipped.push({ conversationUrl: url, reason: conflictReasons.get(canonical) ?? "no_longer_eligible" });
+    }
+  }
   const result = {
     status: "done",
     dryRun: Boolean(dryRun),
     deleted: [],
     failed: [],
     gone: [],
-    skipped: [],
+    skipped,
     wouldDelete: targets.map((t) => t.conversationUrl),
   };
 

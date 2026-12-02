@@ -1259,19 +1259,19 @@ export async function runCdpCleanup({
       dryRun: true,
     });
     let wouldDelete = [...preview.wouldDelete];
-    let skipped = [];
+    const skipped = [...(preview.skipped ?? [])];
     if (keepNamed && wouldDelete.length) {
-      skipped = wouldDelete.map((url) => ({ conversationUrl: url, reason: "named_session_kept" }));
+      skipped.push(...wouldDelete.map((url) => ({ conversationUrl: url, reason: "named_session_kept" })));
       wouldDelete = [];
     } else if (keepUnfinished && wouldDelete.length) {
       if (turnStoreError) {
-        skipped = wouldDelete.map((url) => ({ conversationUrl: url, reason: "turn_store_unreadable" }));
+        skipped.push(...wouldDelete.map((url) => ({ conversationUrl: url, reason: "turn_store_unreadable" })));
         wouldDelete = [];
       } else {
         const turns = turnsByConversation?.get(identity.conversationId) ?? [];
         const unfinished = turns.some((t) => !TERMINAL_STATES.includes(t.state));
         if (unfinished) {
-          skipped = wouldDelete.map((url) => ({ conversationUrl: url, reason: "unfinished_turn" }));
+          skipped.push(...wouldDelete.map((url) => ({ conversationUrl: url, reason: "unfinished_turn" })));
           wouldDelete = [];
         }
       }
@@ -1341,12 +1341,13 @@ export async function runCdpCleanup({
       if (!session.wouldDelete.length) continue;
       const result = await cleanup(effectiveHome, session.provider, session.conversationId, {
         ...(runId !== undefined ? { runId } : {}),
+        plannedUrls: session.wouldDelete,
         deleteConversation,
       });
       session.deleted = result.deleted;
       session.failed = result.failed;
       session.gone = result.gone || [];
-      session.skipped = result.skipped;
+      session.skipped.push(...result.skipped);
       session.wouldDelete = [];
       aggregate.deleted.push(...result.deleted);
       aggregate.failed.push(...result.failed);

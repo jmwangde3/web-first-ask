@@ -181,6 +181,8 @@ async function loadCompletedCodeTask(taskId, provider, { home, store }) {
 export function verifyFileBlockIntegrity(markdown = "") {
   const lines = String(markdown ?? "").replace(/\r\n?/g, "\n").split("\n");
   let fileHeaders = 0;
+  let additionalHunks = 0;
+  let anchorSeenForHeader = false;
   let fenceOpens = 0;
   let fenceCloses = 0;
   let closedHeaders = 0;
@@ -192,6 +194,12 @@ export function verifyFileBlockIntegrity(markdown = "") {
       if (/^FILE:\s*(.+?)\s*$/.test(line)) {
         fileHeaders += 1;
         pendingHeader = true;
+        anchorSeenForHeader = false;
+      } else if (fileHeaders > 0 && /^ANCHOR:\s*$/.test(line)) {
+        // A FILE declaration contributes one block. Each subsequent ANCHOR
+        // under that declaration contributes another; fenced content is ignored.
+        if (anchorSeenForHeader) additionalHunks += 1;
+        anchorSeenForHeader = true;
       }
       const fence = line.match(/^(`{3,})([A-Za-z0-9_+.-]*)\s*$/);
       if (fence) {
@@ -225,15 +233,16 @@ export function verifyFileBlockIntegrity(markdown = "") {
     : { path: block.filePath, kind: block.kind,
       lines: block.content.split("\n").length - 1 }));
 
+  const expectedBlocks = fileHeaders + additionalHunks;
   const checks = [
     { name: "fence-pairing", expected: fenceOpens, found: fenceCloses,
       ok: fenceOpens === fenceCloses && !inFence,
       detail: inFence ? "Answer ends inside an unterminated code fence." : null },
-    { name: "block-count", expected: fileHeaders, found: parseError ? 0 : blocks.length,
-      ok: !parseError && blocks.length === fileHeaders,
+    { name: "block-count", expected: expectedBlocks, found: parseError ? 0 : blocks.length,
+      ok: !parseError && blocks.length === expectedBlocks,
       detail: parseError ? `${parseError.code ?? "PARSE_ERROR"}: ${parseError.message}` : null },
-    { name: "hunk-line-counts", expected: fileHeaders, found: parseError ? 0 : blockLineCounts.length,
-      ok: !parseError && blockLineCounts.every((item) => (item.kind === "replace"
+    { name: "hunk-line-counts", expected: expectedBlocks, found: parseError ? 0 : blockLineCounts.length,
+      ok: !parseError && blockLineCounts.length === expectedBlocks && blockLineCounts.every((item) => (item.kind === "replace"
         ? item.anchorLines > 0 && item.replacementLines > 0 : item.lines > 0)),
       detail: parseError ? "Block line counts could not be verified because parsing failed." : null },
     { name: "trailing-truncation", expected: fileHeaders, found: closedHeaders,
@@ -278,6 +287,11 @@ export async function extractFileBlocksToDisk(markdown = "", {
   const prepared = new Map();
   for (const block of blocks) {
     const safe = assertSafeRelativePath(block.filePath, outRoot);
+    // The extractor owns this root-level path for its integrity manifest.
+    // Reserve the name and descendants on all platforms, not just NTFS.
+    if (safe.normalized.split("/")[0].toLowerCase() === "manifest.json") {
+      throw new WfaError("EXTRACT_RESERVED_PATH", `Provider output conflicts with the extraction manifest: ${safe.normalized}`);
+    }
     const key = process.platform === "win32" ? safe.normalized.toLowerCase() : safe.normalized;
     let item = prepared.get(key);
     if (!item) {
@@ -285,9 +299,11 @@ export async function extractFileBlocksToDisk(markdown = "", {
       prepared.set(key, item);
     }
     if (block.kind === "replace") {
-      const original = originals instanceof Map
+      // As in stageTaskFiles, subsequent hunks apply to the prepared
+      // content, not the initial source (which would discard earlier edits).
+      const original = item.content ?? (originals instanceof Map
         ? (originals.get(safe.normalized) ?? originals.get(block.filePath))
-        : (originals[safe.normalized] ?? originals[block.filePath]);
+        : (originals[safe.normalized] ?? originals[block.filePath]));
       if (typeof original !== "string") {
         throw new WfaError("EXTRACT_REPLACE_NEEDS_ORIGINAL", `Cannot extract ANCHOR/REPLACE block for ${safe.normalized} without the original file contents; refusing to write a guessed file.`);
       }

@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { retryTransientFs } from "../util.js";
+import { requestLoopback } from "./loopback-http.js";
 
 const defaultHome = () => path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), ".local", "share"), "web-first-ask");
 
@@ -76,13 +77,9 @@ function pidAlive(pid) {
   }
 }
 
-async function fetchStatusOnce(record, timeoutMs) {
-  const response = await fetch(`http://127.0.0.1:${record.port}/status`, {
-    headers: { "x-wfa-token": record.token },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) return { ok: false, retryable: false };
-  const data = await response.json();
+async function probeStatusOnce(record, timeoutMs) {
+  const { status, json: data } = await requestLoopback(record, "GET", "/status", undefined, timeoutMs);
+  if (status < 200 || status >= 300) return { ok: false, retryable: false };
   return { ok: data.instanceId === record.instanceId && data.pid === record.pid, retryable: false };
 }
 
@@ -101,7 +98,7 @@ export async function isInstanceAlive(record) {
   // 1 s + 2 s budget before declaring the instance dead.
   for (const timeoutMs of [1000, 2000]) {
     try {
-      const result = await fetchStatusOnce(record, timeoutMs);
+      const result = await probeStatusOnce(record, timeoutMs);
       return result.ok;
     } catch {
       if (timeoutMs === 2000 || !pidAlive(record.pid)) return false;
@@ -154,7 +151,7 @@ function canReplaceInstanceOwner(owner) {
     (owner !== null && instancePidConfirmedDead(owner.pid));
 }
 
-export async function acquireInstanceLock(home) {
+export async function acquireInstanceLock(home, { timeoutMs = 5000 } = {}) {
   const { home: dir } = getBrokerPaths(home);
   const lockPath = path.join(dir, "broker.lock");
 
@@ -173,7 +170,7 @@ export async function acquireInstanceLock(home) {
   try {
     guard = await acquireTurnLock(dir, "broker-instance", {
       conversationId: "broker.lock",
-      timeoutMs: 5000,
+      timeoutMs,
       pollIntervalMs: 10,
     });
   } catch (error) {

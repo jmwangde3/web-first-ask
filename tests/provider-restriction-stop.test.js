@@ -269,6 +269,13 @@ test("providerStop is not published before its durable write, while the pending 
   assert.equal(blocked.status, 423);
   assert.equal(blocked.json.code, "PROVIDER_RESTRICTION_HALT");
 
+  let recoveryCalls = 0;
+  await assert.rejects(readConversation({
+    home, url: "https://chatgpt.com/c/pending-stop",
+    deps: { recoverBrowser: async () => { recoveryCalls++; throw new Error("must not recover"); } },
+  }), { code: "PROVIDER_RESTRICTION_HALT" });
+  assert.equal(recoveryCalls, 0, "pending stop blocks direct read before any browser interaction");
+
   releaseWrite.resolve();
   const persistedStatus = await eventually(async () => {
     const status = await fetch(`${server.url}/status`, { headers: { "x-wfa-token": server.token } }).then((res) => res.json());

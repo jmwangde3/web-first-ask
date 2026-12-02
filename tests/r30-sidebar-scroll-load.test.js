@@ -314,3 +314,76 @@ test("R30 shared logic: phase 1, legacy single-evaluate and probe inline the sam
   assert.ok(phase1.includes("}, 10000);"));
   assert.ok(phase1.includes("}, 4000);"));
 });
+
+// D16: keep the route and the selected row bound to the requested ID.
+// Advance only the fixture clock; no real browser or external requests.
+function runVirtualLookup(js, doc, location) {
+  let now = 0;
+  return new Function("document", "location", "window", "Date", "setTimeout", `"use strict"; return (${js});`)(
+    doc, location, makeWindow(), { now: () => now }, (resolve, ms) => { now += ms; resolve(); },
+  );
+}
+function markActive(link) {
+  const attr = link.getAttribute;
+  link.getAttribute = (name) => name === "aria-current" ? "page" : attr(name);
+}
+
+test("D16 route prefix collision is refused by phase one, probe, phase two and legacy", async () => {
+  const wrongPath = TARGET_PATH + "0";
+  for (const js of [chatgptAdapter.buildDeleteMenuButtonJs(TARGET_URL),
+    chatgptAdapter.buildDeleteButtonRectJs(TARGET_URL),
+    chatgptAdapter.buildDeleteMenuPollJs(TARGET_URL, "fixture-token"),
+    chatgptAdapter.buildDeleteConversationJs(TARGET_URL)]) {
+    const { doc, location, rows, nav } = makeSidebarDocument({ initialHrefs: [wrongPath], batches: [] });
+    location.pathname = wrongPath;
+    markActive(rows[0].link);
+    const res = await runVirtualLookup(js, doc, location);
+    assert.equal(res.success, false);
+    assert.equal(res.reason, "target_url_mismatch");
+    assert.equal(nav.scrollsToBottom, 0);
+    assert.equal(rows[0].btn.clicked, false);
+  }
+});
+
+test("D16 stale active row cannot override the exact visible target", async () => {
+  for (const js of [chatgptAdapter.buildDeleteMenuButtonJs(TARGET_URL), chatgptAdapter.buildDeleteButtonRectJs(TARGET_URL)]) {
+    const { doc, location, rows, nav } = makeSidebarDocument({ initialHrefs: [otherHref(0), TARGET_PATH], batches: [] });
+    markActive(rows[0].link);
+    const res = await runVirtualLookup(js, doc, location);
+    assert.equal(res.success, true);
+    assert.deepEqual(res.rect, { x: 100, y: 500, width: 20, height: 10 });
+    assert.equal(nav.scrollsToBottom, 0);
+    assert.ok(rows.every((r) => !r.btn.clicked));
+  }
+});
+
+test("D16 stale active row does not prevent bounded loading of the exact older target", async () => {
+  const { doc, location, rows, nav } = makeSidebarDocument({ initialHrefs: firstScreenHrefs(20), batches: [[TARGET_PATH]] });
+  markActive(rows[0].link);
+  const res = await runVirtualLookup(chatgptAdapter.buildDeleteMenuButtonJs(TARGET_URL), doc, location);
+  assert.equal(res.success, true);
+  assert.deepEqual(res.rect, { x: 100, y: 500, width: 20, height: 10 });
+  assert.equal(nav.scrollsToBottom, 1);
+  assert.ok(rows.every((r) => !r.btn.clicked));
+});
+
+test("D16 missing exact target with stale active row refuses all lookup and legacy paths", async () => {
+  for (const js of [chatgptAdapter.buildDeleteMenuButtonJs(TARGET_URL),
+    chatgptAdapter.buildDeleteButtonRectJs(TARGET_URL), chatgptAdapter.buildDeleteConversationJs(TARGET_URL)]) {
+    const { doc, location, rows } = makeSidebarDocument({ initialHrefs: firstScreenHrefs(20), batches: [] });
+    markActive(rows[0].link);
+    const res = await runVirtualLookup(js, doc, location);
+    assert.equal(res.success, false);
+    assert.equal(res.reason, "current_session_link_not_found");
+    assert.ok(rows.every((r) => !r.btn.clicked));
+  }
+});
+
+test("D16 trailing slash aliases remain bound to the same conversation", async () => {
+  const { doc, location, rows } = makeSidebarDocument({ initialHrefs: [TARGET_PATH], batches: [] });
+  location.pathname = TARGET_PATH + "/";
+  const res = await runVirtualLookup(chatgptAdapter.buildDeleteButtonRectJs(TARGET_URL), doc, location);
+  assert.equal(res.success, true);
+  assert.deepEqual(res.rect, { x: 100, y: 500, width: 20, height: 10 });
+  assert.equal(rows[0].btn.clicked, false);
+});

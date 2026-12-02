@@ -4,14 +4,14 @@
 //   node scripts/summarize-pauses.mjs <run-dir>\pause-events.jsonl [<more>.jsonl ...]
 // Reads one or more log files written by `appendPauseEvents`
 // (src/stall-measurement.js), prints counts plus pause-duration p50/p90/max.
-// Multiple files are concatenated, so pass every run's log to get the
-// distribution across background runs. Exits 1 when no events are found.
+// Each file is paired independently before pooling completed durations.
+// Exits 1 for unreadable/malformed input or when no events are found.
 // No browser, no login, no network — pure offline log analysis.
 import { readFile } from "node:fs/promises";
 import {
   formatPauseSummary,
   formatStallDecisions,
-  summarizePauses,
+  summarizePauseLogs,
   summarizeStallDecisions,
 } from "../src/stall-measurement.js";
 
@@ -20,7 +20,7 @@ if (!files.length) {
   process.stderr.write("usage: node scripts/summarize-pauses.mjs <pause-events.jsonl> [...]\n");
   process.exitCode = 1;
 } else {
-  const events = [];
+  const logs = [];
   for (const file of files) {
     let text;
     try {
@@ -30,31 +30,34 @@ if (!files.length) {
       process.exitCode = 1;
       continue;
     }
+    const events = [];
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
       try {
-        events.push(JSON.parse(line));
+        const event = JSON.parse(line);
+        if (!event || typeof event !== "object" || Array.isArray(event) || typeof event.type !== "string") throw new Error("invalid event");
+        events.push(event);
       } catch {
-        process.stderr.write(`wfa: skipping malformed line in ${file}: ${line.slice(0, 120)}\n`);
+        process.stderr.write(`wfa: malformed pause event in ${file}\n`);
+        process.exitCode = 1;
       }
     }
+    logs.push(events);
   }
-  if (!events.length) {
+  const events = logs.flat();
+  // An incomplete input set cannot support a distribution verdict.
+  if (!process.exitCode && !events.length) {
     process.stderr.write("wfa: no pause events found in the given file(s)\n");
     process.exitCode = 1;
-  } else {
-    const summary = summarizePauses(events);
+  } else if (!process.exitCode) {
+    const summary = summarizePauseLogs(logs);
     const decisions = summarizeStallDecisions(events);
     process.stdout.write(`files: ${files.join(", ")}\nevents: ${events.length}\n${formatPauseSummary(summary)}\n${formatStallDecisions(decisions)}\n`);
-    // D5: the stall decisions are the read that separates throttling from
-    // freeze — a pause's duration alone cannot. An alive-continued turn
-    // that later completed was throttling, not a freeze; a dead stall
-    // names the reason (page_unresponsive / nothing_pending /
-    // completion_signal_without_progress).
+    // D5: decisions describe observed liveness, not the cause of a pause.
     if (decisions.stallDead > 0) {
       process.stdout.write("verdict: a dead stall was declared — see the dead reason(s) above\n");
     } else if (decisions.stallAliveContinued > 0 && decisions.stallContinuedWaitExhausted === 0) {
-      process.stdout.write("verdict: paused-but-alive turn(s) kept waiting past the 420 s boundary — check whether they completed (throttling) or are still open\n");
+      process.stdout.write("verdict: paused-but-alive turn(s) kept waiting past the 420 s boundary — check whether they completed or are still open; cause undetermined\n");
     } else if (decisions.stallContinuedWaitExhausted > 0) {
       process.stdout.write("verdict: an alive turn exhausted the continued-wait budget — revisit the budget with this data, do not just raise a bare number\n");
     } else if (summary.timedOutPauses > 0) {

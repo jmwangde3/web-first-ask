@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getHomeDir } from "../paths.js";
@@ -73,7 +74,13 @@ export async function writeProviderStop(home, stop) {
   }
 }
 
-export async function clearProviderStop(home) {
-  await retryTransientFs(() => rm(getProviderStopPath(home), { force: true }));
-  return { cleared: true };
+export async function clearProviderStop(home, { shouldClear = () => true } = {}) {
+  return retryTransientFs(() => {
+    // Check on every attempt, including after a Windows sharing retry. A
+    // synchronous unlink keeps the guard and deletion in one event-loop
+    // turn: an admitted replacement report cannot slip between them.
+    if (!shouldClear()) return { cleared: false };
+    rmSync(getProviderStopPath(home), { force: true });
+    return { cleared: true };
+  });
 }

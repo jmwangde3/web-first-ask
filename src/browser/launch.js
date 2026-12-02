@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { queryProcess, resolveChromeExecutable, terminateProcessAndWait } from "./proc.js";
+import { getListeningPid, matchCommandLineUserDataDir, normalizeFsPath, queryProcess, resolveChromeExecutable, terminateProcessAndWait } from "./proc.js";
 
 export async function readDevToolsActivePort(profileDir, { timeoutMs = 20000 } = {}) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
@@ -54,6 +54,20 @@ export async function cdpProbe(port, { timeoutMs = 1500, attempts = 3 } = {}) {
   return { ok: false, error };
 }
 
+// The active-port file and the live endpoint must identify the same browser.
+// A successful /json/version response alone is not proof of this identity.
+export function endpointMatches(active, cdp) {
+  if (!cdp?.ok || typeof cdp.webSocketDebuggerUrl !== "string") return false;
+  try {
+    const url = new URL(cdp.webSocketDebuggerUrl);
+    return url.protocol === "ws:" && ["127.0.0.1", "localhost"].includes(url.hostname) &&
+      Number(url.port) === active.port && /^\/devtools\/browser\/[^/\s]+$/.test(active.wsPath) &&
+      url.pathname === active.wsPath && !url.search && !url.hash && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
   const args = [
     `--user-data-dir=${userDataDir}`,
@@ -84,9 +98,18 @@ export function buildChromeArgs({ userDataDir, mode = "headless" } = {}) {
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
   if (mode === "headless") args.push("--headless=new");
-  // Background Chrome is minimized as well as parked off-screen. Reads do
-  // not activate its tabs; Chrome's normal background scheduling remains on.
-  if (mode === "background") args.push("--window-size=1440,1200", "--window-position=-2000,-2000", "--start-minimized");
+  // D19: suppress Chrome's automatic startup window in off-screen modes.
+  // WFA creates its first page through CDP with background:true, so Chrome's
+  // startup UI cannot take the foreground before the background target exists.
+  // This does not disable normal background throttling or hide automation.
+  if (mode === "background" || mode === "headful") args.push("--no-startup-window");
+  // Background mode remains a normal, non-minimized window. The review
+  // fixture showed that both minimized and off-screen windows can report
+  // document.visibilityState="hidden"; it did not reproduce a 0x0 control.
+  // A prior live ChatGPT observation correlated minimization with a failed
+  // photo-menu interaction, so WFA no longer minimizes the window. Keeping
+  // it off-screen does NOT make the page visibilityState="visible".
+  if (mode === "background") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
   if (mode === "headful") args.push("--window-size=1440,1200", "--window-position=-2000,-2000");
   if (mode === "visible") args.push("--window-size=1440,1200", "--window-position=100,100");
   return args;
@@ -99,6 +122,7 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
   const queryProcessFn = deps.queryProcess || queryProcess;
   const readActivePortFn = deps.readDevToolsActivePort || readDevToolsActivePort;
   const cdpProbeFn = deps.cdpProbe || cdpProbe;
+  const getListeningPidFn = deps.getListeningPid || getListeningPid;
   const terminateProcessFn = deps.terminateProcessAndWait || terminateProcessAndWait;
   const executable = await resolveExecutable(chromePath);
   const userDataDir = path.resolve(profileDir);
@@ -109,6 +133,10 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
 
   let child;
   let pid = null;
+  let verifiedProcess = null;
+  const processMatches = (info) => Number.isFinite(Date.parse(info?.creationDate)) &&
+    normalizeFsPath(info?.executablePath) === normalizeFsPath(executable) &&
+    matchCommandLineUserDataDir(info?.commandLine, userDataDir) === "match";
   const spawnFn = deps.spawn || spawn;
   try {
     child = spawnFn(executable, args, { detached: true, stdio: "ignore", windowsHide: mode === "headless" });
@@ -129,10 +157,26 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
       }
     }
     if (!info) throw new Error("CHROME_PROCESS_METADATA_UNAVAILABLE");
+    if (!processMatches(info)) throw new Error("CHROME_PROCESS_IDENTITY_MISMATCH");
+    verifiedProcess = info;
     const active = await readActivePortFn(userDataDir, { timeoutMs: Math.max(0, deadline - Date.now()) });
     if (!active) throw new Error("CHROME_ACTIVE_PORT_TIMEOUT");
     const cdp = await cdpProbeFn(active.port);
     if (!cdp.ok) throw new Error(`CHROME_CDP_FAILED:${cdp.error}`);
+    // Conflicting ownership is not an ordinary startup failure. Preserve
+    // the browser and launching lock for explicit recovery rather than kill.
+    if (!endpointMatches(active, cdp)) {
+      verifiedProcess = null;
+      throw new Error("CHROME_CDP_ENDPOINT_MISMATCH");
+    }
+    // An unavailable or contradictory ownership probe is not permission to
+    // terminate. Disarm cleanup before checking listener/process identity.
+    verifiedProcess = null;
+    if (await getListeningPidFn(active.port) !== pid) throw new Error("CHROME_PORT_OWNER_MISMATCH");
+    const current = await queryProcessFn(pid);
+    if (!processMatches(current) || current.creationDate !== info.creationDate) {
+      throw new Error("CHROME_PROCESS_IDENTITY_CHANGED");
+    }
     return {
       pid,
       creationDate: info.creationDate,
@@ -142,8 +186,8 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
       userDataDir,
     };
   } catch (cause) {
-    if (Number.isSafeInteger(pid) && pid > 0) {
-      await terminateProcessFn(pid).catch(() => {});
+    if (verifiedProcess && Number.isSafeInteger(pid) && pid > 0) {
+      await terminateProcessFn(pid, { expectedCreationDate: verifiedProcess.creationDate, profileDir: userDataDir }).catch(() => {});
     }
     const error = new Error(`Chrome startup failed: ${cause?.message ?? String(cause)}`, { cause });
     error.code = "CHROME_START_FAILED";
