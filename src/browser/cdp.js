@@ -103,6 +103,18 @@ export async function connectCdp(port, {
     } catch {}
   };
 
+  // Round 77, item 2: browser-level CDP event listeners. Events arrive
+  // as messages with a `method` and no `id` (Browser.downloadWillBegin,
+  // Browser.downloadProgress, ...) and were silently dropped below.
+  // onEvent returns an unsubscribe function; a listener throwing never
+  // breaks routing for the others.
+  const eventListeners = new Set();
+  const onEvent = (fn) => {
+    if (typeof fn === "function") eventListeners.add(fn);
+    return () => eventListeners.delete(fn);
+  };
+  const offEvent = (fn) => eventListeners.delete(fn);
+
   addListener(ws, "message", (event) => {
     let raw = typeof event === "string" ? event : event?.data;
     if (typeof raw !== "string" && raw) {
@@ -130,6 +142,13 @@ export async function connectCdp(port, {
         } else {
           req.resolve(msg.result);
         }
+      }
+    } else if (msg && typeof msg.method === "string") {
+      // Round 77, item 2: route browser-level events to listeners.
+      for (const fn of [...eventListeners]) {
+        try {
+          fn(msg);
+        } catch {}
       }
     }
   });
@@ -224,5 +243,7 @@ export async function connectCdp(port, {
     close,
     wsUrl,
     ws,
+    onEvent,
+    offEvent,
   };
 }

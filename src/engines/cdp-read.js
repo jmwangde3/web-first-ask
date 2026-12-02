@@ -46,7 +46,7 @@ function coded(code, message = code, cause) {
   return error;
 }
 
-function providerFromUrl(value) {
+export function providerFromUrl(value) {
   let parsed;
   try {
     parsed = new URL(value);

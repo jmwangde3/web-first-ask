@@ -9,7 +9,10 @@ import { WfaError } from "../errors.js";
 // Upload (D3) and download are separate paths; this module only handles the
 // download side: enable the browser download behavior, click a provider
 // download control (via the adapter hook), capture the file(s) that land
-// in a directory, and verify them by size and SHA-256.
+// in a directory, and verify them by size and SHA-256. Round 77, item 2:
+// a browser-canceled download fails fast with DOWNLOAD_CANCELED via the
+// Browser.downloadProgress event instead of burning the poll timeout as
+// DOWNLOAD_TIMEOUT; directory polling stays the fallback.
 //
 // Turn-record shape: a captured download is one entry of the existing
 // `downloads` field (an array, `null` when nothing was captured). One entry:
@@ -145,6 +148,62 @@ export async function snapshotDownloadDir(downloadDir, {
   return snapshot;
 }
 
+// Round 77, item 2 (F4) — browser download-event cancel detection.
+//
+// Directory polling alone can never see a canceled download: Chrome
+// removes the temp file and nothing lands, so the wait burns the whole
+// timeout as DOWNLOAD_TIMEOUT (live case 2026-12-02: a .md file received
+// its full 9145 bytes, then state:canceled, no file on disk). The
+// browser emits Browser.downloadWillBegin / Browser.downloadProgress on
+// the browser-level session; connectCdp routes those to onEvent
+// listeners (messages with a method and no id). A `canceled` progress
+// event for a guid this watcher saw begin (or progress) fails the wait
+// fast with DOWNLOAD_CANCELED.
+//
+// Limits, by design: only guids seen here count, so a cancel in another
+// tab cannot fail this wait; but a cancel whose willBegin/progress
+// events never arrived (or a Chrome that never emits them) still
+// degrades to the polling timeout — the watcher is a fast path, not a
+// replacement for polling. The wait checks landed files before the
+// cancel flag, so a file that landed before the cancel still wins.
+// A client without onEvent (injected stub clients) yields a no-op
+// watcher whose isCanceled never fires.
+export function createDownloadCancelWatcher(cdp) {
+  let canceled = false;
+  let canceledGuid = null;
+  const guids = new Set();
+  let dispose = () => {};
+  if (cdp && typeof cdp.onEvent === "function") {
+    const handler = (msg) => {
+      if (!msg || typeof msg.method !== "string") return;
+      if (msg.method === "Browser.downloadWillBegin") {
+        if (typeof msg.params?.guid === "string") guids.add(msg.params.guid);
+      } else if (msg.method === "Browser.downloadProgress") {
+        const guid = msg.params?.guid;
+        const state = msg.params?.state;
+        if (typeof guid !== "string") return;
+        if (state === "inProgress") guids.add(guid);
+        else if (state === "completed") guids.delete(guid);
+        else if (state === "canceled" && guids.has(guid)) {
+          canceled = true;
+          canceledGuid = guid;
+        }
+      }
+    };
+    const off = cdp.onEvent(handler);
+    dispose = () => {
+      if (typeof off === "function") off();
+      else if (typeof cdp.offEvent === "function") cdp.offEvent(handler);
+    };
+  }
+  return {
+    get canceled() { return canceled; },
+    get canceledGuid() { return canceledGuid; },
+    isCanceled: () => canceled,
+    dispose,
+  };
+}
+
 // Wait for a file that was not in `before` (or changed since) to appear and
 // stay the same size across two consecutive polls. In-progress Chrome
 // downloads live in `*.crdownload` and are ignored until the final file
@@ -157,6 +216,11 @@ export async function waitForDownloadedFile(downloadDir, {
   now = () => Date.now(),
   readdir: readDir = readdir,
   stat: statFile = stat,
+  // Round 77, item 2: cancel predicate (createDownloadCancelWatcher's
+  // isCanceled), checked after each directory scan so a file that landed
+  // before the cancel still wins. Throws DOWNLOAD_CANCELED instead of
+  // burning the rest of the timeout.
+  isCanceled = null,
 } = {}) {
   const deadline = now() + timeoutMs;
   const stable = new Map();
@@ -183,6 +247,9 @@ export async function waitForDownloadedFile(downloadDir, {
       }
       stable.set(name, info.size);
     }
+    if (typeof isCanceled === "function" && isCanceled()) {
+      throw new WfaError("DOWNLOAD_CANCELED", `Download was canceled by the browser before a file landed in ${downloadDir}`);
+    }
     await sleep(pollIntervalMs);
   }
   throw new WfaError("DOWNLOAD_TIMEOUT", `No new download appeared in ${downloadDir} within ${timeoutMs}ms`);
@@ -192,8 +259,10 @@ export async function waitForDownloadedFile(downloadDir, {
 // control via the adapter hook, capture the landed file, verify it.
 // Throws DOWNLOAD_NOT_SUPPORTED when the adapter has no download hook,
 // DOWNLOAD_CONTROL_NOT_FOUND when nothing was clicked, DOWNLOAD_TIMEOUT
-// when no file lands, and DOWNLOAD_VERIFY_FAILED on a size/hash mismatch.
-// Never returns a record for a file that was not captured and verified.
+// when no file lands, DOWNLOAD_CANCELED when the browser cancels the
+// download (round 77, item 2), and DOWNLOAD_VERIFY_FAILED on a size/hash
+// mismatch. Never returns a record for a file that was not captured and
+// verified.
 export async function downloadFromProvider(cdp, sessionId, adapter, {
   downloadDir,
   fileName = null,
@@ -220,26 +289,34 @@ export async function downloadFromProvider(cdp, sessionId, adapter, {
     throw err;
   }
 
-  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
-  const before = await snapshotDownloadDir(downloadPath);
+  // Round 77, item 2: the cancel watcher must exist BEFORE the click,
+  // so the downloadWillBegin event the click triggers is observed.
+  const watcher = createDownloadCancelWatcher(cdp);
+  try {
+    const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
+    const before = await snapshotDownloadDir(downloadPath);
 
-  const clickRes = await cdp.send("Runtime.evaluate", {
-    expression: adapter.buildDownloadClickJs(fileName),
-    returnByValue: true,
-  }, sessionId);
-  const clicked = clickRes?.result?.value;
-  if (!clicked?.clicked) {
-    throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
-      `No download control${fileName ? ` for ${fileName}` : ""} found for ${adapter?.id || "unknown"}${clicked?.reason ? `: ${clicked.reason}` : ""}`, {
-        details: { matchedCount: clicked?.matchedCount ?? 0, reason: clicked?.reason ?? null },
-      });
+    const clickRes = await cdp.send("Runtime.evaluate", {
+      expression: adapter.buildDownloadClickJs(fileName),
+      returnByValue: true,
+    }, sessionId);
+    const clicked = clickRes?.result?.value;
+    if (!clicked?.clicked) {
+      throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
+        `No download control${fileName ? ` for ${fileName}` : ""} found for ${adapter?.id || "unknown"}${clicked?.reason ? `: ${clicked.reason}` : ""}`, {
+          details: { matchedCount: clicked?.matchedCount ?? 0, reason: clicked?.reason ?? null },
+        });
+    }
+
+    const found = await waitForDownloadedFile(downloadPath, {
+      before, timeoutMs, pollIntervalMs, sleep, now,
+      isCanceled: () => watcher.canceled,
+    });
+    const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
+    return buildDownloadRecord({ ...verified, provider: adapter?.id || null });
+  } finally {
+    watcher.dispose();
   }
-
-  const found = await waitForDownloadedFile(downloadPath, {
-    before, timeoutMs, pollIntervalMs, sleep, now,
-  });
-  const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
-  return buildDownloadRecord({ ...verified, provider: adapter?.id || null });
 }
 
 // R45/item 3 (F4) — multi-file capture: one answer can produce several
@@ -253,9 +330,11 @@ export async function downloadFromProvider(cdp, sessionId, adapter, {
 // adapter that does not report it falls back to a single file, the
 // pre-R45 behaviour. Throws DOWNLOAD_NOT_SUPPORTED /
 // DOWNLOAD_CONTROL_NOT_FOUND / DOWNLOAD_TIMEOUT with the same codes as
-// downloadFromProvider when nothing was clicked or nothing landed. A
-// partial capture (some files landed, fewer than clicked) throws
-// DOWNLOAD_TIMEOUT with the verified records it did land in
+// downloadFromProvider when nothing was clicked or nothing landed, and
+// DOWNLOAD_CANCELED when the browser cancels a download (round 77,
+// item 2). A partial capture (some files landed, fewer than clicked)
+// throws DOWNLOAD_TIMEOUT — or DOWNLOAD_CANCELED when the shortfall was
+// a cancel — with the verified records it did land in
 // error.details.records, so the caller can keep them and flag the
 // shortfall instead of dropping everything.
 export async function downloadAllFromProvider(cdp, sessionId, adapter, {
@@ -283,60 +362,81 @@ export async function downloadAllFromProvider(cdp, sessionId, adapter, {
     throw err;
   }
 
-  const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
-  const before = await snapshotDownloadDir(downloadPath);
+  // Round 77, item 2: the cancel watcher must exist BEFORE the click,
+  // so the downloadWillBegin event the click triggers is observed.
+  const watcher = createDownloadCancelWatcher(cdp);
+  try {
+    const { downloadPath } = await enableDownloadBehavior(cdp, sessionId, downloadDir);
+    const before = await snapshotDownloadDir(downloadPath);
 
-  const clickRes = await cdp.send("Runtime.evaluate", {
-    expression: adapter.buildDownloadClickJs(null),
-    returnByValue: true,
-  }, sessionId);
-  const clicked = clickRes?.result?.value;
-  if (!clicked?.clicked) {
-    throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
-      `No download control found for ${adapter?.id || "unknown"}${clicked?.reason ? `: ${clicked.reason}` : ""}`, {
-        details: { matchedCount: clicked?.matchedCount ?? 0, reason: clicked?.reason ?? null },
-      });
-  }
-  const expectedCount = Number.isSafeInteger(clicked.clickedCount) && clicked.clickedCount > 0
-    ? clicked.clickedCount
-    : 1;
+    const clickRes = await cdp.send("Runtime.evaluate", {
+      expression: adapter.buildDownloadClickJs(null),
+      returnByValue: true,
+    }, sessionId);
+    const clicked = clickRes?.result?.value;
+    if (!clicked?.clicked) {
+      throw new WfaError("DOWNLOAD_CONTROL_NOT_FOUND",
+        `No download control found for ${adapter?.id || "unknown"}${clicked?.reason ? `: ${clicked.reason}` : ""}`, {
+          details: { matchedCount: clicked?.matchedCount ?? 0, reason: clicked?.reason ?? null },
+        });
+    }
+    const expectedCount = Number.isSafeInteger(clicked.clickedCount) && clicked.clickedCount > 0
+      ? clicked.clickedCount
+      : 1;
 
-  const deadline = now() + timeoutMs;
-  const records = [];
-  const seen = new Map(before);
-  while (records.length < expectedCount) {
-    const remaining = deadline - now();
-    if (remaining <= 0) break;
-    let found;
-    try {
-      found = await waitForDownloadedFile(downloadPath, {
-        before: seen, timeoutMs: remaining, pollIntervalMs, sleep, now,
-      });
-    } catch (err) {
-      // No further file within the remaining budget. Zero records
-      // means the whole capture failed (same DOWNLOAD_TIMEOUT the
-      // single-file flow throws); a partial capture breaks out and is
-      // reported below with the records it did land.
-      if (err?.code === "DOWNLOAD_TIMEOUT" && records.length > 0) break;
-      throw err;
+    const deadline = now() + timeoutMs;
+    const records = [];
+    const seen = new Map(before);
+    let lastWaitError = null;
+    while (records.length < expectedCount) {
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      let found;
+      try {
+        found = await waitForDownloadedFile(downloadPath, {
+          before: seen, timeoutMs: remaining, pollIntervalMs, sleep, now,
+          isCanceled: () => watcher.canceled,
+        });
+      } catch (err) {
+        // No further file within the remaining budget, or the browser
+        // canceled a download (round 77, item 2). Zero records means
+        // the whole capture failed (same code the single-file flow
+        // throws); a partial capture breaks out and is reported below
+        // with the records it did land.
+        if ((err?.code === "DOWNLOAD_TIMEOUT" || err?.code === "DOWNLOAD_CANCELED") && records.length > 0) {
+          lastWaitError = err;
+          break;
+        }
+        throw err;
+      }
+      const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
+      records.push(buildDownloadRecord({ ...verified, provider: adapter?.id || null }));
+      try {
+        const info = await stat(found.path);
+        seen.set(found.fileName, { size: info.size, mtimeMs: info.mtimeMs });
+      } catch {
+        seen.set(found.fileName, { size: found.sizeBytes, mtimeMs: 0 });
+      }
     }
-    const verified = await verifyDownloadedFile(found.path, { expectedSizeBytes, expectedSha256 });
-    records.push(buildDownloadRecord({ ...verified, provider: adapter?.id || null }));
-    try {
-      const info = await stat(found.path);
-      seen.set(found.fileName, { size: info.size, mtimeMs: info.mtimeMs });
-    } catch {
-      seen.set(found.fileName, { size: found.sizeBytes, mtimeMs: 0 });
+    if (records.length === 0) {
+      throw new WfaError("DOWNLOAD_TIMEOUT", `No download appeared in ${downloadPath} within ${timeoutMs}ms`);
     }
+    if (records.length < expectedCount) {
+      // Round 77, item 2: a canceled download keeps its own code in the
+      // partial report so the caller can tell it apart from a timeout.
+      if (lastWaitError?.code === "DOWNLOAD_CANCELED") {
+        throw new WfaError("DOWNLOAD_CANCELED",
+          `Download canceled by the browser after ${records.length} of ${expectedCount} downloads landed in ${downloadPath}`, {
+            details: { records, expectedCount, capturedCount: records.length },
+          });
+      }
+      throw new WfaError("DOWNLOAD_TIMEOUT",
+        `Only ${records.length} of ${expectedCount} downloads landed in ${downloadPath} within ${timeoutMs}ms`, {
+          details: { records, expectedCount, capturedCount: records.length },
+        });
+    }
+    return records;
+  } finally {
+    watcher.dispose();
   }
-  if (records.length === 0) {
-    throw new WfaError("DOWNLOAD_TIMEOUT", `No download appeared in ${downloadPath} within ${timeoutMs}ms`);
-  }
-  if (records.length < expectedCount) {
-    throw new WfaError("DOWNLOAD_TIMEOUT",
-      `Only ${records.length} of ${expectedCount} downloads landed in ${downloadPath} within ${timeoutMs}ms`, {
-        details: { records, expectedCount, capturedCount: records.length },
-      });
-  }
-  return records;
 }

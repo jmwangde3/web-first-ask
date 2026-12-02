@@ -21,6 +21,7 @@ import { withSendSlot as defaultWithSendSlot } from "../browser/stagger.js";
 import { createProviderNetworkMonitor as defaultCreateNetworkMonitor } from "../browser/network-monitor.js";
 import { downloadAllFromProvider as defaultDownloadAllFromProvider } from "../browser/downloads.js";
 import { createPauseTracker, summarizePauses, appendPauseEvents } from "../stall-measurement.js";
+import { providerFromUrl } from "./cdp-read.js";
 import { captureComposerState, appendComposerCapture } from "../browser/composer-capture.js";
 
 const DEFAULT_ADAPTERS = {
@@ -2121,6 +2122,188 @@ export async function runCdpTurn({
 export const FANOUT_MAX_TOTAL = 2;
 export const FANOUT_MAX_PER_PROVIDER = 1;
 export const FANOUT_SUPPORTED_PROVIDERS = Object.freeze(["chatgpt", "gemini"]);
+
+// Round 77, item 4 (F4) — standalone download entry: capture the
+// downloads of an EXISTING conversation without running a new turn.
+//
+// The turn path only captures inside runCdpTurn's completed branch, so
+// a conversation whose files were produced by an earlier turn (or by
+// hand) had no way to fetch them. This opens the conversation URL, waits
+// for the editor (which also fast-fails a logged-out page via the round-75
+// login-wall check), then reuses the scoped click hook (item 1) and the
+// cancel-aware capture (item 2) through downloadAllFromProvider.
+//
+// It is a direct CDP operation on an existing conversation — like
+// `wfa cdp read`, not a turn — so it needs no broker queueing and no
+// broker-side command, and no turn lock: nothing is typed or submitted.
+// The tab opened for the download is closed afterwards (best-effort,
+// never fatal); the turn's R45 rule (keep the tab when a submit
+// happened) does not apply because no submit ever happens here.
+// --timeout bounds the editor wait only; the download capture keeps its
+// own 60 s window (DEFAULT_DOWNLOAD_TIMEOUT_MS).
+//
+// Result shape:
+//   { status: "completed" | "needs_human" | "failed", provider,
+//     conversationUrl, downloads, downloadError, reason, elapsedMs }
+// Zero landed files is "failed" (the command's whole purpose is the
+// files); a partial capture is "completed" with downloadError set, the
+// same additive rule as the turn path. A logged-out page returns
+// needs_human/login_required; other page errors throw.
+export async function runCdpDownload({
+  url,
+  provider,
+  home,
+  mode = "background",
+  chromePath,
+  downloadDir = null,
+  timeoutMs = 60000,
+  signal,
+  deps = {},
+} = {}) {
+  const startTime = Date.now();
+  if (!url || typeof url !== "string" || !url.trim()) {
+    throw new WfaError("INVALID_ARGUMENT", "Option --url is required for wfa cdp download.");
+  }
+  const inferredProvider = providerFromUrl(url);
+  const normalizedProvider = provider === undefined
+    ? inferredProvider
+    : String(provider).toLowerCase();
+  if (!["chatgpt", "gemini", "claude"].includes(normalizedProvider)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${provider}". Must be chatgpt, gemini, or claude.`);
+  }
+  if (provider !== undefined && normalizedProvider !== inferredProvider) {
+    throw new WfaError("INVALID_ARGUMENT", `Provider "${normalizedProvider}" does not match the conversation URL host (${inferredProvider}).`);
+  }
+  if (!["background", "visible", "headless"].includes(mode)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${mode}. Must be background, visible, or headless.`);
+  }
+  const adapters = deps.adapters || DEFAULT_ADAPTERS;
+  const adapter = adapters[normalizedProvider];
+  if (!adapter) {
+    throw new WfaError("INVALID_ARGUMENT", `Unsupported provider "${normalizedProvider}". Must be chatgpt, gemini, or claude.`);
+  }
+  const effectiveHome = home || getHomeDir();
+  const effectiveDownloadDir = downloadDir && typeof downloadDir === "string" && downloadDir.trim()
+    ? downloadDir
+    : path.join(effectiveHome, "downloads");
+  const recover = deps.recoverBrowser || recoverBrowser;
+  const connect = deps.connectCdp || connectCdp;
+  const driver = deps.driver || defaultDriver;
+  const sleepFn = deps.sleep || defaultSleep;
+
+  const recovery = await recover({
+    home: effectiveHome,
+    mode,
+    chromePath,
+    probes: deps.probes,
+  });
+  if (recovery.action === "RECOVERY_REQUIRED") {
+    return {
+      status: "needs_human",
+      provider: normalizedProvider,
+      conversationUrl: url,
+      downloads: [],
+      downloadError: null,
+      reason: recovery.reason,
+      evidence: recovery.evidence,
+      elapsedMs: Date.now() - startTime,
+    };
+  }
+  if (!recovery.chrome?.port) {
+    return {
+      status: "failed",
+      provider: normalizedProvider,
+      conversationUrl: url,
+      downloads: [],
+      downloadError: null,
+      reason: String(recovery.reason || "chrome_port_missing").toLowerCase(),
+      evidence: recovery.evidence || null,
+      elapsedMs: Date.now() - startTime,
+    };
+  }
+
+  let cdp = null;
+  let targetId = null;
+  try {
+    cdp = await connect(recovery.chrome.port);
+    const tab = await driver.openTab(cdp, url, { timeoutMs });
+    targetId = tab.targetId;
+    const sessionId = tab.sessionId;
+    let editorError = null;
+    try {
+      await driver.waitForEditor(cdp, sessionId, adapter, {
+        timeoutMs, sleep: sleepFn, signal,
+      });
+    } catch (error) {
+      editorError = error;
+    }
+    if (editorError) {
+      if (editorError?.code === "LOGIN_REQUIRED") {
+        return {
+          status: "needs_human",
+          provider: normalizedProvider,
+          conversationUrl: url,
+          downloads: [],
+          downloadError: null,
+          reason: "login_required",
+          elapsedMs: Date.now() - startTime,
+        };
+      }
+      throw editorError;
+    }
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+    const downloadFn = deps.downloadAllFromProvider || defaultDownloadAllFromProvider;
+    let downloads = [];
+    let downloadError = null;
+    try {
+      const records = await downloadFn(cdp, sessionId, adapter, {
+        downloadDir: effectiveDownloadDir, sleep: sleepFn, signal,
+      });
+      downloads = Array.isArray(records) ? records : [];
+    } catch (error) {
+      const partial = error?.details?.records;
+      if (Array.isArray(partial) && partial.length) downloads = partial;
+      downloadError = {
+        code: error?.code || "DOWNLOAD_CAPTURE_FAILED",
+        message: error?.message || String(error),
+      };
+    }
+    if (!downloads.length) {
+      return {
+        status: "failed",
+        provider: normalizedProvider,
+        conversationUrl: url,
+        downloads: [],
+        downloadError: downloadError || { code: "DOWNLOAD_CAPTURE_FAILED", message: "No downloads captured" },
+        reason: (downloadError?.code || "DOWNLOAD_CAPTURE_FAILED").toLowerCase(),
+        elapsedMs: Date.now() - startTime,
+      };
+    }
+    return {
+      status: "completed",
+      provider: normalizedProvider,
+      conversationUrl: url,
+      downloads,
+      downloadError,
+      elapsedMs: Date.now() - startTime,
+    };
+  } finally {
+    if (cdp && targetId) {
+      try {
+        await cdp.send("Target.closeTarget", { targetId });
+      } catch {}
+    }
+    if (cdp) {
+      try {
+        cdp.close();
+      } catch {}
+    }
+  }
+}
 
 // Definite pre-submit failures: the prompt provably never reached a provider
 // page, so a retry cannot double-send. Every reason here is produced before

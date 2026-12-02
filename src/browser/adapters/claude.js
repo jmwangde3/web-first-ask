@@ -1,3 +1,5 @@
+import { buildScopeRootsJs } from "./download-scope.js";
+
 // F5 — Claude web adapter (2026-11-26).
 //
 // Interface mirrors src/browser/adapters/chatgpt.js and gemini.js exactly:
@@ -291,8 +293,10 @@ ${claudeAttachmentNameMatchJs}
 })()`;
 }
 
-// F4 shape, same as the other adapters: best-effort click hook; no match
-// returns clicked:false and the caller must not fabricate a download.
+// F4 shape, same as the other adapters: best-effort click hook, scoped to
+// the current turn since round 77 (last user message + following siblings;
+// document-wide fallback with scoped:false when no user marker exists).
+// No match returns clicked:false and the caller must not fabricate a download.
 export const downloadTriggerSelector = 'button[aria-label*="Download"], button[aria-label*="下载"], a[download], [data-testid*="download"]';
 export function buildDownloadClickJs(fileName) {
   const wanted = typeof fileName === "string" && fileName.trim()
@@ -309,18 +313,39 @@ export function buildDownloadClickJs(fileName) {
     const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
     return !r || (r.width > 0 && r.height > 0);
   };
-  const controls = [...document.querySelectorAll(${JSON.stringify(downloadTriggerSelector)})].filter(isVisible);
+  // Round 77, item 1 (F4): scope to the CURRENT turn — the last user
+  // message plus its following siblings until the next user message.
+  // Historical cards are never clicked, so clickedCount (and how many
+  // files the caller waits for) no longer varies with the number of
+  // cards on the page. No markers: document-wide fallback (scoped:false).
+  // The marker is the adapter's userMessageSelector (UNVERIFIED — see
+  // above); when it matches nothing the fallback keeps the old behaviour.
+  const scope = ${buildScopeRootsJs(userMessageSelector)};
+  const triggerSel = ${JSON.stringify(downloadTriggerSelector)};
+  const collect = (root) => {
+    const found = [];
+    if (root !== document && typeof root.matches === "function" && root.matches(triggerSel)) found.push(root);
+    if (typeof root.querySelectorAll === "function") found.push(...root.querySelectorAll(triggerSel));
+    return found;
+  };
+  const controls = scope.roots.flatMap(collect).filter(isVisible);
+  // excludedCount: visible controls outside the current turn (0 when the
+  // fallback ran) — the live probe's evidence that history was skipped.
+  const excludedCount = scope.scoped
+    ? [...document.querySelectorAll(triggerSel)].filter(isVisible).length - controls.length
+    : 0;
   const named = wanted ? controls.filter((el) => labelOf(el).includes(wanted)) : [];
-  // R45/item 3 (F4): click EVERY match, not only the first — one
-  // answer can produce several files, and the caller waits for one
-  // landed file per clicked control. Named: every control whose label
-  // matches the wanted name; unnamed: every visible control.
+  // R45/item 3 (F4): click EVERY match WITHIN THE CURRENT TURN, not
+  // only the first — one answer can produce several files, and the
+  // caller waits for one landed file per clicked control. Named: every
+  // control whose label matches the wanted name; unnamed: every visible
+  // control in the turn.
   const targets = wanted ? named : controls;
   if (!targets.length) {
-    return { clicked: false, reason: "download_control_not_found", matchedCount: controls.length, fileName: wanted || null };
+    return { clicked: false, reason: "download_control_not_found", matchedCount: controls.length, scoped: scope.scoped, excludedCount, fileName: wanted || null };
   }
   targets.forEach((el) => el.click());
-  return { clicked: true, clickedCount: targets.length, matchedCount: controls.length, fileName: wanted || null, label: labelOf(targets[0]).slice(0, 120), labels: targets.map((el) => labelOf(el).slice(0, 120)) };
+  return { clicked: true, clickedCount: targets.length, matchedCount: controls.length, scoped: scope.scoped, excludedCount, fileName: wanted || null, label: labelOf(targets[0]).slice(0, 120), labels: targets.map((el) => labelOf(el).slice(0, 120)) };
 })()`;
 }
 

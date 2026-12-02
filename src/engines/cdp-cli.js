@@ -16,7 +16,7 @@ import { spawnDetachedBroker } from "../broker/cli.js";
 import { stageCdpResponse as defaultStageCdpResponse } from "./cdp-stage.js";
 import { expandAttachmentInputs } from "../attachments.js";
 import { readConversation as defaultReadConversation } from "./cdp-read.js";
-import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, restrictionSummary, formatRestrictionLines, fanoutRestrictions } from "./cdp-engine.js";
+import { runCdpFanout as defaultRunCdpFanout, retryFanoutProvider as defaultRetryFanoutProvider, normalizeGeminiMode, buildCodeTaskInstructions as defaultBuildCodeTaskInstructions, prepareCodeTask as defaultPrepareCodeTask, codeTaskVerification as defaultCodeTaskVerification, resolveCodeTaskFormat, restrictionSummary, formatRestrictionLines, fanoutRestrictions, runCdpDownload as defaultRunCdpDownload } from "./cdp-engine.js";
 import { runCdpCleanup as defaultRunCdpCleanup, deleteOneOffConversation as defaultDeleteOneOffConversation } from "./cdp-cleanup.js";
 import { checkCodeTaskPackageFreshness as defaultCheckCodeTaskPackageFreshness } from "../repository-archive.js";
 import { maybeRepoFallback as defaultMaybeRepoFallback } from "./cdp-repo-fallback.js";
@@ -138,6 +138,20 @@ async function writeJson(stdout, value) {
   });
 }
 
+// Round 77, item 3: human-readable download lines. The --json path
+// already prints downloads[] (round 45); only the human output was
+// missing. One line per file, only when downloads were actually
+// captured; nothing when null/empty.
+function printDownloads(stdout, downloads, tag = "[cdp]") {
+  if (!Array.isArray(downloads) || !downloads.length) return;
+  stdout.write(`${tag} downloads:\n`);
+  for (const d of downloads) {
+    const size = Number.isSafeInteger(d?.sizeBytes) ? ` (${d.sizeBytes} bytes)` : "";
+    const filePath = typeof d?.path === "string" && d.path ? ` — ${d.path}` : "";
+    stdout.write(`  - ${d?.fileName || "(unnamed)"}${size}${filePath}\n`);
+  }
+}
+
 function readStdin(firstByteTimeoutMs = 400) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -190,6 +204,15 @@ Commands:
   wfa cdp read   (--url <conversation-url> | --task-id <id>)
                  [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
+  wfa cdp download --url <conversation-url>
+                 [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
+                 [--timeout <s>] [--download-dir <dir>] [--json]
+                 Capture an existing conversation's downloads without
+                 running a new turn (F4, round 77); the provider is
+                 inferred from the URL host when --provider is omitted.
+                 Downloads land in --download-dir (default
+                 <home>/downloads). No broker-side download command:
+                 this is a direct CDP operation like wfa cdp read.
   wfa cdp status [--json]
   wfa cdp login  [--provider <chatgpt|gemini|claude>] [--mode visible|background]
                  [--timeout <seconds>] [--json] [--recover-off-origin]
@@ -215,7 +238,9 @@ Options:
   --provider <name>          chatgpt, gemini, or claude
   --download-dir <dir>       F4: after a completed turn, capture provider-produced
                              downloads into this directory (size + SHA-256 verified);
-                             recorded on the turn as downloads[]
+                             recorded on the turn as downloads[]. For
+                             wfa cdp download it is the capture target
+                             (default <home>/downloads).
   --providers <a,b>          Fan-out (F2): comma-separated providers for one brief
   --serial                   Fan-out (F2): run providers one after another
   --out-dir <dir>            Fan-out (F2): run directory for per-provider files (default: <home>/runs/<runId>)
@@ -829,6 +854,64 @@ async function handleRead(argv, deps) {
   }
 
   return { code: 0, result };
+}
+
+// Round 77, item 4 (F4) — standalone download entry: capture an
+// existing conversation's downloads without running a new turn.
+// URL-only (no --task-id); the provider is inferred from the URL host
+// unless --provider is given (and then it must match the host).
+async function handleDownload(argv, deps) {
+  const stdout = deps.stdout || process.stdout;
+  const { positional, options } = parseArgs(argv);
+
+  if (options.help) {
+    printCdpHelp(stdout);
+    return { code: 0 };
+  }
+  if (positional.length) {
+    throw new WfaError("INVALID_ARGUMENT", "wfa cdp download does not accept positional arguments.");
+  }
+  if (options.url === undefined) {
+    throw new WfaError("INVALID_ARGUMENT", "wfa cdp download requires --url <conversation-url>.");
+  }
+
+  const provider = options.provider === undefined ? undefined : String(options.provider).toLowerCase();
+  if (provider !== undefined && !["chatgpt", "gemini", "claude"].includes(provider)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
+  }
+
+  const mode = options.mode === undefined ? "background" : String(options.mode).toLowerCase();
+  if (!["background", "visible", "headless"].includes(mode)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background, visible, or headless.`);
+  }
+
+  const timeoutSeconds = options.timeout === undefined ? 60 : Number(options.timeout);
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > 300) {
+    throw new WfaError("INVALID_ARGUMENT", "--timeout must be greater than 0 and at most 300 seconds.");
+  }
+
+  const downloadFn = deps.runCdpDownload || defaultRunCdpDownload;
+  const result = await downloadFn({
+    url: String(options.url),
+    ...(provider ? { provider } : {}),
+    home: deps.home || getHomeDir(),
+    mode,
+    ...(options["download-dir"] ? { downloadDir: String(options["download-dir"]) } : {}),
+    timeoutMs: timeoutSeconds * 1000,
+    signal: deps.signal,
+    deps: deps.downloadDeps || deps,
+  });
+
+  if (options.json) {
+    await writeJson(stdout, result);
+  } else {
+    stdout.write(`[download] status=${result.status} provider=${result.provider || provider || "unknown"}\n`);
+    if (result.reason) stdout.write(`[download] reason: ${result.reason}\n`);
+    if (result.downloadError) stdout.write(`[download] downloadError: ${result.downloadError.code}: ${result.downloadError.message || ""}\n`);
+    printDownloads(stdout, result.downloads, "[download]");
+  }
+
+  return { code: result.status === "completed" ? 0 : 1, result };
 }
 
 // F2 — one provider turn through the broker, shaped like a runCdpTurn
@@ -2287,6 +2370,7 @@ async function handleAsk(argv, deps, extra = {}) {
         const shortHash = (f.stagedSha256 || "").slice(0, 12);
         stdout.write(`  - ${f.path} (${f.bytes} bytes, sha256:${shortHash})\n`);
       }
+      printDownloads(stdout, result.downloads);
     }
   } else if (options.json) {
     await writeJson(stdout, restriction ? { ...result, restriction } : result);
@@ -2299,6 +2383,7 @@ async function handleAsk(argv, deps, extra = {}) {
       stderr.write(`[cdp] reason: ${result.reason}\n`);
       for (const line of formatRestrictionLines(restriction)) stderr.write(`${line}\n`);
     }
+    printDownloads(stdout, result.downloads);
   }
 
   // R36/item 4a: both warnings are already in the JSON payload (the
@@ -2493,8 +2578,8 @@ export async function runCdpCommand(argv = [], deps = {}) {
   }
 
   const subcmd = argv[0];
-  if (!subcmd || !["ask", "read", "status", "login", "extract", "cleanup", "trio"].includes(subcmd)) {
-    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login|extract|cleanup|trio>\n`);
+  if (!subcmd || !["ask", "read", "status", "login", "extract", "cleanup", "trio", "download"].includes(subcmd)) {
+    stderr.write(`wfa: UNKNOWN_COMMAND: Unknown or missing cdp subcommand "${subcmd || ""}". Usage: wfa cdp <ask|read|status|login|extract|cleanup|trio|download>\n`);
     return { code: 2 };
   }
 
@@ -2513,6 +2598,7 @@ export async function runCdpCommand(argv = [], deps = {}) {
       return await loginFn(argv.slice(1), deps);
     }
     if (subcmd === "read") return await handleRead(argv.slice(1), deps);
+    if (subcmd === "download") return await handleDownload(argv.slice(1), deps);
     if (subcmd === "extract") return await handleExtract(argv.slice(1), deps);
     if (subcmd === "cleanup") return await handleCleanup(argv.slice(1), deps);
     return await handleAsk(argv.slice(1), deps);

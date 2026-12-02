@@ -559,6 +559,22 @@ async function writeJson(stdout, value) {
   });
 }
 
+// Round 77, item 3: human-readable download lines (same shape as the
+// cdp CLI's printDownloads; the two CLIs keep local copies, like
+// writeJson above). The --json path prints the whole turn record, which
+// already carries downloads[] (server.js copies result.downloads into
+// it); only the human output was missing. One line per file, only when
+// downloads were actually captured; nothing when null/empty.
+function printDownloads(stdout, downloads) {
+  if (!Array.isArray(downloads) || !downloads.length) return;
+  stdout.write("[broker] downloads:\n");
+  for (const d of downloads) {
+    const size = Number.isSafeInteger(d?.sizeBytes) ? ` (${d.sizeBytes} bytes)` : "";
+    const filePath = typeof d?.path === "string" && d.path ? ` — ${d.path}` : "";
+    stdout.write(`  - ${d?.fileName || "(unnamed)"}${size}${filePath}\n`);
+  }
+}
+
 async function waitForTurn({
   record,
   turnId,
@@ -616,6 +632,7 @@ async function waitForTurn({
     } else {
       const text = turn.text || "";
       stdout.write(`${text}${text.endsWith("\n") ? "" : "\n"}`);
+      printDownloads(stdout, turn.downloads);
     }
     return { code: 0, turn };
   }
