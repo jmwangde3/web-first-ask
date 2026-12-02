@@ -19,7 +19,7 @@ import { acquireTurnLock } from "../broker/turn-lock.js";
 import { pace as defaultPace } from "../browser/pacer.js";
 import { withSendSlot as defaultWithSendSlot } from "../browser/stagger.js";
 import { createProviderNetworkMonitor as defaultCreateNetworkMonitor } from "../browser/network-monitor.js";
-import { downloadAllFromProvider as defaultDownloadAllFromProvider } from "../browser/downloads.js";
+import { downloadAllFromProvider as defaultDownloadAllFromProvider, waitForDownloadHydration as defaultWaitForDownloadHydration } from "../browser/downloads.js";
 import { createPauseTracker, summarizePauses, appendPauseEvents } from "../stall-measurement.js";
 import { providerFromUrl } from "./cdp-read.js";
 import { captureComposerState, appendComposerCapture } from "../browser/composer-capture.js";
@@ -2256,6 +2256,44 @@ export async function runCdpDownload({
       err.code = "CANCELLED";
       throw err;
     }
+    // Round 83 (F4): hydration wait. A fresh tab on an existing
+    // conversation shows the composer early but renders the conversation
+    // content seconds later (round 82, render-timing.json: 3 s —
+    // markers 0, controls 0, body 56; 6 s — markers 4, controls 2,
+    // body 482). Looking the controls up right after the editor wait
+    // failed DOWNLOAD_CONTROL_NOT_FOUND for a page that simply had not
+    // rendered yet. Wait for the content first, bounded by the
+    // REMAINING --timeout budget (the editor wait already consumed
+    // part of it); the ask path needs no such wait — the turn itself
+    // takes ~27–35 s, so the page has long since hydrated by capture
+    // time. The wait is observable: the returned evidence carries the
+    // last probe state (markers/controls/bodyLength/waitedMs), so a
+    // live run can tell a hydrated page from an unrendered one.
+    const hydrationFn = deps.waitForDownloadHydration || defaultWaitForDownloadHydration;
+    let hydration = null;
+    try {
+      hydration = await hydrationFn(cdp, sessionId, adapter, {
+        timeoutMs: Math.max(0, timeoutMs - (Date.now() - startTime)),
+        sleep: sleepFn, signal,
+      });
+    } catch (error) {
+      if (error?.code === "DOWNLOAD_HYDRATION_TIMEOUT") {
+        return {
+          status: "failed",
+          provider: normalizedProvider,
+          conversationUrl: url,
+          downloads: [],
+          downloadError: {
+            code: "DOWNLOAD_HYDRATION_TIMEOUT",
+            message: error?.message || String(error),
+          },
+          reason: "download_hydration_timeout",
+          evidence: { hydration: error?.details || null },
+          elapsedMs: Date.now() - startTime,
+        };
+      }
+      throw error;
+    }
     const downloadFn = deps.downloadAllFromProvider || defaultDownloadAllFromProvider;
     let downloads = [];
     let downloadError = null;
@@ -2280,6 +2318,7 @@ export async function runCdpDownload({
         downloads: [],
         downloadError: downloadError || { code: "DOWNLOAD_CAPTURE_FAILED", message: "No downloads captured" },
         reason: (downloadError?.code || "DOWNLOAD_CAPTURE_FAILED").toLowerCase(),
+        evidence: { hydration },
         elapsedMs: Date.now() - startTime,
       };
     }
@@ -2289,6 +2328,7 @@ export async function runCdpDownload({
       conversationUrl: url,
       downloads,
       downloadError,
+      evidence: { hydration },
       elapsedMs: Date.now() - startTime,
     };
   } finally {

@@ -12,7 +12,12 @@ import { WfaError } from "../errors.js";
 // in a directory, and verify them by size and SHA-256. Round 77, item 2:
 // a browser-canceled download fails fast with DOWNLOAD_CANCELED via the
 // Browser.downloadProgress event instead of burning the poll timeout as
-// DOWNLOAD_TIMEOUT; directory polling stays the fallback.
+// DOWNLOAD_TIMEOUT; directory polling stays the fallback. Round 83:
+// `wfa cdp download` waits for the conversation to hydrate
+// (waitForDownloadHydration) before looking the controls up — a fresh
+// tab shows the composer early but renders markers/controls seconds
+// later, and the old code failed DOWNLOAD_CONTROL_NOT_FOUND for a page
+// that simply had not rendered yet.
 //
 // Turn-record shape: a captured download is one entry of the existing
 // `downloads` field (an array, `null` when nothing was captured). One entry:
@@ -168,6 +173,108 @@ export async function snapshotDownloadDir(downloadDir, {
 // cancel flag, so a file that landed before the cancel still wins.
 // A client without onEvent (injected stub clients) yields a no-op
 // watcher whose isCanceled never fires.
+
+// Round 83 (F4) — hydration wait for `wfa cdp download`.
+//
+// A fresh tab on an existing conversation shows the composer early but
+// hydrates the conversation content later: round 82's render-timing
+// probe (render-timing.json) shows 3 s after open — markers 0,
+// controls 0, body 56 — and 6 s — markers 4, controls 2, body 482.
+// runCdpDownload used to look the controls up right after the editor
+// wait (~3.4 s) and fail DOWNLOAD_CONTROL_NOT_FOUND for a page that
+// simply had not rendered yet. The ask path never hit this: the turn
+// itself takes ~27–35 s, so the page has long since hydrated by the
+// time the capture runs. So the download command waits first: poll
+// until the conversation has rendered (at least one user-turn marker
+// OR one visible download control), bounded by the caller's remaining
+// --timeout budget. A page that never renders fails diagnosably as
+// DOWNLOAD_HYDRATION_TIMEOUT with the last probe state, never as the
+// misleading DOWNLOAD_CONTROL_NOT_FOUND. The marker selector is the
+// adapter's downloadTurnMarkerSelector, falling back to
+// userMessageSelector (Claude has no downloadTurnMarkerSelector
+// export); with neither, only controls count. A failed evaluate is
+// treated as not-ready, never as a failure — a transient probe error
+// must not fail the wait.
+export function buildDownloadHydrationProbeJs(adapter) {
+  const markerSelector = adapter?.downloadTurnMarkerSelector
+    || adapter?.userMessageSelector
+    || null;
+  const triggerSelector = adapter?.downloadTriggerSelector || null;
+  return `(() => {
+  const markerSel = ${JSON.stringify(markerSelector)};
+  const triggerSel = ${JSON.stringify(triggerSelector)};
+  const count = (sel) => {
+    if (!sel) return 0;
+    try { return document.querySelectorAll(sel).length; } catch { return 0; }
+  };
+  const isVisible = (el) => {
+    if (!el) return false;
+    const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    return !r || (r.width > 0 && r.height > 0);
+  };
+  const visibleCount = (sel) => {
+    if (!sel) return 0;
+    try { return [...document.querySelectorAll(sel)].filter(isVisible).length; } catch { return 0; }
+  };
+  const bodyLength = (document.body && (document.body.innerText || document.body.textContent) || "").length;
+  return {
+    markers: count(markerSel),
+    controls: visibleCount(triggerSel),
+    bodyLength,
+    readyState: (typeof document !== "undefined" && document.readyState) || "",
+  };
+})()`;
+}
+
+export async function waitForDownloadHydration(cdp, sessionId, adapter, {
+  timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
+  pollIntervalMs = DEFAULT_DOWNLOAD_POLL_MS,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = () => Date.now(),
+  signal,
+} = {}) {
+  if (!cdp || typeof cdp.send !== "function") {
+    throw new WfaError("DOWNLOAD_CAPTURE_FAILED", "A CDP client is required to wait for conversation hydration");
+  }
+  const startTime = now();
+  const expression = buildDownloadHydrationProbeJs(adapter);
+  let last = { markers: 0, controls: 0, bodyLength: 0, readyState: "" };
+  for (;;) {
+    if (signal?.aborted) {
+      const err = new Error("Operation cancelled");
+      err.code = "CANCELLED";
+      throw err;
+    }
+    try {
+      const res = await cdp.send("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+      }, sessionId);
+      const val = res?.result?.value;
+      if (val && typeof val === "object") {
+        last = {
+          markers: Number.isSafeInteger(val.markers) ? val.markers : 0,
+          controls: Number.isSafeInteger(val.controls) ? val.controls : 0,
+          bodyLength: Number.isSafeInteger(val.bodyLength) ? val.bodyLength : 0,
+          readyState: typeof val.readyState === "string" ? val.readyState : "",
+        };
+      }
+    } catch {
+      // A transient probe failure is not-ready, never a failure — the
+      // page may simply not have a main world yet. Keep polling.
+    }
+    if (last.markers > 0 || last.controls > 0) {
+      return { ...last, waitedMs: now() - startTime };
+    }
+    if (now() - startTime >= timeoutMs) {
+      throw new WfaError("DOWNLOAD_HYDRATION_TIMEOUT",
+        `Conversation content did not render within ${timeoutMs}ms for ${adapter?.id || "unknown"} (markers: ${last.markers}, controls: ${last.controls}, bodyLength: ${last.bodyLength})`, {
+          details: { ...last, waitedMs: now() - startTime },
+        });
+    }
+    await sleep(pollIntervalMs);
+  }
+}
 export function createDownloadCancelWatcher(cdp) {
   let canceled = false;
   let canceledGuid = null;

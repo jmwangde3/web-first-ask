@@ -11,9 +11,11 @@ import * as geminiAdapter from "../src/browser/adapters/gemini.js";
 import { buildScopeRootsJs } from "../src/browser/adapters/download-scope.js";
 import { connectCdp } from "../src/browser/cdp.js";
 import {
+  buildDownloadHydrationProbeJs,
   createDownloadCancelWatcher,
   downloadAllFromProvider,
   downloadFromProvider,
+  waitForDownloadHydration,
   waitForDownloadedFile,
 } from "../src/browser/downloads.js";
 import { runCdpDownload } from "../src/engines/cdp-engine.js";
@@ -42,6 +44,16 @@ import { WfaError } from "../src/errors.js";
 // marker-per-turn mock is the reason 39/39 green tests missed the
 // bug (third iteration of the same test-fidelity lesson: build mocks
 // from the live evidence, never from an assumed structure).
+// Round 83 (F4) — `wfa cdp download` looked the controls up right
+// after the editor wait (~3.4 s) and failed DOWNLOAD_CONTROL_NOT_FOUND
+// for a page that simply had not rendered yet: round 82's
+// render-timing.json shows 3 s — markers 0, controls 0, body 56 —
+// and 6 s — markers 4, controls 2, body 482. The download command now
+// waits for hydration (markers OR visible controls present) before
+// the click hook, bounded by the remaining --timeout budget; a page
+// that never renders fails diagnosably as DOWNLOAD_HYDRATION_TIMEOUT
+// with the last probe state. The ask path needs no such wait — the
+// turn itself takes ~27–35 s, so the page has long since hydrated.
 // No live browser: adapter JS runs against document stubs, the cancel
 // watcher against a fake event client, capture against a real temp dir +
 // stub CDP, and the CLIs against injected deps.
@@ -779,14 +791,28 @@ test("R77/item 3 CLI: broker ask --wait prints nothing when the turn carries no 
 // Item 4 — `wfa cdp download`.
 // ---------------------------------------------------------------------------
 
-function downloadHarness({ downloadAllStub, waitForEditorStub } = {}) {
+function downloadHarness({ downloadAllStub, waitForEditorStub, probeValues } = {}) {
   const closedTargets = [];
   let cdpClosed = false;
   let openedUrl = null;
   let connectedPort = null;
+  let evaluateCalls = 0;
+  // Round 83: the hydration probe reads Runtime.evaluate. Scripted
+  // probe states, consumed in order (the last repeats); the default is
+  // an already-hydrated page so the pre-round-83 tests run unchanged.
+  const probes = Array.isArray(probeValues) && probeValues.length
+    ? probeValues
+    : [{ markers: 2, controls: 1, bodyLength: 100, readyState: "complete" }];
+  let probeIndex = 0;
   const fakeCdp = {
     send: async (method, params) => {
       if (method === "Target.closeTarget") closedTargets.push(params.targetId);
+      if (method === "Runtime.evaluate") {
+        evaluateCalls += 1;
+        const value = probes[Math.min(probeIndex, probes.length - 1)];
+        probeIndex += 1;
+        return { result: { value } };
+      }
       return {};
     },
     close: () => { cdpClosed = true; },
@@ -808,6 +834,7 @@ function downloadHarness({ downloadAllStub, waitForEditorStub } = {}) {
     get cdpClosed() { return cdpClosed; },
     get openedUrl() { return openedUrl; },
     get connectedPort() { return connectedPort; },
+    get evaluateCalls() { return evaluateCalls; },
   };
 }
 
@@ -950,4 +977,189 @@ test("R77/item 4 CLI: cdp download without --url is INVALID_ARGUMENT; help lists
   const helpRes = await runCdpCommand(["--help"], { stdout: helpOut, stderr });
   assert.equal(helpRes.code, 0);
   assert.match(helpOut.output, /wfa cdp download --url <conversation-url>/);
+});
+
+// ---------------------------------------------------------------------------
+// Round 83 — hydration wait for `wfa cdp download`.
+// Round 82 failed on timing, not scope: the command looked the controls
+// up ~3.4 s after opening the tab, but render-timing.json shows the
+// page only renders markers/controls at ~6 s (3 s: markers 0, controls
+// 0, body 56; 6 s: markers 4, controls 2, body 482). The probe states
+// below replay those live numbers. The ask path needs no such wait —
+// the turn itself takes ~27–35 s, so the page has long since hydrated
+// by capture time.
+// ---------------------------------------------------------------------------
+
+const R83_NOT_READY = { markers: 0, controls: 0, bodyLength: 56, readyState: "interactive" };
+const R83_READY = { markers: 4, controls: 2, bodyLength: 482, readyState: "complete" };
+
+function makeProbeCdp(script, { throwFirst = false } = {}) {
+  let calls = 0;
+  return {
+    get calls() { return calls; },
+    send: async (method) => {
+      if (method !== "Runtime.evaluate") return {};
+      calls += 1;
+      if (throwFirst && calls === 1) throw new Error("no main world yet");
+      const value = script[Math.min(calls - 1, script.length - 1)];
+      return { result: { value } };
+    },
+  };
+}
+
+test("R83/item 1 waitForDownloadHydration: delayed hydration waits and succeeds (round-82 render timing)", async () => {
+  const cdp = makeProbeCdp([R83_NOT_READY, R83_NOT_READY, R83_READY]);
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  assert.equal(state.markers, 4);
+  assert.equal(state.controls, 2);
+  assert.equal(state.bodyLength, 482);
+  assert.equal(state.waitedMs, 500);
+  assert.equal(cdp.calls, 3);
+});
+
+test("R83/item 1 waitForDownloadHydration: a page that never renders fails diagnosably as DOWNLOAD_HYDRATION_TIMEOUT", async () => {
+  const cdp = makeProbeCdp([R83_NOT_READY]);
+  let fakeNow = 1000;
+  await assert.rejects(
+    () => waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+      timeoutMs: 500,
+      pollIntervalMs: 250,
+      sleep: async () => { fakeNow += 250; },
+      now: () => fakeNow,
+    }),
+    (err) => {
+      assert.equal(err?.code, "DOWNLOAD_HYDRATION_TIMEOUT");
+      assert.doesNotMatch(err?.message || "", /DOWNLOAD_CONTROL_NOT_FOUND/);
+      assert.match(err?.message || "", /did not render within 500ms/);
+      assert.equal(err?.details?.markers, 0);
+      assert.equal(err?.details?.controls, 0);
+      assert.equal(err?.details?.bodyLength, 56);
+      return true;
+    },
+  );
+  assert.equal(cdp.calls, 3);
+});
+
+test("R83/item 1 waitForDownloadHydration: controls alone count as hydrated (marker selector missed)", async () => {
+  const cdp = makeProbeCdp([{ markers: 0, controls: 1, bodyLength: 300, readyState: "complete" }]);
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  assert.equal(state.controls, 1);
+  assert.equal(state.waitedMs, 0);
+  assert.equal(cdp.calls, 1);
+});
+
+test("R83/item 1 waitForDownloadHydration: a failed evaluate is not-ready, not a failure", async () => {
+  const cdp = makeProbeCdp([R83_READY], { throwFirst: true });
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", chatgptAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  assert.equal(state.markers, 4);
+  assert.equal(cdp.calls, 2);
+});
+
+test("R83/item 1 waitForDownloadHydration: an adapter without a marker selector hydrates on controls alone", async () => {
+  const bareAdapter = { id: "chatgpt", downloadTriggerSelector: chatgptAdapter.downloadTriggerSelector };
+  const cdp = makeProbeCdp([{ markers: 0, controls: 1, bodyLength: 300, readyState: "complete" }]);
+  let fakeNow = 1000;
+  const state = await waitForDownloadHydration(cdp, "s-1", bareAdapter, {
+    timeoutMs: 60000,
+    pollIntervalMs: 250,
+    sleep: async () => { fakeNow += 250; },
+    now: () => fakeNow,
+  });
+  assert.equal(state.controls, 1);
+  assert.equal(cdp.calls, 1);
+});
+
+test("R83/item 1 buildDownloadHydrationProbeJs: counts markers and visible controls on the nested mock shape", () => {
+  for (const [name, adapter] of ADAPTERS) {
+    const conv = makeConversation(adapter, { historicalControls: ["下载文件"], currentControls: ["下载文件"] });
+    const doc = { ...conv.doc, body: { innerText: "turn text" }, readyState: "complete" };
+    const state = runPageJs(buildDownloadHydrationProbeJs(adapter), doc);
+    assert.ok(state.markers > 0, `${name}: the nested mock has markers`);
+    // The probe is a readiness signal, not scoped: it counts every
+    // visible control on the page (history + current turn alike).
+    assert.equal(state.controls, 2, `${name}: both turns' visible controls count`);
+    assert.equal(state.bodyLength, 9, `${name}: body text is measured`);
+    assert.equal(state.readyState, "complete");
+  }
+});
+
+test("R83/item 1 buildDownloadHydrationProbeJs: an unrendered page reports zeros (round-82 3 s sample)", () => {
+  const empty = { querySelectorAll: () => [], body: { innerText: "" }, readyState: "interactive" };
+  const state = runPageJs(buildDownloadHydrationProbeJs(chatgptAdapter), empty);
+  assert.equal(state.markers, 0);
+  assert.equal(state.controls, 0);
+  assert.equal(state.bodyLength, 0);
+  assert.equal(state.readyState, "interactive");
+});
+
+test("R83/item 1 runCdpDownload: delayed hydration waits, then captures (round-82 timing)", async () => {
+  const h = downloadHarness({ probeValues: [R83_NOT_READY, R83_NOT_READY, R83_READY] });
+  const result = await runCdpDownload({
+    url: "https://chatgpt.com/c/abc",
+    home: "/tmp/wfa-r77-home",
+    deps: h.deps,
+  });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.downloads, R77_DOWNLOADS);
+  assert.equal(result.evidence.hydration.markers, 4);
+  assert.equal(result.evidence.hydration.controls, 2);
+  assert.equal(h.evaluateCalls, 3, "the hydration probe ran three times before the capture");
+});
+
+test("R83/item 1 runCdpDownload: a page that never hydrates fails diagnosably and never attempts the capture", async () => {
+  let captureCalled = false;
+  const h = downloadHarness({
+    probeValues: [R83_NOT_READY],
+    downloadAllStub: async () => { captureCalled = true; return R77_DOWNLOADS; },
+  });
+  const result = await runCdpDownload({
+    url: "https://chatgpt.com/c/abc",
+    home: "/tmp/wfa-r77-home",
+    timeoutMs: 400,
+    deps: h.deps,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "download_hydration_timeout");
+  assert.equal(result.downloadError.code, "DOWNLOAD_HYDRATION_TIMEOUT");
+  assert.doesNotMatch(result.downloadError.message, /DOWNLOAD_CONTROL_NOT_FOUND/);
+  assert.equal(result.evidence.hydration.markers, 0);
+  assert.equal(result.evidence.hydration.controls, 0);
+  assert.deepEqual(result.downloads, []);
+  assert.equal(captureCalled, false, "the click hook must never run on an unrendered page");
+});
+
+test("R83/item 1 runCdpDownload: a hydrated page with no files still reports the hydration evidence", async () => {
+  const h = downloadHarness({
+    downloadAllStub: async () => { throw new WfaError("DOWNLOAD_TIMEOUT", "No download appeared"); },
+  });
+  const result = await runCdpDownload({
+    url: "https://chatgpt.com/c/abc",
+    home: "/tmp/wfa-r77-home",
+    deps: h.deps,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "download_timeout");
+  // The page WAS hydrated, so DOWNLOAD_TIMEOUT is the honest code here
+  // — the hydration evidence is what distinguishes it from the
+  // round-82 failure (a page that never rendered at all).
+  assert.equal(result.evidence.hydration.markers, 2);
+  assert.equal(result.evidence.hydration.controls, 1);
 });
