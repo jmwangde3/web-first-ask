@@ -1883,8 +1883,13 @@ async function handleCleanup(argv, deps = {}) {
             });
             if (isRiskControlReason(parsed.reason)) {
               bulkAbortedByRisk = { provider: prov, reason: parsed.reason, url: rec.conversationUrl };
-              await writeRiskHalt(home, bulkAbortedByRisk).catch(() => {});
-              await notifyBrokerRiskHalt(home, bulkAbortedByRisk, deps);
+              const notifyRes = await notifyBrokerRiskHalt(home, bulkAbortedByRisk, deps);
+              if (!notifyRes.notified) {
+                await writeRiskHalt(home, bulkAbortedByRisk).catch(() => {});
+                if (notifyRes.brokerPresent) {
+                  (deps.stderr || process.stderr).write(`[wfa][WARN] Running broker did not confirm risk-halt trip (${notifyRes.error || notifyRes.status || "unreachable"}); local halt file written as fallback.\n`);
+                }
+              }
               (deps.stderr || process.stderr).write(`[wfa][STOP] Risk control or usage limit detected during cleanup on ${prov} (${parsed.reason}). Aborting remaining cleanup immediately and reporting to the user.\n`);
               break;
             }
@@ -2222,11 +2227,16 @@ async function handleDownload(argv, deps) {
       }
     }
 
+    // When current_turn hydration settled without visible controls yet, allow a bounded
+    // grace window for late-hydrating buttons without delaying already-ready turns.
+    const lateButtonWaitMs = typeof deps.buttonWaitMs === "number"
+      ? Math.max(0, deps.buttonWaitMs)
+      : (scope === "current_turn" && hydration?.settledWithoutControls ? Math.min(3000, timeoutMs) : 0);
     const triggerRes = await triggerDl(cdp, tab.sessionId, adapter, {
       downloadDir,
       beforeFiles,
       timeoutMs,
-      buttonWaitMs: 0,
+      buttonWaitMs: lateButtonWaitMs,
       match,
       scope,
       sleepFn,
@@ -2283,103 +2293,119 @@ async function handleDownload(argv, deps) {
 }
 
 async function notifyBrokerRiskHalt(home, info, deps = {}) {
+  const fetchFn = deps.fetch || fetch;
   try {
     const discoverFn = deps.discoverBroker || discoverBroker;
     const rec = await discoverFn(home);
-    if (rec?.host && rec?.port && rec?.token) {
-      await fetch(`http://${rec.host}:${rec.port}/risk-halt/trip`, {
+    if (!rec?.host || !rec?.port || !rec?.token) {
+      return { notified: false, brokerPresent: false };
+    }
+    try {
+      const resp = await fetchFn(`http://${rec.host}:${rec.port}/risk-halt/trip`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-wfa-token": rec.token, connection: "close" },
         body: JSON.stringify(info || {}),
-      }).catch(() => {});
+      });
+      if (resp.ok) return { notified: true, brokerPresent: true, status: resp.status };
+      return { notified: false, brokerPresent: true, status: resp.status, error: `HTTP_${resp.status}` };
+    } catch (err) {
+      return { notified: false, brokerPresent: true, error: err?.code || err?.message || "BROKER_UNREACHABLE" };
     }
-  } catch {}
+  } catch (err) {
+    return { notified: false, brokerPresent: false, error: err?.code || err?.message || "DISCOVER_FAILED" };
+  }
 }
 
-async function handleResetRiskHalt(argv, deps = {}) {
+async function resetBrokerOrOfflineLatch(argv, deps, {
+  endpoint,
+  label,
+  defaultErrorCode,
+  clearFn,
+}) {
   const stdout = deps.stdout || process.stdout;
   const home = deps.home || getHomeDir();
   const { options } = parseArgs(argv);
-  const clearFn = deps.clearRiskHalt || clearRiskHalt;
   const fetchFn = deps.fetch || fetch;
-  let brokerCleared = false;
-  let brokerHandled = false;
-  try {
-    const discoverFn = deps.discoverBroker || discoverBroker;
-    const rec = await discoverFn(home);
-    if (rec?.host && rec?.port && rec?.token) {
-      const resp = await fetchFn(`http://${rec.host}:${rec.port}/risk-halt/clear`, {
+  const discoverFn = deps.discoverBroker || discoverBroker;
+  const rec = await discoverFn(home).catch(() => null);
+
+  if (rec?.host && rec?.port && rec?.token) {
+    // Running broker owns safety-state mutations; never silently fall back to local delete
+    // when a live broker record exists and the broker request fails or rejects the clear.
+    let resp;
+    try {
+      resp = await fetchFn(`http://${rec.host}:${rec.port}${endpoint}`, {
         method: "POST",
         headers: { "x-wfa-token": rec.token, connection: "close" },
       });
-      if (resp.ok) {
-        brokerCleared = true;
-        brokerHandled = true;
-      } else if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        const payload = {
-          cleared: false,
-          brokerCleared: false,
-          code: body?.code || "STALE_RISK_HALT_CLEAR",
-          error: body?.error || "A newer risk-control halt arrived; halt remains active.",
-          ...(body?.riskHalt ? { riskHalt: body.riskHalt } : {}),
-        };
-        if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-        else stdout.write(`Risk-control halt NOT cleared: ${payload.error}\n`);
-        return { code: 1, result: payload };
-      }
-    }
-  } catch {}
-  if (!brokerHandled) {
-    try {
-      await clearFn(home);
     } catch (err) {
       const payload = {
         cleared: false,
         brokerCleared: false,
-        code: err?.code || "RISK_HALT_CLEAR_FAILED",
-        error: err?.message || "Failed to clear risk-control halt file.",
+        code: err?.code || "BROKER_CLEAR_UNREACHABLE",
+        error: err?.message || `Failed to reach running broker for ${endpoint}.`,
       };
       if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-      else stdout.write(`Risk-control halt NOT cleared: ${payload.error}\n`);
+      else stdout.write(`${label} NOT cleared: ${payload.error}\n`);
       return { code: 1, result: payload };
     }
+    if (resp.ok) {
+      const payload = { cleared: true, brokerCleared: true };
+      if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      else stdout.write(`${label} cleared (brokerCleared=true).\n`);
+      return { code: 0, result: payload };
+    }
+    const body = await resp.json().catch(() => ({}));
+    const payload = {
+      cleared: false,
+      brokerCleared: false,
+      status: resp.status,
+      code: body?.code || defaultErrorCode,
+      error: body?.error || `Broker rejected ${endpoint} with HTTP ${resp.status}.`,
+      ...(body?.riskHalt ? { riskHalt: body.riskHalt } : {}),
+      ...(body?.geminiQuarantine ? { geminiQuarantine: body.geminiQuarantine } : {}),
+    };
+    if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    else stdout.write(`${label} NOT cleared: ${payload.error}\n`);
+    return { code: 1, result: payload };
   }
-  const payload = { cleared: true, brokerCleared };
+
+  // Offline path: only runs when discoverBroker() confirms no live broker is running.
+  try {
+    await clearFn(home);
+  } catch (err) {
+    const payload = {
+      cleared: false,
+      brokerCleared: false,
+      code: err?.code || defaultErrorCode,
+      error: err?.message || `Failed to clear ${label.toLowerCase()} file.`,
+    };
+    if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    else stdout.write(`${label} NOT cleared: ${payload.error}\n`);
+    return { code: 1, result: payload };
+  }
+  const payload = { cleared: true, brokerCleared: false };
   if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  else stdout.write(`Risk-control halt cleared (brokerCleared=${brokerCleared}).\n`);
+  else stdout.write(`${label} cleared (brokerCleared=false).\n`);
   return { code: 0, result: payload };
 }
 
+async function handleResetRiskHalt(argv, deps = {}) {
+  return resetBrokerOrOfflineLatch(argv, deps, {
+    endpoint: "/risk-halt/clear",
+    label: "Risk-control halt",
+    defaultErrorCode: "RISK_HALT_CLEAR_FAILED",
+    clearFn: deps.clearRiskHalt || clearRiskHalt,
+  });
+}
+
 async function handleResetGeminiQuarantine(argv, deps = {}) {
-  const stdout = deps.stdout || process.stdout;
-  const home = deps.home || getHomeDir();
-  const { options } = parseArgs(argv);
-  const clearFn = deps.clearGeminiQuarantine || clearGeminiQuarantine;
-  const fetchFn = deps.fetch || fetch;
-  let brokerCleared = false;
-  let brokerHandled = false;
-  try {
-    const discoverFn = deps.discoverBroker || discoverBroker;
-    const rec = await discoverFn(home);
-    if (rec?.host && rec?.port && rec?.token) {
-      const resp = await fetchFn(`http://${rec.host}:${rec.port}/gemini-quarantine/clear`, {
-        method: "POST",
-        headers: { "x-wfa-token": rec.token, connection: "close" },
-      });
-      if (resp.ok) {
-        brokerCleared = true;
-        brokerHandled = true;
-      }
-    }
-  } catch {}
-  if (!brokerHandled) {
-    await clearFn(home);
-  }
-  const payload = { cleared: true, brokerCleared };
-  if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  else stdout.write(`Gemini quarantine cleared (brokerCleared=${brokerCleared}).\n`);
-  return { code: 0, result: payload };
+  return resetBrokerOrOfflineLatch(argv, deps, {
+    endpoint: "/gemini-quarantine/clear",
+    label: "Gemini quarantine",
+    defaultErrorCode: "GEMINI_QUARANTINE_CLEAR_FAILED",
+    clearFn: deps.clearGeminiQuarantine || clearGeminiQuarantine,
+  });
 }
 
 async function handleLogIssue(argv, deps = {}) {

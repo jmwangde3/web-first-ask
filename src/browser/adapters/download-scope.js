@@ -70,14 +70,20 @@ export const DEFAULT_DOWNLOAD_SELECTORS = [
   'a[download]',
 ];
 
+export function buildScopeInfoJs(scope, markerSelector, selList) {
+  if (scope !== "current_turn") {
+    return "({ roots: [document], scoped: false, excludedMarkers: 0 })";
+  }
+  if (typeof markerSelector === "string" && markerSelector.trim()) {
+    return buildScopeRootsJs(markerSelector, selList);
+  }
+  return '({ roots: [], scoped: false, reason: "scope_unavailable", excludedMarkers: 0 })';
+}
+
 export function buildSharedDownloadTriggerJs({ match = null, scope = "all", markerSelector = null, selectors = DEFAULT_DOWNLOAD_SELECTORS } = {}) {
   const matchNeedle = typeof match === "string" && match.trim() ? match.trim().toLowerCase() : null;
   const selList = Array.isArray(selectors) ? selectors.join(", ") : String(selectors || DEFAULT_DOWNLOAD_SELECTORS.join(", "));
-  const scopeExpr = scope === "current_turn"
-    ? (typeof markerSelector === "string" && markerSelector.trim()
-      ? buildScopeRootsJs(markerSelector, selList)
-      : '({ roots: [], scoped: false, reason: "scope_unavailable", excludedMarkers: 0 })')
-    : "({ roots: [document], scoped: false, excludedMarkers: 0 })";
+  const scopeExpr = buildScopeInfoJs(scope, markerSelector, selList);
   return `(() => {
   const matchNeedle = ${JSON.stringify(matchNeedle)};
   const isVisible = (el) => {

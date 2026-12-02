@@ -222,7 +222,7 @@ test("P42-3: independent Gemini quarantine survives global reset-risk-halt and c
   // Wait for turn 1 to settle and quarantine to persist
   for (let i = 0; i < 50; i += 1) {
     const st = await (await fetch(`${broker.url}/status`, { headers })).json();
-    if (st.geminiQuarantine) break;
+    if (st.geminiQuarantine && !st.geminiQuarantine.pending) break;
     await new Promise((r) => setTimeout(r, 20));
   }
 

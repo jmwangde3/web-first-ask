@@ -1,4 +1,4 @@
-import { buildScopeRootsJs, buildSharedDownloadTriggerJs, DEFAULT_DOWNLOAD_SELECTORS } from "./adapters/download-scope.js";
+import { buildScopeInfoJs, buildSharedDownloadTriggerJs, DEFAULT_DOWNLOAD_SELECTORS } from "./adapters/download-scope.js";
 
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
@@ -377,11 +377,7 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
   const start = Date.now();
   const deadline = start + Math.max(0, timeoutMs);
   const selList = DEFAULT_DOWNLOAD_SELECTORS.join(", ");
-  const scopeExpr = scope === "current_turn"
-    ? (typeof markerSelector === "string" && markerSelector.trim()
-      ? buildScopeRootsJs(markerSelector, selList)
-      : '({ roots: [], scoped: false, reason: "scope_unavailable", excludedMarkers: 0 })')
-    : "({ roots: [document], scoped: false, excludedMarkers: 0 })";
+  const scopeExpr = buildScopeInfoJs(scope, markerSelector, selList);
   const probeExpr = `(() => {
     const isVis = (el) => {
       if (!el || !el.isConnected) return false;

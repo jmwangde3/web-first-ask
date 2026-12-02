@@ -445,14 +445,17 @@ test("M11 (P54-P55): tripRiskHalt blocks concurrent /turns synchronously, return
     headers: { "x-wfa-token": broker.token, connection: "close" },
   });
   await clearStarted;
-  const trip2Res = await fetch(`${broker.url}/risk-halt/trip`, {
+  // Fire trip2 while clearRiskHalt holds the serial mutation mutex; trip2 synchronously
+  // bumps generation and queues its write strictly AFTER clearRiskHalt finishes.
+  const trip2Promise = fetch(`${broker.url}/risk-halt/trip`, {
     method: "POST",
     headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
     body: JSON.stringify({ provider: "chatgpt", reason: "account_restricted", forceNewEvent: true }),
   });
-  assert.equal(trip2Res.status, 200);
+  await new Promise((r) => setTimeout(r, 15));
   releaseClearResolve();
-  const clearRes = await clearPromise;
+  const [clearRes, trip2Res] = await Promise.all([clearPromise, trip2Promise]);
+  assert.equal(trip2Res.status, 200);
   assert.equal(clearRes.status, 409);
 
   // Durable disk invariant: halt file must STILL exist on disk with trip2's reason after 409
@@ -692,21 +695,22 @@ test("M18 (P56 R5+R7+R8): eventId persists to disk, clearRiskHalt surfaces error
   assert.equal(typeof diskHalt?.eventId, "string");
   assert.ok(diskHalt.eventId.length > 8);
 
-  // Clear global risk-halt -> Gemini must STILL be blocked by in-memory fail-closed quarantine
+  // P57: When Gemini quarantine failed to persist, global clear is blocked (409) so
+  // the durable global halt file is preserved across broker restart.
   const clearRes = await fetch(`${broker.url}/risk-halt/clear`, {
     method: "POST",
     headers: { "x-wfa-token": broker.token, connection: "close" },
   });
-  assert.equal(clearRes.status, 200);
+  assert.equal(clearRes.status, 409);
+  const clearBody = await clearRes.json();
+  assert.equal(clearBody.code, "GEMINI_QUARANTINE_NOT_PERSISTED");
+  assert.equal((await readRiskHalt(home))?.active, true);
   const gemTurn = await fetch(`${broker.url}/turns`, {
     method: "POST",
     headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
     body: JSON.stringify({ provider: "gemini", prompt: "should stay blocked" }),
   });
   assert.equal(gemTurn.status, 423);
-  const gemBody = await gemTurn.json();
-  assert.equal(gemBody.code, "GEMINI_QUARANTINED");
-  assert.equal(gemBody.geminiQuarantine?.persistenceError, true);
 
   // CLI local clear error propagation (R7)
   let out = "";

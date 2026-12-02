@@ -2,7 +2,7 @@
 
 ## 1.2.0 - 2026-12-02
 
-- Consolidated `neon` (new `main`) with selected `gpt` (D17 bounded broker shutdown safety-write ownership, D20 unified submit spacing gate) and `muse` (F4 current-turn download scope, controls-first hydration, DOM-based `waitForEditor` login-wall fast-fail, `store.js` stale own-PID reclaim) improvements; retained positive-coordinate `sinkWindowToBottom` cold-launch, global `risk-halt` + independent Gemini quarantine, and set default broker concurrency to 3 per provider / 6 total.
+- Consolidated `neon` (new `main`) with selected `gpt` (D17-Lite serialized safety-state mutation queue, final `/turns` admission gate, bounded 15 s broker shutdown safety-write ownership, `gpt` D20 unified submit spacing gate) and `muse` (F4 fail-closed current-turn download scope, scope-aware controls-first hydration with late-button grace window, DOM-based `waitForEditor` login-wall fast-fail, `store.js` stale own-PID reclaim) improvements; retained positive-coordinate `sinkWindowToBottom` cold-launch, global `risk-halt` + independent Gemini quarantine (broker-owned CLI reset), and set default broker concurrency to 3 per provider / 6 total.
 
 ## 1.0.0 - Historical Baseline
 

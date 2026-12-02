@@ -179,6 +179,49 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   let riskHaltGeneration = riskHalt ? 1 : 0;
   let activeHaltPersistPromise = null;
   let geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
+  let geminiQuarantineGeneration = geminiQuarantine ? 1 : 0;
+  let safetyMutationChain = Promise.resolve();
+
+  // Serializes all safety-critical disk mutations (global risk-halt + Gemini quarantine
+  // writes and clears) so overlapping trips/clears can never race or clobber newer latches.
+  function runSafetyMutation(fn) {
+    const next = safetyMutationChain.then(fn, fn);
+    safetyMutationChain = next.then(() => {}, () => {});
+    return trackSafetyWrite(next);
+  }
+
+  function sendAdmissionBlock(res, provider, deleteTurnId = null) {
+    if (closing) {
+      if (deleteTurnId) turns.delete(deleteTurnId);
+      send(res, 503, { code: "BROKER_UNREACHABLE" });
+      return true;
+    }
+    if (riskHalt) {
+      if (deleteTurnId) turns.delete(deleteTurnId);
+      send(res, 423, {
+        code: "RISK_CONTROL_HALTED",
+        error: "RISK_CONTROL_HALTED",
+        riskControlDetected: true,
+        stopImmediately: true,
+        riskHalt,
+        hint: "Risk control or service restriction was detected. Stop all wfa operations, report to the user, and run `wfa cdp reset-risk-halt` only after the user explicitly confirms recovery.",
+      });
+      return true;
+    }
+    if (provider && String(provider).toLowerCase() === "gemini" && geminiQuarantine) {
+      if (deleteTurnId) turns.delete(deleteTurnId);
+      send(res, 423, {
+        code: "GEMINI_QUARANTINED",
+        error: "GEMINI_QUARANTINED",
+        riskControlDetected: true,
+        stopImmediately: true,
+        geminiQuarantine,
+        hint: "Gemini is independently quarantined after an account/service restriction (survives global risk-halt release). Run `wfa cdp reset-gemini-quarantine` only after you confirm Gemini has recovered.",
+      });
+      return true;
+    }
+    return false;
+  }
   let idleSince = Date.now();
   let idleTriggered = false;
   let boundPort = null;
@@ -323,9 +366,11 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
 
   async function tripRiskHalt(sourceTurn) {
     // Synchronously latch in-memory pending stop and bump generation BEFORE any await
-    // so concurrent /turns and drain() cannot slip through while disk write is in flight.
+    // so concurrent /turns, /risk-halt/clear, and drain() cannot slip through while disk I/O runs.
     let persisted = true;
     let persistError = null;
+    let geminiQuarantinePersisted = null;
+    let geminiQuarantineError = null;
     const needsNewLatch = !riskHalt || riskHalt.persistenceError === true || Boolean(sourceTurn?._forceNewEvent);
     let pendingPayload = null;
     let gen = riskHaltGeneration;
@@ -352,6 +397,31 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       riskHalt = pendingPayload;
     }
 
+    const srcProv = String(sourceTurn?.provider || riskHalt?.provider || "").toLowerCase();
+    const srcReason = String(sourceTurn?.reason || riskHalt?.reason || "").toLowerCase();
+    const needsGeminiQuarantine = srcProv === "gemini" && ["account_restricted", "service_usage_limit", "provider_limits_page", "human_verification_required"].includes(srcReason);
+    let qGen = geminiQuarantineGeneration;
+    let qPayload = null;
+    if (needsGeminiQuarantine) {
+      geminiQuarantineGeneration += 1;
+      qGen = geminiQuarantineGeneration;
+      qPayload = {
+        triggerTurnId: sourceTurn?.id || riskHalt?.turnId || "unknown",
+        reason: srcReason,
+        url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || riskHalt?.url || null,
+        title: sourceTurn?.evidence?.title || riskHalt?.title || null,
+        message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || riskHalt?.message || null,
+      };
+      geminiQuarantine = {
+        schema: 1,
+        active: true,
+        pending: true,
+        generation: qGen,
+        trippedAt: new Date().toISOString(),
+        ...qPayload,
+      };
+    }
+
     // Immediately abort OTHER active running turns before awaiting disk I/O
     // (queued turns cannot start while riskHalt is latched because drain() checks riskHalt).
     for (const [activeId, controller] of controllers) {
@@ -363,9 +433,9 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     }
 
     if (needsNewLatch && pendingPayload) {
-      const persistOp = (async () => {
+      const persistOp = runSafetyMutation(async () => {
         try {
-          const written = await trackSafetyWrite(writeRiskHaltFn(home, {
+          const written = await writeRiskHaltFn(home, {
             eventId,
             provider: pendingPayload.provider,
             reason: pendingPayload.reason,
@@ -373,7 +443,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
             url: pendingPayload.url,
             title: pendingPayload.title,
             message: pendingPayload.message,
-          }));
+          });
           if (riskHaltGeneration === gen) {
             riskHalt = { ...written, eventId: written?.eventId || eventId, generation: gen, pending: false, persistenceError: false };
           }
@@ -390,7 +460,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
           log("risk_control_halt_persist_failed", { eventId, error: err?.code || err?.message || "write_failed" });
           return { persisted: false, error: err };
         }
-      })();
+      });
       activeHaltPersistPromise = persistOp;
       try {
         const outcome = await persistOp;
@@ -407,36 +477,38 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       persistError = outcome.error;
     }
 
-    const srcProv = String(sourceTurn?.provider || riskHalt?.provider || "").toLowerCase();
-    const srcReason = String(sourceTurn?.reason || riskHalt?.reason || "").toLowerCase();
-    if (srcProv === "gemini" && ["account_restricted", "service_usage_limit", "provider_limits_page", "human_verification_required"].includes(srcReason)) {
-      const qPayload = {
-        triggerTurnId: sourceTurn?.id || riskHalt?.turnId || "unknown",
-        reason: srcReason,
-        url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || riskHalt?.url || null,
-        title: sourceTurn?.evidence?.title || riskHalt?.title || null,
-        message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || riskHalt?.message || null,
-      };
-      try {
-        geminiQuarantine = await trackSafetyWrite(writeGeminiQuarantineFn(home, qPayload));
-        log("gemini_quarantine_tripped", { reason: srcReason, turnId: sourceTurn?.id || null });
-      } catch (err) {
-        // Fail closed in memory even if disk persistence fails so clearing global risk-halt
-        // cannot accidentally re-enable Gemini.
-        geminiQuarantine = {
-          schema: 1,
-          active: true,
-          trippedAt: new Date().toISOString(),
-          ...qPayload,
-          persistenceError: true,
-          persistenceErrorCode: err?.code || err?.message || "GEMINI_QUARANTINE_WRITE_FAILED",
-        };
-        log("gemini_quarantine_persist_failed", {
-          reason: srcReason,
-          turnId: sourceTurn?.id || null,
-          error: err?.code || err?.message || "write_failed",
-        });
-      }
+    if (needsGeminiQuarantine && qPayload) {
+      const qOutcome = await runSafetyMutation(async () => {
+        try {
+          const written = await writeGeminiQuarantineFn(home, qPayload);
+          if (geminiQuarantineGeneration === qGen) {
+            geminiQuarantine = { ...written, generation: qGen, pending: false, persistenceError: false };
+          }
+          log("gemini_quarantine_tripped", { reason: srcReason, turnId: sourceTurn?.id || null });
+          return { persisted: true, error: null };
+        } catch (err) {
+          if (geminiQuarantineGeneration === qGen) {
+            geminiQuarantine = {
+              schema: 1,
+              active: true,
+              pending: false,
+              generation: qGen,
+              trippedAt: new Date().toISOString(),
+              ...qPayload,
+              persistenceError: true,
+              persistenceErrorCode: err?.code || err?.message || "GEMINI_QUARANTINE_WRITE_FAILED",
+            };
+          }
+          log("gemini_quarantine_persist_failed", {
+            reason: srcReason,
+            turnId: sourceTurn?.id || null,
+            error: err?.code || err?.message || "write_failed",
+          });
+          return { persisted: false, error: err };
+        }
+      });
+      geminiQuarantinePersisted = qOutcome.persisted;
+      geminiQuarantineError = qOutcome.error;
     }
     log("risk_control_halt_tripped", { provider: riskHalt.provider, reason: riskHalt.reason, turnId: riskHalt.turnId, persisted });
 
@@ -462,7 +534,14 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         })());
       }
     }
-    return { persisted, error: persistError, riskHalt };
+    return {
+      persisted,
+      error: persistError,
+      riskHalt,
+      geminiQuarantinePersisted,
+      geminiQuarantineError,
+      geminiQuarantine,
+    };
   }
 
   function drain() {
@@ -512,66 +591,118 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     }
     if (req.method === "POST" && pathname === "/risk-halt/clear") {
       const expectedGen = riskHaltGeneration;
-      await trackSafetyWrite(clearRiskHaltFn(home));
-      if (riskHaltGeneration !== expectedGen) {
-        // A newer trip arrived while clearRiskHaltFn was deleting the file; re-persist
-        // the active halt so durable disk state stays consistent with in-memory fail-closed state.
-        if (activeHaltPersistPromise) {
-          await activeHaltPersistPromise.catch(() => {});
+      const wasPending = Boolean(riskHalt?.pending);
+      const outcome = await runSafetyMutation(async () => {
+        if (wasPending || riskHalt?.pending || riskHaltGeneration !== expectedGen) {
+          log("risk_control_halt_clear_stale", { expectedGen, currentGen: riskHaltGeneration, wasPending });
+          return {
+            status: 409,
+            body: {
+              cleared: false,
+              code: "STALE_RISK_HALT_CLEAR",
+              error: "A newer or pending risk-control halt is active; halt was not cleared.",
+              riskHalt,
+            },
+          };
         }
-        const latestGen = riskHaltGeneration;
-        const currentHalt = riskHalt;
-        if (currentHalt) {
-          try {
-            const rewritten = await trackSafetyWrite(writeRiskHaltFn(home, {
-              eventId: currentHalt.eventId || undefined,
-              provider: currentHalt.provider || null,
-              reason: currentHalt.reason || "risk_control_detected",
-              turnId: currentHalt.turnId || null,
-              url: currentHalt.url || null,
-              title: currentHalt.title || null,
-              message: currentHalt.message || null,
-            }));
-            if (riskHaltGeneration === latestGen) {
-              riskHalt = {
-                ...rewritten,
-                eventId: currentHalt.eventId || null,
-                generation: latestGen,
-                pending: false,
-                persistenceError: false,
-              };
-            }
-          } catch (err) {
-            if (riskHaltGeneration === latestGen && riskHalt) {
-              riskHalt = {
-                ...riskHalt,
-                pending: false,
-                persistenceError: true,
-                persistenceErrorCode: err?.code || err?.message || "RISK_HALT_REPERSIST_FAILED",
-              };
-            }
-            log("risk_control_halt_repersist_failed", { error: err?.code || err?.message || "write_failed" });
-          }
+        if (geminiQuarantine?.persistenceError === true) {
+          log("risk_control_halt_clear_blocked_by_unpersisted_quarantine", { reason: geminiQuarantine.reason || null });
+          return {
+            status: 409,
+            body: {
+              cleared: false,
+              code: "GEMINI_QUARANTINE_NOT_PERSISTED",
+              error: "Cannot clear global risk-control halt while Gemini quarantine failed to persist to disk.",
+              riskHalt,
+              geminiQuarantine,
+            },
+          };
         }
-        log("risk_control_halt_clear_stale", { expectedGen, currentGen: riskHaltGeneration });
-        send(res, 409, {
-          cleared: false,
-          code: "STALE_RISK_HALT_CLEAR",
-          error: "A newer risk-control halt arrived while clearing the previous halt.",
-          riskHalt,
-        });
-        return;
-      }
-      riskHalt = null;
-      log("risk_control_halt_cleared", { geminiQuarantineStillActive: Boolean(geminiQuarantine) });
-      send(res, 200, { cleared: true, geminiQuarantineActive: Boolean(geminiQuarantine) });
+        try {
+          await clearRiskHaltFn(home);
+        } catch (err) {
+          log("risk_control_halt_clear_failed", { error: err?.code || err?.message || "clear_failed" });
+          return {
+            status: 500,
+            body: {
+              cleared: false,
+              code: err?.code || "RISK_HALT_CLEAR_FAILED",
+              error: err?.message || "Failed to clear risk-control halt file.",
+              riskHalt,
+            },
+          };
+        }
+        // If a newer trip arrived while clearRiskHaltFn was running, its write is queued
+        // immediately after this mutation in runSafetyMutation; keep memory halted and return 409.
+        if (riskHaltGeneration !== expectedGen) {
+          log("risk_control_halt_clear_stale", { expectedGen, currentGen: riskHaltGeneration });
+          return {
+            status: 409,
+            body: {
+              cleared: false,
+              code: "STALE_RISK_HALT_CLEAR",
+              error: "A newer risk-control halt arrived while clearing the previous halt.",
+              riskHalt,
+            },
+          };
+        }
+        riskHalt = null;
+        log("risk_control_halt_cleared", { geminiQuarantineStillActive: Boolean(geminiQuarantine) });
+        return {
+          status: 200,
+          body: { cleared: true, geminiQuarantineActive: Boolean(geminiQuarantine) },
+        };
+      });
+      send(res, outcome.status, outcome.body);
       return;
     }
     if (req.method === "POST" && pathname === "/gemini-quarantine/clear") {
-      await trackSafetyWrite(clearGeminiQuarantineFn(home));
-      geminiQuarantine = null;
-      log("gemini_quarantine_cleared", {});
-      send(res, 200, { cleared: true });
+      const expectedGen = geminiQuarantineGeneration;
+      const wasPending = Boolean(geminiQuarantine?.pending);
+      const outcome = await runSafetyMutation(async () => {
+        if (wasPending || geminiQuarantine?.pending || geminiQuarantineGeneration !== expectedGen) {
+          log("gemini_quarantine_clear_stale", { expectedGen, currentGen: geminiQuarantineGeneration, wasPending });
+          return {
+            status: 409,
+            body: {
+              cleared: false,
+              code: "STALE_GEMINI_QUARANTINE_CLEAR",
+              error: "A newer or pending Gemini quarantine is active; quarantine was not cleared.",
+              geminiQuarantine,
+            },
+          };
+        }
+        try {
+          await clearGeminiQuarantineFn(home);
+        } catch (err) {
+          log("gemini_quarantine_clear_failed", { error: err?.code || err?.message || "clear_failed" });
+          return {
+            status: 500,
+            body: {
+              cleared: false,
+              code: err?.code || "GEMINI_QUARANTINE_CLEAR_FAILED",
+              error: err?.message || "Failed to clear Gemini quarantine file.",
+              geminiQuarantine,
+            },
+          };
+        }
+        if (geminiQuarantineGeneration !== expectedGen) {
+          log("gemini_quarantine_clear_stale", { expectedGen, currentGen: geminiQuarantineGeneration });
+          return {
+            status: 409,
+            body: {
+              cleared: false,
+              code: "STALE_GEMINI_QUARANTINE_CLEAR",
+              error: "A newer Gemini quarantine arrived while clearing the previous quarantine.",
+              geminiQuarantine,
+            },
+          };
+        }
+        geminiQuarantine = null;
+        log("gemini_quarantine_cleared", {});
+        return { status: 200, body: { cleared: true } };
+      });
+      send(res, outcome.status, outcome.body);
       return;
     }
     if (req.method === "POST" && pathname === "/risk-halt/trip") {
@@ -593,41 +724,26 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         });
         return;
       }
-      send(res, 200, { tripped: true, riskHalt: tripRes.riskHalt });
+      send(res, 200, {
+        tripped: true,
+        riskHalt: tripRes.riskHalt,
+        ...(tripRes.geminiQuarantinePersisted !== null ? {
+          geminiQuarantinePersisted: tripRes.geminiQuarantinePersisted,
+          geminiQuarantine: tripRes.geminiQuarantine,
+        } : {}),
+      });
       return;
     }
     if (req.method === "POST" && pathname === "/turns") {
       if (!riskHalt) {
         riskHalt = await readRiskHaltOrFailClosed(home);
       }
-      if (riskHalt) {
-        send(res, 423, {
-          code: "RISK_CONTROL_HALTED",
-          error: "RISK_CONTROL_HALTED",
-          riskControlDetected: true,
-          stopImmediately: true,
-          riskHalt,
-          hint: "Risk control or service restriction was detected. Stop all wfa operations, report to the user, and run `wfa cdp reset-risk-halt` only after the user explicitly confirms recovery.",
-        });
-        return;
-      }
+      if (sendAdmissionBlock(res, null)) return;
       const body = await parseBody(req);
-      if (String(body?.provider || "").toLowerCase() === "gemini") {
-        if (!geminiQuarantine) {
-          geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
-        }
-        if (geminiQuarantine) {
-          send(res, 423, {
-            code: "GEMINI_QUARANTINED",
-            error: "GEMINI_QUARANTINED",
-            riskControlDetected: true,
-            stopImmediately: true,
-            geminiQuarantine,
-            hint: "Gemini is independently quarantined after an account/service restriction (survives global risk-halt release). Run `wfa cdp reset-gemini-quarantine` only after you confirm Gemini has recovered.",
-          });
-          return;
-        }
+      if (String(body?.provider || "").toLowerCase() === "gemini" && !geminiQuarantine) {
+        geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
       }
+      if (sendAdmissionBlock(res, body?.provider)) return;
       const turn = createTurn({
         provider: body.provider,
         prompt: body.prompt,
@@ -706,64 +822,11 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
           log("request_persist_failed", { requestId: turn.requestId, code: String(error?.code ?? "REQUEST_WRITE_FAILED") });
         });
       }
-      if (closing) {
-        send(res, 503, { code: "BROKER_UNREACHABLE" });
-        return;
-      }
-      if (riskHalt) {
-        send(res, 423, {
-          code: "RISK_CONTROL_HALTED",
-          error: "RISK_CONTROL_HALTED",
-          riskControlDetected: true,
-          stopImmediately: true,
-          riskHalt,
-          hint: "Risk control or service restriction was detected. Stop all wfa operations, report to the user, and run `wfa cdp reset-risk-halt` only after the user explicitly confirms recovery.",
-        });
-        return;
-      }
-      if (String(turn.provider || "").toLowerCase() === "gemini" && geminiQuarantine) {
-        send(res, 423, {
-          code: "GEMINI_QUARANTINED",
-          error: "GEMINI_QUARANTINED",
-          riskControlDetected: true,
-          stopImmediately: true,
-          geminiQuarantine,
-          hint: "Gemini is independently quarantined after an account/service restriction (survives global risk-halt release). Run `wfa cdp reset-gemini-quarantine` only after you confirm Gemini has recovered.",
-        });
-        return;
-      }
+      if (sendAdmissionBlock(res, turn.provider)) return;
       turns.set(turn.id, turn);
       await persistTurnSnapshot(turn);
       // Final synchronous admission gate: ZERO awaits between this check and schedule()/runTurn().
-      if (closing) {
-        turns.delete(turn.id);
-        send(res, 503, { code: "BROKER_UNREACHABLE" });
-        return;
-      }
-      if (riskHalt) {
-        turns.delete(turn.id);
-        send(res, 423, {
-          code: "RISK_CONTROL_HALTED",
-          error: "RISK_CONTROL_HALTED",
-          riskControlDetected: true,
-          stopImmediately: true,
-          riskHalt,
-          hint: "Risk control or service restriction was detected. Stop all wfa operations, report to the user, and run `wfa cdp reset-risk-halt` only after the user explicitly confirms recovery.",
-        });
-        return;
-      }
-      if (String(turn.provider || "").toLowerCase() === "gemini" && geminiQuarantine) {
-        turns.delete(turn.id);
-        send(res, 423, {
-          code: "GEMINI_QUARANTINED",
-          error: "GEMINI_QUARANTINED",
-          riskControlDetected: true,
-          stopImmediately: true,
-          geminiQuarantine,
-          hint: "Gemini is independently quarantined after an account/service restriction (survives global risk-halt release). Run `wfa cdp reset-gemini-quarantine` only after you confirm Gemini has recovered.",
-        });
-        return;
-      }
+      if (sendAdmissionBlock(res, turn.provider, turn.id)) return;
       const decision = schedule(scheduler, turn);
       if (decision.accepted) runTurn(turn);
       trackIdle();
