@@ -20,7 +20,7 @@ Use WFA when the user explicitly names it or delegates a question or task to Cha
 ## Downloads
 
 - `wfa cdp ask --download-dir <dir>` captures the files a completed turn's answer produces (size + SHA-256 verified) and records them on the turn as `downloads[]` (file name, path, size, hash); the human output prints one line per file, the `--json` output carries the array. A capture failure never fails an already-completed turn — it is recorded as `downloadError` and any files that did land are kept.
-- The download click hook only acts on the current turn (round 77): the last user message plus its following siblings until the next user message. Historical message cards are never clicked, so the number of files waited for no longer varies with the number of cards on the page.
+- The download click hook only acts on the current turn: the shared outer turn container — the lowest common ancestor of the last user message and the last visible download control (round 79 corrected round 77's "marker + following siblings", which was wrong on the live ChatGPT DOM: the marker's nextElementSibling is null and the cards sit in a different branch under the same turn container). Historical message cards are never clicked, so the number of files waited for no longer varies with the number of cards on the page. Live evidence exists only for ChatGPT; Gemini/Claude share the rule unverified.
 - `wfa cdp download --url <conversation-url>` fetches an existing conversation's downloads without running a new turn (provider inferred from the URL host; default directory `<home>/downloads`). Nothing is typed or submitted; the tab it opens is closed afterwards.
 
 ## Failure reasons

@@ -106,7 +106,7 @@
 
 2. **全格式附件上传**：支持上传与读取 ChatGPT、Gemini 网页端支持的各类附件（包括但不限于压缩包、图片、文档等，Gemini 支持解压 `.zip`），并在提交前确认附件已真正生效。
 
-3. **代码包下载**：当 provider 回复生成可下载的代码包或附件时，`wfa` 需能自动下载到本地并保证文件完整。*第 77 轮补充（F4，2026-12-02）：下载点击钩子只作用于当前轮次（最后一条用户消息及其后继兄弟块，直到下一条用户消息；无用户标记时回退整页并以 `scoped:false` 标明），历史消息卡片永不被点击；浏览器取消下载时经 `Browser.downloadProgress` 事件以 `DOWNLOAD_CANCELED` 快速失败（而非烧完轮询超时），已落地的部分文件保留、turn 仍按完成计；`--json` 与人类可读输出均打印 `downloads[]`（文件 + 大小 + 路径，仅在实际捕获到时）；`wfa cdp download --url <conversation-url>` 可在不发起新 turn 的情况下抓取已有会话的下载（provider 由 URL 推断，默认目录 `<home>/downloads`）。下载控件选择器仍是 best-effort，待真机 DOM 核实。*
+3. **代码包下载**：当 provider 回复生成可下载的代码包或附件时，`wfa` 需能自动下载到本地并保证文件完整。*第 77 轮补充（F4，2026-12-02）：下载点击钩子只作用于当前轮次（共享外层轮容器：最后一条用户消息与最后可见下载控件的最低公共祖先——第 79 轮修正，第 77 轮的“标记 + 后继兄弟”在真机 DOM 上是错的，标记的 nextElementSibling 为 null；无用户标记时回退整页并以 `scoped:false` 标明），历史消息卡片永不被点击；浏览器取消下载时经 `Browser.downloadProgress` 事件以 `DOWNLOAD_CANCELED` 快速失败（而非烧完轮询超时），已落地的部分文件保留、turn 仍按完成计；`--json` 与人类可读输出均打印 `downloads[]`（文件 + 大小 + 路径，仅在实际捕获到时）；`wfa cdp download --url <conversation-url>` 可在不发起新 turn 的情况下抓取已有会话的下载（provider 由 URL 推断，默认目录 `<home>/downloads`）。下载控件选择器仍是 best-effort：`button[aria-label*="下载"]` 分支已在真机 DOM 上核实（第 78 轮取证：2 个按钮均为 aria "下载文件"，其余三分支 0 命中），其余三分支仍待核实。*
 
 ## 五、会话复用与清理（原 #9、#22、#29）
 
