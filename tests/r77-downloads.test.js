@@ -31,8 +31,16 @@ import { WfaError } from "../src/errors.js";
 //   3. the human CLI output prints downloads[] (cdp ask + broker ask);
 //   4. `wfa cdp download` captures an existing conversation's downloads
 //      without running a new turn;
-//   5. (comment-only) the best-effort selector note now records the
-//      scoping; the live-DOM probe is round 78's job.
+// Round 79 (F4) — the scope computation was wrong on the live DOM:
+// round 77's "last marker + following siblings" assumed the assistant's
+// cards are the marker's siblings; ChatGPT's live DOM (round 78,
+// dom-ancestry.json) puts marker and cards in different branches under
+// one shared turn container, with the marker's nextElementSibling null.
+// The scope root is now the lowest common ancestor of the last marker
+// and the last visible download control, guarded so a historical latest
+// control yields an empty scope instead of clicking history. The mock
+// DOM was rewritten to the real shared-container shape — the round-77
+// flat-sibling mock is the reason 34/34 green tests missed the bug.
 // No live browser: adapter JS runs against document stubs, the cancel
 // watcher against a fake event client, capture against a real temp dir +
 // stub CDP, and the CLIs against injected deps.
@@ -42,13 +50,25 @@ function runPageJs(js, documentStub, locationStub = { hostname: "chatgpt.com", p
   return new Function("document", "location", `"use strict"; return (${js});`)(documentStub, locationStub);
 }
 
-function makeElement({ text = "", ariaLabel = null, title = null, download = null, hidden = false } = {}) {
+// Tree-shaped mock element: children + parentElement, so the page JS can
+// walk ancestors (lowest-common-ancestor scope, round 79). matches() is
+// exact-string against the selectors the element was built with: a marker
+// matches only its adapter's marker selector, a control only the trigger
+// selector. querySelectorAll walks descendants in document order.
+function makeElement({ text = "", ariaLabel = null, title = null, download = null, hidden = false, marker = false, control = false, markerSelector = null, triggerSelector = null } = {}) {
   const el = {
     innerText: text,
     textContent: text,
     clicked: false,
-    tagName: "BUTTON",
-    nextElementSibling: null,
+    tagName: control ? "BUTTON" : "DIV",
+    children: [],
+    parentElement: null,
+    get nextElementSibling() {
+      if (!el.parentElement) return null;
+      const sibs = el.parentElement.children;
+      const i = sibs.indexOf(el);
+      return i >= 0 && i + 1 < sibs.length ? sibs[i + 1] : null;
+    },
     getAttribute: (name) => {
       if (name === "aria-label") return ariaLabel;
       if (name === "title") return title;
@@ -56,23 +76,29 @@ function makeElement({ text = "", ariaLabel = null, title = null, download = nul
       return null;
     },
     getBoundingClientRect: () => (hidden ? { width: 0, height: 0 } : { width: 12, height: 12 }),
-    querySelectorAll: () => [],
+    querySelectorAll: (selector) => {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(el);
+      return out;
+    },
     querySelector: () => null,
     closest: () => null,
-    matches: () => false,
+    matches: (selector) => (marker && selector === markerSelector) || (control && selector === triggerSelector),
     click() { el.clicked = true; },
   };
   return el;
 }
 
-// A conversation container (user message or assistant block) holding
-// download controls. `marker` marks it as a user-message turn marker.
-function makeContainer({ triggerSelector, markerSelector, controls = [], marker = false } = {}) {
-  const el = makeElement({ text: "turn" });
-  el.tagName = "DIV";
-  el.querySelectorAll = (selector) => (selector === triggerSelector ? [...controls] : []);
-  el.matches = (selector) => marker && selector === markerSelector;
-  return el;
+function attach(parent, child) {
+  parent.children.push(child);
+  child.parentElement = parent;
+  return child;
 }
 
 const ADAPTERS = [
@@ -85,68 +111,124 @@ function markerSelectorFor(adapter) {
   return adapter.downloadTurnMarkerSelector || adapter.userMessageSelector;
 }
 
-// Mock conversation: u1 -> a1 (historical controls) -> u2 -> a2 (current
-// controls) -> footer. The current turn is u2 + a2 + footer; u2 itself
-// may also hold controls (a card inside the user-message div).
-function makeConversation(adapter, { historicalControls = [], currentControls = [], currentUserControls = [] } = {}) {
+// Mock conversation in the REAL live shape (round 79 — ChatGPT
+// dom-ancestry.json from round 78): a conversation list holding one turn
+// container per turn; each turn container holds sibling BRANCHES — a
+// user-message branch (holding the marker, nested; the marker's
+// nextElementSibling is null) and an assistant branch (holding the
+// download controls). The marker and the cards are NOT siblings — the
+// round-77 mock (u1 -> a1 -> u2 -> a2 as flat siblings) was the wrong
+// shape, which is why 34/34 green tests missed the scope bug (same class
+// of lesson as the round-49/51 bundleHead fixtures: test the real shape).
+// The current turn is turn2; u2 itself may also hold controls (a card
+// inside the user-message div, as a descendant of the marker).
+function makeConversation(adapter, { historicalControls = [], currentControls = [], currentUserControls = [], hiddenControls = [] } = {}) {
   const markerSelector = markerSelectorFor(adapter);
   const triggerSelector = adapter.downloadTriggerSelector;
-  const control = (label) => makeElement({ text: label, ariaLabel: label });
-  const historical = historicalControls.map(control);
-  const current = currentControls.map(control);
-  const currentUser = currentUserControls.map(control);
-  const opts = { triggerSelector, markerSelector };
-  const u1 = makeContainer({ ...opts, marker: true });
-  const a1 = makeContainer({ ...opts, controls: historical });
-  const u2 = makeContainer({ ...opts, controls: currentUser, marker: true });
-  const a2 = makeContainer({ ...opts, controls: current });
-  const footer = makeContainer({ ...opts });
-  u1.nextElementSibling = a1;
-  a1.nextElementSibling = u2;
-  u2.nextElementSibling = a2;
-  a2.nextElementSibling = footer;
-  footer.nextElementSibling = null;
-  const allControls = [...historical, ...current, ...currentUser];
+  const opts = { markerSelector, triggerSelector };
+  const control = (label, extra = {}) => makeElement({ text: label, ariaLabel: label, control: true, ...opts, ...extra });
+  const historical = historicalControls.map((label) => control(label));
+  const current = currentControls.map((label) => control(label));
+  const currentUser = currentUserControls.map((label) => control(label));
+  const hidden = hiddenControls.map((label) => control(label, { hidden: true }));
+  const list = makeElement({ text: "list", ...opts });
+  const turn1 = attach(list, makeElement({ text: "turn1", ...opts }));
+  const userBranch1 = attach(turn1, makeElement({ text: "user1", ...opts }));
+  const u1 = attach(userBranch1, makeElement({ text: "u1", marker: true, ...opts }));
+  const asstBranch1 = attach(turn1, makeElement({ text: "asst1", ...opts }));
+  for (const c of historical) attach(asstBranch1, c);
+  const turn2 = attach(list, makeElement({ text: "turn2", ...opts }));
+  const userBranch2 = attach(turn2, makeElement({ text: "user2", ...opts }));
+  const u2 = attach(userBranch2, makeElement({ text: "u2", marker: true, ...opts }));
+  for (const c of currentUser) attach(u2, c);
+  const asstBranch2 = attach(turn2, makeElement({ text: "asst2", ...opts }));
+  for (const c of current) attach(asstBranch2, c);
+  for (const c of hidden) attach(asstBranch2, c);
+  const footer = attach(list, makeElement({ text: "footer", ...opts }));
   const doc = {
-    querySelectorAll: (selector) => {
-      if (selector === markerSelector) return [u1, u2];
-      if (selector === triggerSelector) return [...allControls];
-      return [];
-    },
+    querySelectorAll: (selector) => list.querySelectorAll(selector),
     querySelector: () => null,
   };
-  return { doc, u1, u2, a1, a2, footer, historical, current, currentUser };
+  return { doc, list, turn1, turn2, u1, u2, userBranch1, userBranch2, asstBranch1, asstBranch2, footer, historical, current, currentUser, hidden };
 }
 
 // ---------------------------------------------------------------------------
 // Item 1 — the click hook is scoped to the current turn.
+// Round 79: the scope root is the SHARED TURN CONTAINER (LCA of the last
+// user marker and the last visible download control), not the marker +
+// its following siblings. The mock uses the real live shape (shared
+// turn containers, marker's nextElementSibling null) — the round-77
+// flat-sibling mock is gone.
 // ---------------------------------------------------------------------------
 
-test("R77/item 1 buildScopeRootsJs: last user marker + following siblings, earlier markers excluded", () => {
-  const { doc, u2, a2, footer } = makeConversation(chatgptAdapter, {
+test("R79/item 1 buildScopeRootsJs: LCA of last marker and last visible control is the shared turn container", () => {
+  const { doc, turn2, u2 } = makeConversation(chatgptAdapter, {
     historicalControls: ["Download old.csv"],
     currentControls: ["Download new.csv"],
   });
-  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter)), doc);
+  // The live fact the round-77 rule got wrong: the marker has no next
+  // sibling — the cards are a different branch under the same container.
+  assert.equal(u2.nextElementSibling, null);
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
   assert.equal(scope.scoped, true);
   assert.equal(scope.excludedMarkers, 1);
-  assert.equal(scope.roots.length, 3);
-  assert.equal(scope.roots[0], u2);
-  assert.equal(scope.roots[1], a2);
-  assert.equal(scope.roots[2], footer);
+  assert.equal(scope.roots.length, 1);
+  assert.equal(scope.roots[0], turn2);
 });
 
-test("R77/item 1 buildScopeRootsJs: no markers falls back to document-wide, scoped:false", () => {
+test("R79/item 1 buildScopeRootsJs: no markers falls back to document-wide, scoped:false", () => {
   const doc = { querySelectorAll: () => [], querySelector: () => null };
-  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter)), doc);
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
   assert.equal(scope.scoped, false);
   assert.equal(scope.excludedMarkers, 0);
   assert.equal(scope.roots.length, 1);
   assert.equal(scope.roots[0], doc);
 });
 
+test("R79/item 1 buildScopeRootsJs: latest control historical trips the guard, empty scope", () => {
+  const { doc } = makeConversation(chatgptAdapter, {
+    historicalControls: ["Download old.csv"],
+    currentControls: [],
+  });
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
+  assert.equal(scope.scoped, true);
+  assert.equal(scope.excludedMarkers, 1);
+  assert.equal(scope.roots.length, 0);
+});
+
+test("R79/item 1 buildScopeRootsJs: no visible controls gives empty scope", () => {
+  const { doc } = makeConversation(chatgptAdapter, {
+    historicalControls: [],
+    currentControls: [],
+    hiddenControls: ["Download hidden.csv"],
+  });
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
+  assert.equal(scope.scoped, true);
+  assert.equal(scope.excludedMarkers, 1);
+  assert.equal(scope.roots.length, 0);
+});
+
 for (const [name, adapter] of ADAPTERS) {
-  test(`R77/item 1 ${name} download click JS: unnamed clicks ONLY the current turn's controls`, () => {
+  test(`R79/item 1 ${name} download click JS: round-78 shape — 2 buttons in the latest turn click, history does not`, () => {
+    const { doc, u2, historical, current } = makeConversation(adapter, {
+      historicalControls: ["Download old.csv"],
+      // The live round-78 evidence: both buttons aria "下载文件", visible,
+      // in the latest turn; the old sibling-walk scope found zero of them.
+      currentControls: ["下载文件", "下载文件"],
+    });
+    assert.equal(u2.nextElementSibling, null);
+    const res = runPageJs(adapter.buildDownloadClickJs(null), doc);
+    assert.equal(res.clicked, true);
+    assert.equal(res.clickedCount, 2);
+    assert.equal(res.matchedCount, 2);
+    assert.equal(res.scoped, true);
+    assert.equal(res.excludedCount, 1);
+    assert.equal(historical[0].clicked, false);
+    assert.equal(current[0].clicked, true);
+    assert.equal(current[1].clicked, true);
+  });
+
+  test(`R79/item 1 ${name} download click JS: unnamed clicks the current turn's controls across both branches`, () => {
     const { doc, historical, current, currentUser } = makeConversation(adapter, {
       historicalControls: ["Download old.csv"],
       currentControls: ["Download new-a.csv", "Download new-b.csv"],
@@ -164,7 +246,7 @@ for (const [name, adapter] of ADAPTERS) {
     assert.equal(currentUser[0].clicked, true);
   });
 
-  test(`R77/item 1 ${name} download click JS: named filters within the current turn only`, () => {
+  test(`R79/item 1 ${name} download click JS: named filters within the current turn only`, () => {
     const { doc, historical, current } = makeConversation(adapter, {
       historicalControls: ["Download report.csv"],
       currentControls: ["Download report.csv", "Download other.csv"],
@@ -180,7 +262,7 @@ for (const [name, adapter] of ADAPTERS) {
     assert.equal(current[1].clicked, false);
   });
 
-  test(`R77/item 1 ${name} download click JS: no markers falls back document-wide, scoped:false`, () => {
+  test(`R79/item 1 ${name} download click JS: no markers falls back document-wide, scoped:false`, () => {
     const a = makeElement({ text: "Download a.csv", ariaLabel: "Download a.csv" });
     const b = makeElement({ text: "Download b.csv", ariaLabel: "Download b.csv" });
     const doc = {
@@ -197,7 +279,7 @@ for (const [name, adapter] of ADAPTERS) {
     assert.equal(b.clicked, true);
   });
 
-  test(`R77/item 1 ${name} download click JS: current turn without controls fails closed, history not clicked`, () => {
+  test(`R79/item 1 ${name} download click JS: current turn without controls fails closed, history not clicked`, () => {
     const { doc, historical } = makeConversation(adapter, {
       historicalControls: ["Download old.csv"],
       currentControls: [],

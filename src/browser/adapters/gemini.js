@@ -811,9 +811,10 @@ ${attachmentNameMatchJs}
 }
 
 // F4：provider 产物的下载入口。Round 77 起点击钩子只作用于当前轮次
-// （最后一条 user-query 及其后继兄弟块，直到下一条 user-query；
-// 无 user-marker 时回退整页并以 scoped:false 标明）。选择器仍是
-// best-effort，尚未在真机 DOM 上核实；无匹配控件时返回 clicked:false，
+// （Round 79 改为共享外层轮容器：最后一条 user-query 与最后可见下载控件的
+// 最低公共祖先；无 user-marker 时回退整页并以 scoped:false 标明）。
+// 选择器仍是 best-effort，尚未在真机 DOM 上核实（ChatGPT 的同类取证见
+// 第 78 轮；Gemini 的轮容器形态未经核实）；无匹配控件时返回 clicked:false，
 // 调用方不伪造下载记录。
 export const downloadTriggerSelector = 'button[aria-label*="Download"], button[aria-label*="下载"], a[download], [data-testid*="download"]';
 // Round 77, item 1: the current-turn marker — the same selector
@@ -834,12 +835,15 @@ export function buildDownloadClickJs(fileName) {
     const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
     return !r || (r.width > 0 && r.height > 0);
   };
-  // Round 77, item 1 (F4): scope to the CURRENT turn — the last user
-  // message plus its following siblings until the next user message.
-  // Historical cards are never clicked, so clickedCount (and how many
-  // files the caller waits for) no longer varies with the number of
-  // cards on the page. No markers: document-wide fallback (scoped:false).
-  const scope = ${buildScopeRootsJs(downloadTurnMarkerSelector)};
+  // Round 79 (F4): scope to the CURRENT turn — the shared outer turn
+  // container, i.e. the lowest common ancestor of the last user message
+  // and the last visible download control (round 77's "marker + following
+  // siblings" was wrong on the live DOM: the marker's nextElementSibling
+  // is null and the cards are a different branch under the same turn
+  // container). Historical cards are never clicked, so clickedCount (and
+  // how many files the caller waits for) no longer varies with the number
+  // of cards on the page. No markers: document-wide fallback (scoped:false).
+  const scope = ${buildScopeRootsJs(downloadTurnMarkerSelector, downloadTriggerSelector)};
   const triggerSel = ${JSON.stringify(downloadTriggerSelector)};
   const collect = (root) => {
     const found = [];

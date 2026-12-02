@@ -294,9 +294,12 @@ ${claudeAttachmentNameMatchJs}
 }
 
 // F4 shape, same as the other adapters: best-effort click hook, scoped to
-// the current turn since round 77 (last user message + following siblings;
-// document-wide fallback with scoped:false when no user marker exists).
-// No match returns clicked:false and the caller must not fabricate a download.
+// the current turn since round 77 (round 79: the shared outer turn
+// container — the lowest common ancestor of the last user message and the
+// last visible download control; document-wide fallback with scoped:false
+// when no user marker exists). No match returns clicked:false and the
+// caller must not fabricate a download. Live evidence exists only for
+// ChatGPT; Claude shares the container rule unverified.
 export const downloadTriggerSelector = 'button[aria-label*="Download"], button[aria-label*="下载"], a[download], [data-testid*="download"]';
 export function buildDownloadClickJs(fileName) {
   const wanted = typeof fileName === "string" && fileName.trim()
@@ -313,14 +316,17 @@ export function buildDownloadClickJs(fileName) {
     const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
     return !r || (r.width > 0 && r.height > 0);
   };
-  // Round 77, item 1 (F4): scope to the CURRENT turn — the last user
-  // message plus its following siblings until the next user message.
-  // Historical cards are never clicked, so clickedCount (and how many
-  // files the caller waits for) no longer varies with the number of
-  // cards on the page. No markers: document-wide fallback (scoped:false).
+  // Round 79 (F4): scope to the CURRENT turn — the shared outer turn
+  // container, i.e. the lowest common ancestor of the last user message
+  // and the last visible download control (round 77's "marker + following
+  // siblings" was wrong on the live DOM: the marker's nextElementSibling
+  // is null and the cards are a different branch under the same turn
+  // container). Historical cards are never clicked, so clickedCount (and
+  // how many files the caller waits for) no longer varies with the number
+  // of cards on the page. No markers: document-wide fallback (scoped:false).
   // The marker is the adapter's userMessageSelector (UNVERIFIED — see
   // above); when it matches nothing the fallback keeps the old behaviour.
-  const scope = ${buildScopeRootsJs(userMessageSelector)};
+  const scope = ${buildScopeRootsJs(userMessageSelector, downloadTriggerSelector)};
   const triggerSel = ${JSON.stringify(downloadTriggerSelector)};
   const collect = (root) => {
     const found = [];
