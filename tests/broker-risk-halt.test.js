@@ -267,3 +267,70 @@ test("P57-R8+R9: CLI reset does NOT fall back to local delete when live broker r
   assert.equal(JSON.parse(out).cleared, false);
   assert.ok(await readGeminiQuarantine(home));
 });
+
+test("P58-R2: expectedEventId mismatch returns 409 on both /risk-halt/clear and /gemini-quarantine/clear without touching disk", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-p58-r2-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const broker = await startBroker({
+    home,
+    mode: "tray",
+    runner: { async run() { return { status: "completed", text: "ok" }; } },
+  });
+  t.after(() => broker.close().catch(() => {}));
+
+  const trip1 = await fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "gemini", reason: "account_restricted" }),
+  });
+  assert.equal(trip1.status, 200);
+  const oldHalt = await readRiskHalt(home);
+  const oldQuarantine = await readGeminiQuarantine(home);
+  assert.ok(oldHalt?.eventId);
+  assert.ok(oldQuarantine?.eventId);
+
+  const trip2 = await fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "gemini", reason: "service_usage_limit", forceNewEvent: true }),
+  });
+  assert.equal(trip2.status, 200);
+
+  // Stale reset carrying old eventId must be rejected with 409 and preserve newer disk files
+  const staleHaltClear = await fetch(`${broker.url}/risk-halt/clear`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ expectedEventId: oldHalt.eventId }),
+  });
+  assert.equal(staleHaltClear.status, 409);
+  assert.equal((await readRiskHalt(home))?.reason, "service_usage_limit");
+
+  const staleQClear = await fetch(`${broker.url}/gemini-quarantine/clear`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ expectedEventId: oldQuarantine.eventId }),
+  });
+  assert.equal(staleQClear.status, 409);
+  assert.equal((await readGeminiQuarantine(home))?.reason, "service_usage_limit");
+});
+
+test("P58-R5: CLI reset refuses offline delete when broker PID is alive but HTTP status is unreachable", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-p58-r5-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await writeRiskHalt(home, { provider: "chatgpt", reason: "account_restricted" });
+
+  let out = "";
+  const res = await runCdpCommand(["reset-risk-halt", "--json"], {
+    home,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: () => {} },
+    discoverBroker: async () => null,
+    readBrokerRecord: async () => ({ pid: process.pid, host: "127.0.0.1", port: 19999, token: "tok" }),
+  });
+  assert.equal(res.code, 1);
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.cleared, false);
+  assert.equal(parsed.code, "BROKER_ALIVE_UNREACHABLE");
+  assert.equal((await readRiskHalt(home))?.active, true);
+});

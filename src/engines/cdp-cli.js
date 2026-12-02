@@ -35,8 +35,8 @@ const DEFAULT_ADAPTERS = {
   claude: claudeAdapter,
 };
 
-import { clearRiskHalt, isRiskControlReason, readRiskHaltOrFailClosed, writeRiskHalt } from "../browser/risk-halt.js";
-import { clearGeminiQuarantine, readGeminiQuarantineOrFailClosed } from "../broker/gemini-quarantine-store.js";
+import { clearRiskHalt, isRiskControlReason, readRiskHalt, readRiskHaltOrFailClosed, writeRiskHalt } from "../browser/risk-halt.js";
+import { clearGeminiQuarantine, readGeminiQuarantine, readGeminiQuarantineOrFailClosed } from "../broker/gemini-quarantine-store.js";
 export { isRiskControlReason };
 
 const VALUE_FLAGS = new Set([
@@ -2041,8 +2041,14 @@ async function handleCleanup(argv, deps = {}) {
       ...(singleRisk ? { riskControlDetected: true, stopImmediately: true } : {}),
     };
     if (singleRisk) {
-      await writeRiskHalt(home, { provider, reason: parsed.reason, url: targetUrl }).catch(() => {});
-      await notifyBrokerRiskHalt(home, { provider, reason: parsed.reason, url: targetUrl }, deps);
+      const singleRiskInfo = { provider, reason: parsed.reason, url: targetUrl };
+      const notifyRes = await notifyBrokerRiskHalt(home, singleRiskInfo, deps);
+      if (!notifyRes.notified) {
+        await writeRiskHalt(home, singleRiskInfo).catch(() => {});
+        if (notifyRes.brokerPresent) {
+          (deps.stderr || process.stderr).write(`[wfa][WARN] Running broker did not confirm risk-halt trip (${notifyRes.error || notifyRes.status || "unreachable"}); local halt file written as fallback.\n`);
+        }
+      }
       (deps.stderr || process.stderr).write(`[wfa][STOP] Risk control or usage limit detected during cleanup on ${provider} (${parsed.reason}). Stop all wfa operations immediately and report to the user.\n`);
     }
     if (options.json) stdout.write(`${JSON.stringify(out, null, 2)}\n`);
@@ -2227,11 +2233,11 @@ async function handleDownload(argv, deps) {
       }
     }
 
-    // When current_turn hydration settled without visible controls yet, allow a bounded
-    // grace window for late-hydrating buttons without delaying already-ready turns.
+    // When hydration settled without visible controls yet, allow a bounded 3s grace
+    // window for late-hydrating buttons (both current_turn and all) without delaying ready turns.
     const lateButtonWaitMs = typeof deps.buttonWaitMs === "number"
       ? Math.max(0, deps.buttonWaitMs)
-      : (scope === "current_turn" && hydration?.settledWithoutControls ? Math.min(3000, timeoutMs) : 0);
+      : (hydration?.settledWithoutControls ? Math.min(3000, timeoutMs) : 0);
     const triggerRes = await triggerDl(cdp, tab.sessionId, adapter, {
       downloadDir,
       beforeFiles,
@@ -2316,10 +2322,22 @@ async function notifyBrokerRiskHalt(home, info, deps = {}) {
   }
 }
 
+function isLocalPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
 async function resetBrokerOrOfflineLatch(argv, deps, {
   endpoint,
   label,
   defaultErrorCode,
+  staleErrorCode,
+  readFn,
   clearFn,
 }) {
   const stdout = deps.stdout || process.stdout;
@@ -2327,6 +2345,15 @@ async function resetBrokerOrOfflineLatch(argv, deps, {
   const { options } = parseArgs(argv);
   const fetchFn = deps.fetch || fetch;
   const discoverFn = deps.discoverBroker || discoverBroker;
+  const readRecordFn = deps.readBrokerRecord || readBrokerRecord;
+  const isPidAliveFn = deps.isPidAlive || isLocalPidAlive;
+
+  // Capture the latch eventId when reset starts so a delayed reset cannot silently clear a newer event.
+  const initialLatch = await readFn(home).catch(() => null);
+  const expectedEventId = typeof initialLatch?.eventId === "string" && initialLatch.eventId.trim()
+    ? initialLatch.eventId.trim()
+    : null;
+
   const rec = await discoverFn(home).catch(() => null);
 
   if (rec?.host && rec?.port && rec?.token) {
@@ -2336,7 +2363,12 @@ async function resetBrokerOrOfflineLatch(argv, deps, {
     try {
       resp = await fetchFn(`http://${rec.host}:${rec.port}${endpoint}`, {
         method: "POST",
-        headers: { "x-wfa-token": rec.token, connection: "close" },
+        headers: {
+          "x-wfa-token": rec.token,
+          ...(expectedEventId ? { "content-type": "application/json" } : {}),
+          connection: "close",
+        },
+        ...(expectedEventId ? { body: JSON.stringify({ expectedEventId }) } : {}),
       });
     } catch (err) {
       const payload = {
@@ -2370,8 +2402,36 @@ async function resetBrokerOrOfflineLatch(argv, deps, {
     return { code: 1, result: payload };
   }
 
-  // Offline path: only runs when discoverBroker() confirms no live broker is running.
+  // Guard against a hung broker whose HTTP status probe timed out while its PID is still alive.
+  const staleRec = await readRecordFn(home).catch(() => null);
+  if (staleRec?.pid && isPidAliveFn(Number(staleRec.pid))) {
+    const payload = {
+      cleared: false,
+      brokerCleared: false,
+      code: "BROKER_ALIVE_UNREACHABLE",
+      error: `Broker process (pid ${staleRec.pid}) is still alive but HTTP status endpoint is unreachable; refusing offline clear.`,
+    };
+    if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    else stdout.write(`${label} NOT cleared: ${payload.error}\n`);
+    return { code: 1, result: payload };
+  }
+
+  // Offline path: only runs when no live broker process exists; re-check expectedEventId first.
   try {
+    if (expectedEventId) {
+      const latestLatch = await readFn(home).catch(() => null);
+      if (latestLatch?.eventId && latestLatch.eventId !== expectedEventId) {
+        const payload = {
+          cleared: false,
+          brokerCleared: false,
+          code: staleErrorCode,
+          error: `A newer ${label.toLowerCase()} arrived before offline clear completed.`,
+        };
+        if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+        else stdout.write(`${label} NOT cleared: ${payload.error}\n`);
+        return { code: 1, result: payload };
+      }
+    }
     await clearFn(home);
   } catch (err) {
     const payload = {
@@ -2395,6 +2455,8 @@ async function handleResetRiskHalt(argv, deps = {}) {
     endpoint: "/risk-halt/clear",
     label: "Risk-control halt",
     defaultErrorCode: "RISK_HALT_CLEAR_FAILED",
+    staleErrorCode: "STALE_RISK_HALT_CLEAR",
+    readFn: deps.readRiskHalt || readRiskHalt,
     clearFn: deps.clearRiskHalt || clearRiskHalt,
   });
 }
@@ -2404,6 +2466,8 @@ async function handleResetGeminiQuarantine(argv, deps = {}) {
     endpoint: "/gemini-quarantine/clear",
     label: "Gemini quarantine",
     defaultErrorCode: "GEMINI_QUARANTINE_CLEAR_FAILED",
+    staleErrorCode: "STALE_GEMINI_QUARANTINE_CLEAR",
+    readFn: deps.readGeminiQuarantine || readGeminiQuarantine,
     clearFn: deps.clearGeminiQuarantine || clearGeminiQuarantine,
   });
 }

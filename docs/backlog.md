@@ -3,7 +3,7 @@
 This is the **wfa-side** list: defects in the native CDP engine (`wfa cdp`), the broker (`wfa broker`) and the
 provider adapters. Upstream ask-bridge defects (U1–U19) live in [`known-issues.md`](known-issues.md).
 
-Branch state: **`main` (promoted from `neon`, P49–P57)** (2026-12-02), Node.js >= 22.15, zero runtime dependencies.
+Branch state: **`main` (promoted from `neon`, P49–P58)** (2026-12-03), Node.js >= 22.15, zero runtime dependencies.
 Requirements baseline lives in [`requirements.md`](requirements.md); verified provider sandbox runtimes live in
 [`provider-capabilities.md`](provider-capabilities.md).
 
@@ -27,7 +27,7 @@ Requirements baseline lives in [`requirements.md`](requirements.md); verified pr
 | **F1** | Gemini Task mode over CDP | **Live pass** | `gemini-mode` added to `VALUE_FLAGS`; new Gemini sessions default to `task` |
 | **F2** | Concurrent multi-provider runs | **Live pass** | `--providers chatgpt,gemini` (default when `--provider` omitted) |
 | **F3** | Extract `FILE:` blocks with integrity check | **Live pass (`6d04c26`)** | `wfa cdp extract` rejects unclosed fences / bad diff hunks |
-| **F4** | Download provider-produced attachments | **ChatGPT live pass (P47–P53); P54–P57 unit-verified (cold-cache & Gemini/Claude scope UNVERIFIED)** | `ask --download-dir` defaults to current-turn scope via `download-scope.js` (`muse` R77–R81, fail-closed `download_scope_unavailable` when 0 markers); standalone `wfa cdp download (--url\|--task-id)` keeps full-page default + `--match` with `--last-turn` opt-in per user decision, `<home>/downloads` default, controls-first hydration poll, CDP cancel/timeout diagnostics, and mtime overwrite detection; plus `gpt` D17 bounded broker shutdown safety-write ownership, `gpt` D20 unified submit stagger, and D17-Lite serialized safety-state mutation queue (global risk-halt + Gemini quarantine), final `/turns` admission gate, broker-owned CLI reset, and current-turn late-hydration grace window (cold-launch keeps positive on-screen `sinkWindowToBottom` without `--no-startup-window`; default concurrency 3/6 per user decision; restriction scope keeps global `risk-halt` + independent Gemini quarantine) |
+| **F4** | Download provider-produced attachments | **ChatGPT live pass (P47–P53); P54–P58 unit-verified (cold-cache & Gemini/Claude scope UNVERIFIED)** | `ask --download-dir` defaults to current-turn scope via `download-scope.js` (`muse` R77–R81, fail-closed `download_scope_unavailable` when 0 markers); standalone `wfa cdp download (--url\|--task-id)` keeps full-page default + `--match` with `--last-turn` opt-in per user decision, `<home>/downloads` default, controls-first hydration poll, CDP cancel/timeout diagnostics, and mtime overwrite detection; plus `gpt` D17 bounded broker shutdown safety-write ownership, `gpt` D20 unified submit stagger, and D17-Lite serialized safety-state mutation queue (global risk-halt + Gemini quarantine), final `/turns` admission gate, broker-owned CLI reset, and bounded 3 s late-hydration grace window (`current_turn` and `all`) (cold-launch keeps positive on-screen `sinkWindowToBottom` without `--no-startup-window`; default concurrency 3/6 per user decision; restriction scope keeps global `risk-halt` + independent Gemini quarantine) |
 | **F5** | Claude web adapter | **Live pass (patches 28–30)** | `src/browser/adapters/claude.js`: login/ask live pass, `.sr-only` prefix stripped from `answerText`, `buildDeleteConversationJs` via `session-title-menu` + `delete-session-trigger` + `alertdialog` |
 | **F6** | Configurable human-like pacing & burst-density guard | **Unit pass (`0fc8a08`, patch 21); live pending** | 1-2 s `casual`, 4-6 s `batch`, 60-180 s `batch_pause`, plus per-provider 5-min sliding-window density guard (`density-guard.js`, default 12/5min) |
 | **F7** | Clean up `wfa`-created conversations | **Live pass + hardened (`500db76`, patch 28)** | One-shot `--cleanup` default ON (`23`), ChatGPT lazy-loaded sidebar bounded scroll (`27`, 8/8 older sessions live pass), Gemini `/u/<n>/app/<id>` + zh-CN/sidebar-row fallback & menu-open retry (`28`), persistent deleted-URL ledger `cleanup-deleted.json` (`28`), and pre-submit failed tab close (`28`) |
@@ -38,14 +38,14 @@ Requirements baseline lives in [`requirements.md`](requirements.md); verified pr
 | **F12** | Bilingual EN/ZH web UI support | **Live pass (`c14af7b`) + zh-CN send fix (`b2815a9`)** | ChatGPT & Gemini EN/ZH uploads, mode switch, login probe, and Gemini zh-CN `发送` button |
 | **F13** | Stealth & humanization hardening | **Live pass (`308bdcf`, patches 31–33)** | Patches 31–33 hardened W1 multi-line/URL prompt verify, W7 `doctor` without `ask-bridge`, W4 dead-PID `broker.json` cleanup, W8 orphan-aware turn reconcile, fan-out per-provider `--request-id` & `safeToResend`, shifted send-button rect recheck, slow-vs-stuck send diagnostics, Windows lock/ledger rename retries, landing-URL read guard (#5), and stale deleted-tab reload/cleanup (#15) |
 
-## Post-Merge Closeout & Deferred Backlog (Post-P57)
+## Post-Merge Closeout & Deferred Backlog (Post-P58)
 
-Completed in the P53–P57 stabilization cycle on `main`:
-- Serialized safety-state mutation queue (`runSafetyMutation`) covering both global `risk-halt` and independent `gemini-quarantine` trips/clears, eliminating stale-clear disk deletion, pending-trip clear races, and overlapping `forceNewEvent` writes.
-- Final zero-`await` `/turns` admission gate, shared concurrent-trip persistence outcome (`507`), `eventId` disk persistence, unpersisted-quarantine global-clear guard (`409`), and broker-owned CLI `reset-risk-halt` / `reset-gemini-quarantine` (no local delete fallback when a live broker record exists).
-- F4 `current_turn` fail-closed scope (`download_scope_unavailable`), scope-aware hydration with bounded late-button grace window, and behavior-named test files (`tests/broker-risk-halt.test.js`, `tests/download-scope.test.js`).
+Completed in the P53–P58 stabilization cycle on `main`:
+- Broker-internal serialized safety-state mutation queue (`runSafetyMutation`) covering both global `risk-halt` and independent `gemini-quarantine` trips/clears, with persisted `eventId` on both stores and `expectedEventId` verification across CLI, Broker, and offline resets.
+- Final zero-`await` `/turns` admission gate, shared concurrent-trip persistence outcome (`507`), unpersisted-quarantine global-clear guard (`409`), hung-broker live-PID guard refusing offline clear (`BROKER_ALIVE_UNREACHABLE`), and unified notify-first cleanup trip handling.
+- F4 `current_turn` fail-closed scope (`download_scope_unavailable`), scope-aware hydration with bounded 3 s late-button grace window (`current_turn` & `all`), and behavior-named test files (`tests/broker-risk-halt.test.js`, `tests/download-scope.test.js`).
 
-Accepted future enhancements intentionally deferred out of P49–P57:
+Accepted future enhancements intentionally deferred out of P49–P58:
 
 | Item | Origin | Status | Scope / Notes |
 |---|---|---|---|
@@ -56,7 +56,7 @@ Accepted future enhancements intentionally deferred out of P49–P57:
 | **N1 task protocol (`src/task-protocol.js`)** | `gpt` / `muse` | Deferred | Unify journal/orphan reconciliation under a dedicated task-protocol module |
 | **D19 focus-isolation probe script** | `gpt` | Deferred | Port the standalone focus-isolation probe script into `scripts/` for repeatable Windows focus verification |
 | **Download default scope review** | `muse` | Deferred (kept full-page) | `wfa cdp download` keeps full-page default + `--last-turn` opt-in per user decision; revisit if real usage favors `--last-turn` by default |
-| **Offline `eventId`-checked clear & >15s shutdown stress** | D17-Lite | Deferred | Add optional `--event-id` verification on offline CLI clear and stress-test >15s Windows AV safety-write shutdown behavior |
+| **>15s Windows AV shutdown stress** | D17-Lite | Deferred | Stress-test >15s Windows AV safety-write shutdown behavior (15 s bounded drain + timeout log retained to avoid permanent lock wedge) |
 | **Live cold-cache download & D19 Windows focus re-check** | Live QA | Deferred (`UNVERIFIED`) | Run real cold-cache `--last-turn` download check on ChatGPT/Claude and Windows foreground-focus sampling (keep Gemini quarantined) |
 | **Structural cleanup & `package.json` sync** | Maintenance | Deferred | Extract `runCdpDownload` out of `cdp-cli.js`, unify `risk-halt` / `gemini-quarantine` JSON store plumbing, align `package.json` description with standalone native CDP |
 

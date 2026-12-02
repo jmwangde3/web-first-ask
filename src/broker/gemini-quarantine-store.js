@@ -63,6 +63,7 @@ export async function writeGeminiQuarantine(home, quarantine = {}) {
   const record = {
     schema: GEMINI_QUARANTINE_SCHEMA,
     kind: GEMINI_QUARANTINE_KIND,
+    eventId: quarantine?.eventId ? String(quarantine.eventId) : randomUUID(),
     provider: "gemini",
     triggerTurnId: String(quarantine?.triggerTurnId || quarantine?.turnId || "unknown"),
     reason: String(quarantine?.reason || "account_restricted"),

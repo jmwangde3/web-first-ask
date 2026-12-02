@@ -405,7 +405,9 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     if (needsGeminiQuarantine) {
       geminiQuarantineGeneration += 1;
       qGen = geminiQuarantineGeneration;
+      const qEventId = randomUUID();
       qPayload = {
+        eventId: qEventId,
         triggerTurnId: sourceTurn?.id || riskHalt?.turnId || "unknown",
         reason: srcReason,
         url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || riskHalt?.url || null,
@@ -592,9 +594,18 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     if (req.method === "POST" && pathname === "/risk-halt/clear") {
       const expectedGen = riskHaltGeneration;
       const wasPending = Boolean(riskHalt?.pending);
+      const body = await parseBody(req).catch(() => ({}));
+      const expectedEventId = typeof body?.expectedEventId === "string" && body.expectedEventId.trim()
+        ? body.expectedEventId.trim()
+        : null;
       const outcome = await runSafetyMutation(async () => {
-        if (wasPending || riskHalt?.pending || riskHaltGeneration !== expectedGen) {
-          log("risk_control_halt_clear_stale", { expectedGen, currentGen: riskHaltGeneration, wasPending });
+        if (
+          wasPending ||
+          riskHalt?.pending ||
+          riskHaltGeneration !== expectedGen ||
+          (expectedEventId && riskHalt?.eventId && riskHalt.eventId !== expectedEventId)
+        ) {
+          log("risk_control_halt_clear_stale", { expectedGen, currentGen: riskHaltGeneration, wasPending, expectedEventId, currentEventId: riskHalt?.eventId || null });
           return {
             status: 409,
             body: {
@@ -659,9 +670,18 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     if (req.method === "POST" && pathname === "/gemini-quarantine/clear") {
       const expectedGen = geminiQuarantineGeneration;
       const wasPending = Boolean(geminiQuarantine?.pending);
+      const body = await parseBody(req).catch(() => ({}));
+      const expectedEventId = typeof body?.expectedEventId === "string" && body.expectedEventId.trim()
+        ? body.expectedEventId.trim()
+        : null;
       const outcome = await runSafetyMutation(async () => {
-        if (wasPending || geminiQuarantine?.pending || geminiQuarantineGeneration !== expectedGen) {
-          log("gemini_quarantine_clear_stale", { expectedGen, currentGen: geminiQuarantineGeneration, wasPending });
+        if (
+          wasPending ||
+          geminiQuarantine?.pending ||
+          geminiQuarantineGeneration !== expectedGen ||
+          (expectedEventId && geminiQuarantine?.eventId && geminiQuarantine.eventId !== expectedEventId)
+        ) {
+          log("gemini_quarantine_clear_stale", { expectedGen, currentGen: geminiQuarantineGeneration, wasPending, expectedEventId, currentEventId: geminiQuarantine?.eventId || null });
           return {
             status: 409,
             body: {

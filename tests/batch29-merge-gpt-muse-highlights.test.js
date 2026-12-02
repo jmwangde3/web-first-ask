@@ -719,6 +719,7 @@ test("M18 (P56 R5+R7+R8): eventId persists to disk, clearRiskHalt surfaces error
     stdout: { write: (s) => { out += s; } },
     stderr: { write: () => {} },
     discoverBroker: async () => null,
+    readBrokerRecord: async () => null,
     clearRiskHalt: async () => { throw Object.assign(new Error("EACCES: cannot delete"), { code: "EACCES" }); },
   });
   assert.equal(errRes.code, 1);
