@@ -296,7 +296,9 @@ ${claudeAttachmentNameMatchJs}
 // F4 shape, same as the other adapters: best-effort click hook, scoped to
 // the current turn since round 77 (round 79: the shared outer turn
 // container — the lowest common ancestor of the last user message and the
-// last visible download control; document-wide fallback with scoped:false
+// last visible download control; round 81: the guard uses containment
+// collapse — each user message is two nested markers, see
+// download-scope.js; document-wide fallback with scoped:false
 // when no user marker exists). No match returns clicked:false and the
 // caller must not fabricate a download. Live evidence exists only for
 // ChatGPT; Claude shares the container rule unverified.
@@ -324,6 +326,12 @@ export function buildDownloadClickJs(fileName) {
   // container). Historical cards are never clicked, so clickedCount (and
   // how many files the caller waits for) no longer varies with the number
   // of cards on the page. No markers: document-wide fallback (scoped:false).
+  // Round 81 (F4): the round-79 guard was wrong too — each user message
+  // is TWO NESTED markers (outer wrapper + inner content), so "another
+  // marker inside the LCA" is the message itself. The guard now uses
+  // containment collapse (see download-scope.js): only a marker NOT
+  // contained in the last marker's outermost marker ancestor counts as
+  // another turn. Historical cards are still never clicked.
   // The marker is the adapter's userMessageSelector (UNVERIFIED — see
   // above); when it matches nothing the fallback keeps the old behaviour.
   const scope = ${buildScopeRootsJs(userMessageSelector, downloadTriggerSelector)};

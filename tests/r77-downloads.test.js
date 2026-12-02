@@ -31,16 +31,17 @@ import { WfaError } from "../src/errors.js";
 //   3. the human CLI output prints downloads[] (cdp ask + broker ask);
 //   4. `wfa cdp download` captures an existing conversation's downloads
 //      without running a new turn;
-// Round 79 (F4) — the scope computation was wrong on the live DOM:
-// round 77's "last marker + following siblings" assumed the assistant's
-// cards are the marker's siblings; ChatGPT's live DOM (round 78,
-// dom-ancestry.json) puts marker and cards in different branches under
-// one shared turn container, with the marker's nextElementSibling null.
-// The scope root is now the lowest common ancestor of the last marker
-// and the last visible download control, guarded so a historical latest
-// control yields an empty scope instead of clicking history. The mock
-// DOM was rewritten to the real shared-container shape — the round-77
-// flat-sibling mock is the reason 34/34 green tests missed the bug.
+// Round 81 (F4) — the round-79 guard was wrong on the live DOM: each
+// user message is TWO NESTED markers (outer wrapper + inner content),
+// so "another marker inside the LCA" is the message itself, not
+// history — round 80 failed on it (dom-nesting-*.json +
+// dom-probe-*.json). The guard now uses containment collapse (see
+// download-scope.js): only a marker NOT contained in the last marker's
+// outermost marker ancestor counts as another turn. The mock DOM was
+// rewritten AGAIN to the real nested shape — the round-79 one-flat-
+// marker-per-turn mock is the reason 39/39 green tests missed the
+// bug (third iteration of the same test-fidelity lesson: build mocks
+// from the live evidence, never from an assumed structure).
 // No live browser: adapter JS runs against document stubs, the cancel
 // watcher against a fake event client, capture against a real temp dir +
 // stub CDP, and the CLIs against injected deps.
@@ -111,18 +112,25 @@ function markerSelectorFor(adapter) {
   return adapter.downloadTurnMarkerSelector || adapter.userMessageSelector;
 }
 
-// Mock conversation in the REAL live shape (round 79 — ChatGPT
-// dom-ancestry.json from round 78): a conversation list holding one turn
-// container per turn; each turn container holds sibling BRANCHES — a
-// user-message branch (holding the marker, nested; the marker's
-// nextElementSibling is null) and an assistant branch (holding the
-// download controls). The marker and the cards are NOT siblings — the
-// round-77 mock (u1 -> a1 -> u2 -> a2 as flat siblings) was the wrong
-// shape, which is why 34/34 green tests missed the scope bug (same class
-// of lesson as the round-49/51 bundleHead fixtures: test the real shape).
+// Mock conversation in the REAL live shape (round 81 — ChatGPT
+// dom-nesting-*.json + dom-probe-*.json from round 80): a conversation
+// list holding one turn container per turn; each turn container holds
+// sibling BRANCHES — a user-message branch and an assistant branch
+// (holding the download controls). Each user message is TWO NESTED
+// markers: an outer wrapper marker (group/user-message flex flex-col
+// items-end gap-2) containing, via a plain w-full div, an inner content
+// marker (group/user-message flex w-full flex-col gap-1). The last
+// marker's nextElementSibling is null; the marker and the cards are NOT
+// siblings. The round-79 mock (one flat marker per turn) was the wrong
+// shape, which is why 39/39 green tests missed the guard bug (third
+// iteration of the same test-fidelity lesson as the round-49/51
+// bundleHead fixtures: test the real shape, built from the live
+// evidence). A turn may carry an attachment: an attachment-block marker
+// inside the same outer wrapper, a sibling of the inner text block —
+// the two markers inside one LCA are ONE message, not two turns.
 // The current turn is turn2; u2 itself may also hold controls (a card
 // inside the user-message div, as a descendant of the marker).
-function makeConversation(adapter, { historicalControls = [], currentControls = [], currentUserControls = [], hiddenControls = [] } = {}) {
+function makeConversation(adapter, { historicalControls = [], currentControls = [], currentUserControls = [], hiddenControls = [], attachment = false } = {}) {
   const markerSelector = markerSelectorFor(adapter);
   const triggerSelector = adapter.downloadTriggerSelector;
   const opts = { markerSelector, triggerSelector };
@@ -134,12 +142,20 @@ function makeConversation(adapter, { historicalControls = [], currentControls = 
   const list = makeElement({ text: "list", ...opts });
   const turn1 = attach(list, makeElement({ text: "turn1", ...opts }));
   const userBranch1 = attach(turn1, makeElement({ text: "user1", ...opts }));
-  const u1 = attach(userBranch1, makeElement({ text: "u1", marker: true, ...opts }));
+  const w1 = attach(userBranch1, makeElement({ text: "u1", marker: true, ...opts }));
+  const wfull1 = attach(w1, makeElement({ text: "wfull1", ...opts }));
+  const u1 = attach(wfull1, makeElement({ text: "u1", marker: true, ...opts }));
   const asstBranch1 = attach(turn1, makeElement({ text: "asst1", ...opts }));
   for (const c of historical) attach(asstBranch1, c);
   const turn2 = attach(list, makeElement({ text: "turn2", ...opts }));
   const userBranch2 = attach(turn2, makeElement({ text: "user2", ...opts }));
-  const u2 = attach(userBranch2, makeElement({ text: "u2", marker: true, ...opts }));
+  const w2 = attach(userBranch2, makeElement({ text: "u2", marker: true, ...opts }));
+  let attachmentEl = null;
+  if (attachment) {
+    attachmentEl = attach(w2, makeElement({ text: "u2-attachment.tar\nfile", marker: true, ...opts }));
+  }
+  const wfull2 = attach(w2, makeElement({ text: "wfull2", ...opts }));
+  const u2 = attach(wfull2, makeElement({ text: "u2", marker: true, ...opts }));
   for (const c of currentUser) attach(u2, c);
   const asstBranch2 = attach(turn2, makeElement({ text: "asst2", ...opts }));
   for (const c of current) attach(asstBranch2, c);
@@ -149,7 +165,7 @@ function makeConversation(adapter, { historicalControls = [], currentControls = 
     querySelectorAll: (selector) => list.querySelectorAll(selector),
     querySelector: () => null,
   };
-  return { doc, list, turn1, turn2, u1, u2, userBranch1, userBranch2, asstBranch1, asstBranch2, footer, historical, current, currentUser, hidden };
+  return { doc, list, turn1, turn2, w1, w2, u1, u2, attachmentEl, userBranch1, userBranch2, asstBranch1, asstBranch2, footer, historical, current, currentUser, hidden };
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +175,11 @@ function makeConversation(adapter, { historicalControls = [], currentControls = 
 // its following siblings. The mock uses the real live shape (shared
 // turn containers, marker's nextElementSibling null) — the round-77
 // flat-sibling mock is gone.
+// Round 81: the round-79 guard was wrong too — each user message is TWO
+// NESTED markers (outer wrapper + inner content), so the guard uses
+// containment collapse (see download-scope.js). The mock now nests the
+// markers the way the live DOM does (round 80 evidence); the round-79
+// one-flat-marker-per-turn mock is gone.
 // ---------------------------------------------------------------------------
 
 test("R79/item 1 buildScopeRootsJs: LCA of last marker and last visible control is the shared turn container", () => {
@@ -171,7 +192,7 @@ test("R79/item 1 buildScopeRootsJs: LCA of last marker and last visible control 
   assert.equal(u2.nextElementSibling, null);
   const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
   assert.equal(scope.scoped, true);
-  assert.equal(scope.excludedMarkers, 1);
+  assert.equal(scope.excludedMarkers, 3);
   assert.equal(scope.roots.length, 1);
   assert.equal(scope.roots[0], turn2);
 });
@@ -192,7 +213,7 @@ test("R79/item 1 buildScopeRootsJs: latest control historical trips the guard, e
   });
   const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
   assert.equal(scope.scoped, true);
-  assert.equal(scope.excludedMarkers, 1);
+  assert.equal(scope.excludedMarkers, 3);
   assert.equal(scope.roots.length, 0);
 });
 
@@ -204,7 +225,7 @@ test("R79/item 1 buildScopeRootsJs: no visible controls gives empty scope", () =
   });
   const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
   assert.equal(scope.scoped, true);
-  assert.equal(scope.excludedMarkers, 1);
+  assert.equal(scope.excludedMarkers, 3);
   assert.equal(scope.roots.length, 0);
 });
 
@@ -280,6 +301,138 @@ for (const [name, adapter] of ADAPTERS) {
   });
 
   test(`R79/item 1 ${name} download click JS: current turn without controls fails closed, history not clicked`, () => {
+    const { doc, historical } = makeConversation(adapter, {
+      historicalControls: ["Download old.csv"],
+      currentControls: [],
+    });
+    const res = runPageJs(adapter.buildDownloadClickJs(null), doc);
+    assert.equal(res.clicked, false);
+    assert.equal(res.reason, "download_control_not_found");
+    assert.equal(res.matchedCount, 0);
+    assert.equal(res.scoped, true);
+    assert.equal(res.excludedCount, 1);
+    assert.equal(historical[0].clicked, false);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Round 81, item 1 — the guard must collapse nested markers.
+// Round 80 live evidence (dom-nesting-*.json + dom-probe-*.json): each
+// user message is TWO NESTED markers (outer wrapper + inner content),
+// so the round-79 guard ("another marker inside the LCA = historical")
+// ALWAYS tripped and the scope was ALWAYS empty on the live DOM. The
+// new guard (containment collapse, see download-scope.js) counts a
+// marker as "another turn" only when it is NOT contained in the last
+// marker's outermost marker ancestor. Both live shapes are covered
+// below (pure-text turn with identical nested markers; attachment turn
+// with attachment + text markers in one LCA), plus the still-required
+// historical-turn guard case and the one-turn new-session shape.
+// ---------------------------------------------------------------------------
+
+test("R81/item 1 buildScopeRootsJs: nested markers — outer wrapper ancestor of last does not trip the guard", () => {
+  const { doc, turn2, w2, u2 } = makeConversation(chatgptAdapter, {
+    historicalControls: ["Download old.csv"],
+    currentControls: ["Download new.csv"],
+  });
+  // The live facts the round-79 guard got wrong (round 80,
+  // dom-nesting-new.json): the outer wrapper is a marker too, it
+  // CONTAINS the last marker, and the two have identical text.
+  assert.equal(u2.parentElement.parentElement, w2);
+  assert.equal(u2.nextElementSibling, null);
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
+  assert.equal(scope.scoped, true);
+  assert.equal(scope.excludedMarkers, 3);
+  assert.equal(scope.roots.length, 1);
+  assert.equal(scope.roots[0], turn2);
+});
+
+test("R81/item 1 buildScopeRootsJs: attachment turn — attachment block + text block markers in one LCA do not trip the guard", () => {
+  const { doc, turn2, w2, attachmentEl, u2 } = makeConversation(chatgptAdapter, {
+    historicalControls: ["Download old.csv"],
+    currentControls: ["Download new.csv"],
+    attachment: true,
+  });
+  // The round-80 conv shape: the LCA holds the attachment block and
+  // the same message's text block — one message, not two turns.
+  assert.equal(attachmentEl.parentElement, w2);
+  assert.equal(u2.parentElement.parentElement, w2);
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
+  assert.equal(scope.scoped, true);
+  assert.equal(scope.excludedMarkers, 4);
+  assert.equal(scope.roots.length, 1);
+  assert.equal(scope.roots[0], turn2);
+});
+
+test("R81/item 1 buildScopeRootsJs: nested markers — historical latest control STILL trips the guard", () => {
+  const { doc } = makeConversation(chatgptAdapter, {
+    historicalControls: ["Download old.csv"],
+    currentControls: [],
+  });
+  const scope = runPageJs(buildScopeRootsJs(markerSelectorFor(chatgptAdapter), chatgptAdapter.downloadTriggerSelector), doc);
+  assert.equal(scope.scoped, true);
+  assert.equal(scope.excludedMarkers, 3);
+  assert.equal(scope.roots.length, 0);
+});
+
+test("R81/item 1 buildScopeRootsJs: single-turn nested conversation — the round-80 new-session shape", () => {
+  // One turn only: outer wrapper + inner content, identical text,
+  // markerCount 2 — the exact round-80 new-session shape
+  // (dom-probe-new.json). No earlier turn exists, so nothing can trip
+  // the guard.
+  const markerSelector = markerSelectorFor(chatgptAdapter);
+  const triggerSelector = chatgptAdapter.downloadTriggerSelector;
+  const opts = { markerSelector, triggerSelector };
+  const list = makeElement({ text: "list", ...opts });
+  const turn = attach(list, makeElement({ text: "turn", ...opts }));
+  const userBranch = attach(turn, makeElement({ text: "user", ...opts }));
+  const wrapper = attach(userBranch, makeElement({ text: "ask", marker: true, ...opts }));
+  const wfull = attach(wrapper, makeElement({ text: "wfull", ...opts }));
+  const inner = attach(wfull, makeElement({ text: "ask", marker: true, ...opts }));
+  const asstBranch = attach(turn, makeElement({ text: "asst", ...opts }));
+  attach(asstBranch, makeElement({ text: "下载文件", ariaLabel: "下载文件", control: true, ...opts }));
+  const doc = { querySelectorAll: (selector) => list.querySelectorAll(selector), querySelector: () => null };
+  assert.equal(inner.nextElementSibling, null);
+  const scope = runPageJs(buildScopeRootsJs(markerSelector, triggerSelector), doc);
+  assert.equal(scope.scoped, true);
+  assert.equal(scope.excludedMarkers, 1);
+  assert.equal(scope.roots.length, 1);
+  assert.equal(scope.roots[0], turn);
+});
+
+for (const [name, adapter] of ADAPTERS) {
+  test(`R81/item 1 ${name} download click JS: nested markers — round-80 new-session shape clicks the current turn only`, () => {
+    const { doc, historical, current } = makeConversation(adapter, {
+      historicalControls: ["Download old.csv"],
+      currentControls: ["下载文件"],
+    });
+    const res = runPageJs(adapter.buildDownloadClickJs(null), doc);
+    assert.equal(res.clicked, true);
+    assert.equal(res.clickedCount, 1);
+    assert.equal(res.matchedCount, 1);
+    assert.equal(res.scoped, true);
+    assert.equal(res.excludedCount, 1);
+    assert.equal(historical[0].clicked, false);
+    assert.equal(current[0].clicked, true);
+  });
+
+  test(`R81/item 1 ${name} download click JS: attachment turn — attachment + text markers do not exclude the current turn`, () => {
+    const { doc, historical, current } = makeConversation(adapter, {
+      historicalControls: ["Download old.csv"],
+      currentControls: ["下载文件", "下载文件"],
+      attachment: true,
+    });
+    const res = runPageJs(adapter.buildDownloadClickJs(null), doc);
+    assert.equal(res.clicked, true);
+    assert.equal(res.clickedCount, 2);
+    assert.equal(res.matchedCount, 2);
+    assert.equal(res.scoped, true);
+    assert.equal(res.excludedCount, 1);
+    assert.equal(historical[0].clicked, false);
+    assert.equal(current[0].clicked, true);
+    assert.equal(current[1].clicked, true);
+  });
+
+  test(`R81/item 1 ${name} download click JS: nested markers with historical latest control fails closed`, () => {
     const { doc, historical } = makeConversation(adapter, {
       historicalControls: ["Download old.csv"],
       currentControls: [],

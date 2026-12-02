@@ -812,7 +812,9 @@ ${attachmentNameMatchJs}
 
 // F4：provider 产物的下载入口。Round 77 起点击钩子只作用于当前轮次
 // （Round 79 改为共享外层轮容器：最后一条 user-query 与最后可见下载控件的
-// 最低公共祖先；无 user-marker 时回退整页并以 scoped:false 标明）。
+// 最低公共祖先；Round 81 修正守卫：每条用户消息是两层嵌套 marker，守卫
+// 用包含折叠判定——见 download-scope.js；无 user-marker 时回退整页并以
+// scoped:false 标明）。
 // 选择器仍是 best-effort，尚未在真机 DOM 上核实（ChatGPT 的同类取证见
 // 第 78 轮；Gemini 的轮容器形态未经核实）；无匹配控件时返回 clicked:false，
 // 调用方不伪造下载记录。
@@ -843,6 +845,12 @@ export function buildDownloadClickJs(fileName) {
   // container). Historical cards are never clicked, so clickedCount (and
   // how many files the caller waits for) no longer varies with the number
   // of cards on the page. No markers: document-wide fallback (scoped:false).
+  // Round 81 (F4): the round-79 guard was wrong too — each user message
+  // is TWO NESTED markers (outer wrapper + inner content), so "another
+  // marker inside the LCA" is the message itself. The guard now uses
+  // containment collapse (see download-scope.js): only a marker NOT
+  // contained in the last marker's outermost marker ancestor counts as
+  // another turn. Historical cards are still never clicked.
   const scope = ${buildScopeRootsJs(downloadTurnMarkerSelector, downloadTriggerSelector)};
   const triggerSel = ${JSON.stringify(downloadTriggerSelector)};
   const collect = (root) => {
