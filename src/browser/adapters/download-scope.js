@@ -73,8 +73,10 @@ export const DEFAULT_DOWNLOAD_SELECTORS = [
 export function buildSharedDownloadTriggerJs({ match = null, scope = "all", markerSelector = null, selectors = DEFAULT_DOWNLOAD_SELECTORS } = {}) {
   const matchNeedle = typeof match === "string" && match.trim() ? match.trim().toLowerCase() : null;
   const selList = Array.isArray(selectors) ? selectors.join(", ") : String(selectors || DEFAULT_DOWNLOAD_SELECTORS.join(", "));
-  const scopeExpr = scope === "current_turn" && typeof markerSelector === "string" && markerSelector.trim()
-    ? buildScopeRootsJs(markerSelector, selList)
+  const scopeExpr = scope === "current_turn"
+    ? (typeof markerSelector === "string" && markerSelector.trim()
+      ? buildScopeRootsJs(markerSelector, selList)
+      : '({ roots: [], scoped: false, reason: "scope_unavailable", excludedMarkers: 0 })')
     : "({ roots: [document], scoped: false, excludedMarkers: 0 })";
   return `(() => {
   const matchNeedle = ${JSON.stringify(matchNeedle)};
@@ -127,6 +129,7 @@ export function buildSharedDownloadTriggerJs({ match = null, scope = "all", mark
     labels: clicked,
     scoped: Boolean(scopeInfo?.scoped),
     excludedMarkers: Number(scopeInfo?.excludedMarkers) || 0,
+    ...(scopeInfo?.reason ? { reason: scopeInfo.reason } : {}),
   };
 })()`;
 }

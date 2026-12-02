@@ -2185,6 +2185,7 @@ async function handleDownload(argv, deps) {
     const beforeFiles = await snapDl(downloadDir);
     tab = await driver.openTab(cdp, targetUrl, { timeoutMs: Math.max(15000, timeoutMs) });
 
+    const scope = options["last-turn"] ? "current_turn" : "all";
     let hydration = null;
     const skipHydrate = deps.hydrateWaitMs === 0;
     if (!skipHydrate) {
@@ -2197,6 +2198,7 @@ async function handleDownload(argv, deps) {
           : Math.max(15000, timeoutMs);
         hydration = await waitReadyFn(cdp, tab.sessionId, adapter, {
           timeoutMs: hydrateTimeoutMs,
+          scope,
           sleepFn,
         });
         if (hydration && hydration.ready === false) {
@@ -2220,7 +2222,6 @@ async function handleDownload(argv, deps) {
       }
     }
 
-    const scope = options["last-turn"] ? "current_turn" : "all";
     const triggerRes = await triggerDl(cdp, tab.sessionId, adapter, {
       downloadDir,
       beforeFiles,
@@ -2299,19 +2300,51 @@ async function handleResetRiskHalt(argv, deps = {}) {
   const stdout = deps.stdout || process.stdout;
   const home = deps.home || getHomeDir();
   const { options } = parseArgs(argv);
-  await clearRiskHalt(home);
+  const clearFn = deps.clearRiskHalt || clearRiskHalt;
+  const fetchFn = deps.fetch || fetch;
   let brokerCleared = false;
+  let brokerHandled = false;
   try {
     const discoverFn = deps.discoverBroker || discoverBroker;
     const rec = await discoverFn(home);
     if (rec?.host && rec?.port && rec?.token) {
-      const resp = await fetch(`http://${rec.host}:${rec.port}/risk-halt/clear`, {
+      const resp = await fetchFn(`http://${rec.host}:${rec.port}/risk-halt/clear`, {
         method: "POST",
         headers: { "x-wfa-token": rec.token, connection: "close" },
       });
-      brokerCleared = resp.ok;
+      if (resp.ok) {
+        brokerCleared = true;
+        brokerHandled = true;
+      } else if (resp.status === 409) {
+        const body = await resp.json().catch(() => ({}));
+        const payload = {
+          cleared: false,
+          brokerCleared: false,
+          code: body?.code || "STALE_RISK_HALT_CLEAR",
+          error: body?.error || "A newer risk-control halt arrived; halt remains active.",
+          ...(body?.riskHalt ? { riskHalt: body.riskHalt } : {}),
+        };
+        if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+        else stdout.write(`Risk-control halt NOT cleared: ${payload.error}\n`);
+        return { code: 1, result: payload };
+      }
     }
   } catch {}
+  if (!brokerHandled) {
+    try {
+      await clearFn(home);
+    } catch (err) {
+      const payload = {
+        cleared: false,
+        brokerCleared: false,
+        code: err?.code || "RISK_HALT_CLEAR_FAILED",
+        error: err?.message || "Failed to clear risk-control halt file.",
+      };
+      if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      else stdout.write(`Risk-control halt NOT cleared: ${payload.error}\n`);
+      return { code: 1, result: payload };
+    }
+  }
   const payload = { cleared: true, brokerCleared };
   if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   else stdout.write(`Risk-control halt cleared (brokerCleared=${brokerCleared}).\n`);
@@ -2322,19 +2355,27 @@ async function handleResetGeminiQuarantine(argv, deps = {}) {
   const stdout = deps.stdout || process.stdout;
   const home = deps.home || getHomeDir();
   const { options } = parseArgs(argv);
-  await clearGeminiQuarantine(home);
+  const clearFn = deps.clearGeminiQuarantine || clearGeminiQuarantine;
+  const fetchFn = deps.fetch || fetch;
   let brokerCleared = false;
+  let brokerHandled = false;
   try {
     const discoverFn = deps.discoverBroker || discoverBroker;
     const rec = await discoverFn(home);
     if (rec?.host && rec?.port && rec?.token) {
-      const resp = await fetch(`http://${rec.host}:${rec.port}/gemini-quarantine/clear`, {
+      const resp = await fetchFn(`http://${rec.host}:${rec.port}/gemini-quarantine/clear`, {
         method: "POST",
         headers: { "x-wfa-token": rec.token, connection: "close" },
       });
-      brokerCleared = resp.ok;
+      if (resp.ok) {
+        brokerCleared = true;
+        brokerHandled = true;
+      }
     }
   } catch {}
+  if (!brokerHandled) {
+    await clearFn(home);
+  }
   const payload = { cleared: true, brokerCleared };
   if (options.json) stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   else stdout.write(`Gemini quarantine cleared (brokerCleared=${brokerCleared}).\n`);

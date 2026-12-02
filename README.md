@@ -2,7 +2,7 @@
 
 **Codex-first CLI + Skill for delegating thinking and complete code implementation to ChatGPT and Gemini Web, serially by default.**
 
-Current version: **1.0.0** — the native CDP engine is now the default browser path. See [CHANGELOG.md](CHANGELOG.md).
+Current version: **1.2.0** — standalone native CDP engine (`wfa cdp` / `wfa broker`) is the primary browser path; legacy `ask-bridge` remains fallback-only. See [CHANGELOG.md](CHANGELOG.md).
 
 `web-first-ask` (`wfa`) is a local Node.js CLI with two browser paths: a **native CDP engine** (`wfa cdp` / `wfa broker`, the default since 1.0.0) that drives Chrome directly, and a **legacy ask-bridge backend** (`wfa ask` / `code` / `compare`) that calls the independently maintained [`ask-bridge`](https://github.com/doggy8088/ask-bridge) executable. The legacy path explicitly selects ask-bridge's `browser` backend because its Batch command does not support SIWC. WFA does not expose an MCP server to Codex.
 

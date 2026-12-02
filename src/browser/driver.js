@@ -1,4 +1,4 @@
-import { buildSharedDownloadTriggerJs, DEFAULT_DOWNLOAD_SELECTORS } from "./adapters/download-scope.js";
+import { buildScopeRootsJs, buildSharedDownloadTriggerJs, DEFAULT_DOWNLOAD_SELECTORS } from "./adapters/download-scope.js";
 
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
@@ -367,6 +367,8 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
   pollMs = 300,
   settleMs = 300,
   settlePolls = 6,
+  scope = "all",
+  markerSelector = adapter?.userMessageMarkerSelector || null,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   if (!cdp || typeof cdp.send !== "function" || !sessionId) {
@@ -375,6 +377,11 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
   const start = Date.now();
   const deadline = start + Math.max(0, timeoutMs);
   const selList = DEFAULT_DOWNLOAD_SELECTORS.join(", ");
+  const scopeExpr = scope === "current_turn"
+    ? (typeof markerSelector === "string" && markerSelector.trim()
+      ? buildScopeRootsJs(markerSelector, selList)
+      : '({ roots: [], scoped: false, reason: "scope_unavailable", excludedMarkers: 0 })')
+    : "({ roots: [document], scoped: false, excludedMarkers: 0 })";
   const probeExpr = `(() => {
     const isVis = (el) => {
       if (!el || !el.isConnected) return false;
@@ -383,7 +390,18 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
       const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
       return !r || (r.width > 0 && r.height > 0);
     };
-    const controls = [...document.querySelectorAll(${JSON.stringify(selList)})].filter((el) => isVis(el) && !el.disabled);
+    const scopeInfo = ${scopeExpr};
+    const roots = Array.isArray(scopeInfo?.roots) ? scopeInfo.roots : [];
+    const seen = new Set();
+    const controls = [];
+    for (const root of roots) {
+      if (!root || typeof root.querySelectorAll !== "function") continue;
+      for (const el of root.querySelectorAll(${JSON.stringify(selList)})) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (isVis(el) && !el.disabled) controls.push(el);
+      }
+    }
     const bodyLen = (document.body && (document.body.innerText || document.body.textContent) || "").trim().length;
     return { readyState: document.readyState || "loading", controlCount: controls.length, bodyLength: bodyLen };
   })()`;
@@ -558,6 +576,7 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
     let labels = [];
     let scoped = false;
     let excludedMarkers = 0;
+    let scopeReason = null;
     const buttonDeadline = Date.now() + Math.max(0, Number(buttonWaitMs) || 0);
     while (true) {
       try {
@@ -571,6 +590,7 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
           labels = Array.isArray(val.labels) ? val.labels : [];
           scoped = Boolean(val.scoped);
           excludedMarkers = Number(val.excludedMarkers) || 0;
+          scopeReason = typeof val.reason === "string" ? val.reason : null;
         }
       } catch {
         return { status: "failed", reason: "download_trigger_eval_failed", clickedCount: 0, labels: [], waitedMs: 0, events: [...tracked.values()] };
@@ -579,7 +599,10 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
       await sleepFn(pollMs);
     }
     if (clickedCount <= 0) {
-      return { status: "no_buttons", reason: "download_button_not_found", clickedCount: 0, labels, scoped, excludedMarkers, waitedMs: 0, events: [...tracked.values()] };
+      const noButtonReason = scopeReason === "scope_unavailable"
+        ? "download_scope_unavailable"
+        : "download_button_not_found";
+      return { status: "no_buttons", reason: noButtonReason, clickedCount: 0, labels, scoped, excludedMarkers, waitedMs: 0, events: [...tracked.values()] };
     }
     if (!downloadDir) {
       return { status: "triggered", reason: null, clickedCount, labels, scoped, excludedMarkers, waitedMs: 0, events: [...tracked.values()] };

@@ -1,3 +1,4 @@
+import { buildSharedDownloadTriggerJs } from "../src/browser/adapters/download-scope.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -8,6 +9,7 @@ import vm from "node:vm";
 import { buildChromeArgs } from "../src/browser/launch.js";
 import * as chatgptAdapter from "../src/browser/adapters/chatgpt.js";
 import { startBroker } from "../src/broker/server.js";
+import { writeRiskHalt, clearRiskHalt, readRiskHalt } from "../src/browser/risk-halt.js";
 import { readBrokerRecord } from "../src/broker/lifecycle.js";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
 import { collectDownloads, snapshotDownloadDir, triggerAndWaitForDownloads, waitForDownloadPageReady, waitForEditor } from "../src/browser/driver.js";
@@ -377,29 +379,36 @@ test("M10 (P52): repeat download overwriting an existing same-name file is detec
   assert.equal(files[0].name, "brief.md");
 });
 
-test("M11 (P54): tripRiskHalt blocks concurrent /turns synchronously, returns 507 on persist failure while staying fail-closed, and stale /risk-halt/clear returns 409", async (t) => {
+test("M11 (P54-P55): tripRiskHalt blocks concurrent /turns synchronously, returns 507 on persist failure, and stale /risk-halt/clear returns 409 while re-persisting disk halt", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wfa-m11-broker-"));
   t.after(() => rm(home, { recursive: true, force: true }));
 
   let enteredResolve, releaseResolve;
   const entered = new Promise((r) => { enteredResolve = r; });
   const release = new Promise((r) => { releaseResolve = r; });
+  let clearStartedResolve, releaseClearResolve;
+  const clearStarted = new Promise((r) => { clearStartedResolve = r; });
+  const releaseClear = new Promise((r) => { releaseClearResolve = r; });
   let shouldFailWrite = true;
+
   const broker = await startBroker({
     home,
     mode: "tray",
     runner: { async run() { return { status: "completed", text: "ok" }; } },
     deps: {
-      writeRiskHalt: async (_dir, info) => {
+      writeRiskHalt: async (dir, info) => {
         if (shouldFailWrite) {
           enteredResolve();
           await release;
           throw Object.assign(new Error("EACCES: disk read-only"), { code: "EACCES" });
         }
-        return { schema: 1, active: true, ...info, trippedAt: new Date().toISOString() };
+        return writeRiskHalt(dir, info);
       },
-      clearRiskHalt: async () => {
-        await new Promise((r) => setTimeout(r, 40));
+      clearRiskHalt: async (dir) => {
+        clearStartedResolve();
+        await releaseClear;
+        // Simulate worst-case interleave: clear's unlink runs AFTER trip2 wrote the new file.
+        return clearRiskHalt(dir);
       },
     },
   });
@@ -429,20 +438,28 @@ test("M11 (P54): tripRiskHalt blocks concurrent /turns synchronously, returns 50
   });
   assert.equal(afterFailTurn.status, 423);
 
+  // Deterministic barrier: hold clearRiskHalt until trip2 finishes writing, then release clear's rm()
   shouldFailWrite = false;
   const clearPromise = fetch(`${broker.url}/risk-halt/clear`, {
     method: "POST",
     headers: { "x-wfa-token": broker.token, connection: "close" },
   });
-  await new Promise((r) => setTimeout(r, 10));
+  await clearStarted;
   const trip2Res = await fetch(`${broker.url}/risk-halt/trip`, {
     method: "POST",
     headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
     body: JSON.stringify({ provider: "chatgpt", reason: "account_restricted", forceNewEvent: true }),
   });
   assert.equal(trip2Res.status, 200);
+  releaseClearResolve();
   const clearRes = await clearPromise;
   assert.equal(clearRes.status, 409);
+
+  // Durable disk invariant: halt file must STILL exist on disk with trip2's reason after 409
+  const persistedHalt = await readRiskHalt(home);
+  assert.equal(persistedHalt?.active, true);
+  assert.equal(persistedHalt?.reason, "account_restricted");
+
   const stillBlocked = await fetch(`${broker.url}/turns`, {
     method: "POST",
     headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
@@ -490,4 +507,301 @@ test("M13 (P54): triggerAndWaitForDownloads preserves scoped and excludedMarkers
   assert.equal(res.status, "timeout");
   assert.equal(res.scoped, true);
   assert.equal(res.excludedMarkers, 7);
+});
+
+test("M14 (P55): reset-risk-halt CLI routes through running broker CAS first and preserves disk halt on 409", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-m14-reset-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await writeRiskHalt(home, { provider: "chatgpt", reason: "account_restricted" });
+
+  // Case 1: running broker returns 409 -> CLI exits 1, cleared=false, disk file NOT deleted
+  let out = "";
+  const r409 = await runCdpCommand(["reset-risk-halt", "--json"], {
+    home,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: () => {} },
+    discoverBroker: async () => ({ host: "127.0.0.1", port: 19999, token: "tok" }),
+    fetch: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ cleared: false, code: "STALE_RISK_HALT_CLEAR", error: "Newer halt arrived." }),
+    }),
+  });
+  assert.equal(r409.code, 1);
+  assert.equal(JSON.parse(out).cleared, false);
+  assert.equal(JSON.parse(out).code, "STALE_RISK_HALT_CLEAR");
+  assert.equal((await readRiskHalt(home))?.active, true);
+
+  // Case 2: running broker returns 200 -> CLI exits 0, brokerCleared=true
+  out = "";
+  const r200 = await runCdpCommand(["reset-risk-halt", "--json"], {
+    home,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: () => {} },
+    discoverBroker: async () => ({ host: "127.0.0.1", port: 19999, token: "tok" }),
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ cleared: true }) }),
+  });
+  assert.equal(r200.code, 0);
+  assert.equal(JSON.parse(out).brokerCleared, true);
+
+  // Case 3: no running broker -> falls back to direct local clearRiskHalt
+  out = "";
+  const rLocal = await runCdpCommand(["reset-risk-halt", "--json"], {
+    home,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: () => {} },
+    discoverBroker: async () => null,
+  });
+  assert.equal(rLocal.code, 0);
+  assert.equal(JSON.parse(out).cleared, true);
+  assert.equal(JSON.parse(out).brokerCleared, false);
+  assert.equal(await readRiskHalt(home), null);
+});
+
+test("M15 (P55): triggerAndWaitForDownloads surfaces download_scope_unavailable when adapter reports scope_unavailable", async () => {
+  const cdp = {
+    send: async () => ({
+      result: { value: { clickedCount: 0, labels: [], scoped: false, excludedMarkers: 0, reason: "scope_unavailable" } },
+    }),
+  };
+  const res = await triggerAndWaitForDownloads(cdp, "s-m15", chatgptAdapter, {
+    scope: "current_turn",
+    buttonWaitMs: 0,
+  });
+  assert.equal(res.status, "no_buttons");
+  assert.equal(res.reason, "download_scope_unavailable");
+  assert.equal(res.scoped, false);
+});
+
+test("M16 (P56 R1): POST /turns final admission gate rejects turn with 423 and 0 runner calls when risk-halt trips mid-admission", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-m16-admit-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  let runnerCalls = 0;
+  let enteredJournalResolve, releaseJournalResolve;
+  const enteredJournal = new Promise((r) => { enteredJournalResolve = r; });
+  const releaseJournal = new Promise((r) => { releaseJournalResolve = r; });
+
+  const broker = await startBroker({
+    home,
+    mode: "tray",
+    runner: {
+      async run() {
+        runnerCalls += 1;
+        return { status: "completed", text: "ok" };
+      },
+    },
+    deps: {
+      journal: {
+        hashPrompt: () => "hash-m16",
+        listOrphans: async () => [],
+        findCommitted: async () => {
+          enteredJournalResolve();
+          await releaseJournal;
+          return null;
+        },
+      },
+    },
+  });
+  t.after(() => broker.close().catch(() => {}));
+
+  const turnPromise = fetch(`${broker.url}/turns`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", prompt: "hello" }),
+  });
+  await enteredJournal;
+
+  const tripRes = await fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", reason: "account_restricted" }),
+  });
+  assert.equal(tripRes.status, 200);
+
+  releaseJournalResolve();
+  const turnRes = await turnPromise;
+  assert.equal(turnRes.status, 423);
+  assert.equal(runnerCalls, 0);
+});
+
+test("M17 (P56 R2): concurrent second /risk-halt/trip shares in-flight persist failure and both return 507", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-m17-concurrent-trip-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  let enteredResolve, releaseResolve;
+  const entered = new Promise((r) => { enteredResolve = r; });
+  const release = new Promise((r) => { releaseResolve = r; });
+
+  const broker = await startBroker({
+    home,
+    mode: "tray",
+    runner: { async run() { return { status: "completed", text: "ok" }; } },
+    deps: {
+      writeRiskHalt: async () => {
+        enteredResolve();
+        await release;
+        throw Object.assign(new Error("EACCES: disk read-only"), { code: "EACCES" });
+      },
+    },
+  });
+  t.after(() => broker.close().catch(() => {}));
+
+  const trip1 = fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", reason: "provider_rate_limited" }),
+  });
+  await entered;
+
+  const trip2 = fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "chatgpt", reason: "provider_rate_limited" }),
+  });
+
+  releaseResolve();
+  const [r1, r2] = await Promise.all([trip1, trip2]);
+  assert.equal(r1.status, 507);
+  assert.equal(r2.status, 507);
+});
+
+test("M18 (P56 R5+R7+R8): eventId persists to disk, clearRiskHalt surfaces errors, and failed Gemini quarantine write stays fail-closed after global clear", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-m18-persist-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const broker = await startBroker({
+    home,
+    mode: "tray",
+    runner: { async run() { return { status: "completed", text: "ok" }; } },
+    deps: {
+      writeGeminiQuarantine: async () => {
+        throw Object.assign(new Error("EACCES: quarantine write failed"), { code: "EACCES" });
+      },
+    },
+  });
+  t.after(() => broker.close().catch(() => {}));
+
+  const tripRes = await fetch(`${broker.url}/risk-halt/trip`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "gemini", reason: "account_restricted" }),
+  });
+  assert.equal(tripRes.status, 200);
+  const diskHalt = await readRiskHalt(home);
+  assert.equal(typeof diskHalt?.eventId, "string");
+  assert.ok(diskHalt.eventId.length > 8);
+
+  // Clear global risk-halt -> Gemini must STILL be blocked by in-memory fail-closed quarantine
+  const clearRes = await fetch(`${broker.url}/risk-halt/clear`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, connection: "close" },
+  });
+  assert.equal(clearRes.status, 200);
+  const gemTurn = await fetch(`${broker.url}/turns`, {
+    method: "POST",
+    headers: { "x-wfa-token": broker.token, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ provider: "gemini", prompt: "should stay blocked" }),
+  });
+  assert.equal(gemTurn.status, 423);
+  const gemBody = await gemTurn.json();
+  assert.equal(gemBody.code, "GEMINI_QUARANTINED");
+  assert.equal(gemBody.geminiQuarantine?.persistenceError, true);
+
+  // CLI local clear error propagation (R7)
+  let out = "";
+  const errRes = await runCdpCommand(["reset-risk-halt", "--json"], {
+    home,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: () => {} },
+    discoverBroker: async () => null,
+    clearRiskHalt: async () => { throw Object.assign(new Error("EACCES: cannot delete"), { code: "EACCES" }); },
+  });
+  assert.equal(errRes.code, 1);
+  assert.equal(JSON.parse(out).cleared, false);
+  assert.equal(JSON.parse(out).code, "EACCES");
+});
+
+test("M19 (P56 R10): current_turn download scope fails closed when markerSelector is missing or blank", () => {
+  const clicked = [];
+  const btn = {
+    isConnected: true,
+    disabled: false,
+    getAttribute: (k) => (k === "aria-label" ? "下载文件" : null),
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    click: () => clicked.push("btn"),
+  };
+  const sandbox = {
+    window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+    document: { querySelectorAll: () => [btn] },
+  };
+  const res = vm.runInNewContext(buildSharedDownloadTriggerJs({ scope: "current_turn", markerSelector: "" }), sandbox);
+  assert.equal(res.clickedCount, 0);
+  assert.equal(res.reason, "scope_unavailable");
+  assert.deepEqual(clicked, []);
+});
+
+test("M20 (P56 R11): waitForDownloadPageReady with scope=current_turn ignores historical buttons until current-turn button hydrates", async () => {
+  const mkEl = (parent, attrs = {}) => {
+    const el = {
+      parentElement: parent,
+      isConnected: true,
+      disabled: false,
+      children: [],
+      matches: (sel) => Boolean(attrs.isMarker && sel.includes("user-message")),
+      getAttribute: (k) => attrs[k] || null,
+      getBoundingClientRect: () => ({ width: 24, height: 24 }),
+      querySelectorAll: (sel) => {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (sel.includes("user-message") && c._attrs?.isMarker) out.push(c);
+            if (sel.includes("下载文件") && c._attrs?.isDownload) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      _attrs: attrs,
+    };
+    if (parent) parent.children.push(el);
+    return el;
+  };
+
+  let poll = 0;
+  const cdp = {
+    send: async (_method, params) => {
+      poll += 1;
+      // Turn 1 has a historical download button; Turn 2's download button only appears on poll 2.
+      const doc = mkEl(null);
+      const t1 = mkEl(doc);
+      mkEl(t1, { isMarker: true });
+      mkEl(t1, { isDownload: true, "aria-label": "下载文件" });
+      const t2 = mkEl(doc);
+      mkEl(t2, { isMarker: true });
+      if (poll >= 2) mkEl(t2, { isDownload: true, "aria-label": "下载文件" });
+      const val = vm.runInNewContext(params.expression, {
+        window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+        document: {
+          readyState: "complete",
+          body: { innerText: "turn 1 turn 2" },
+          querySelectorAll: (sel) => doc.querySelectorAll(sel),
+        },
+      });
+      return { result: { value: val } };
+    },
+  };
+
+  const res = await waitForDownloadPageReady(cdp, "s-m20", { userMessageMarkerSelector: 'div[class*="user-message"]' }, {
+    timeoutMs: 2000,
+    pollMs: 1,
+    settleMs: 100,
+    settlePolls: 6,
+    scope: "current_turn",
+    sleepFn: async () => {},
+  });
+  assert.equal(res.ready, true);
+  assert.equal(res.controlCount, 1);
+  assert.equal(poll, 2);
 });

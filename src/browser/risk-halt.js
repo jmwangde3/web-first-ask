@@ -63,6 +63,7 @@ export async function writeRiskHalt(home, info = {}) {
   const record = {
     schema: 1,
     active: true,
+    eventId: info.eventId ? String(info.eventId) : randomUUID(),
     trippedAt: info.trippedAt || new Date().toISOString(),
     provider: info.provider ? String(info.provider).toLowerCase() : null,
     reason: info.reason ? String(info.reason) : "risk_control_detected",
@@ -93,7 +94,7 @@ export async function writeRiskHalt(home, info = {}) {
 
 export async function clearRiskHalt(home) {
   const filePath = getRiskHaltPath(home);
-  await rm(filePath, { force: true }).catch(() => {});
+  await rm(filePath, { force: true });
   return { cleared: true, path: filePath };
 }
 
