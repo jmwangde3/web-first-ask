@@ -78,7 +78,7 @@ export async function withSendSlot(provider, submit, {
 } = {}) {
   checkAbort(signal);
   if (typeof submit !== "function") throw new TypeError("submit must be a function");
-  if (!isNewConversation) return await submit();
+  // D20 (from gpt): every actual provider submission (new or restored) passes through the submit gate.
 
   const key = String(provider).toLowerCase();
   let state = providerQueues.get(key);

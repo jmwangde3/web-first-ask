@@ -120,6 +120,11 @@ async function timedWrite(file, value) {
   return Date.now() - started;
 }
 
+// Track tokens currently held by this process so an AV/filter-delayed unlink
+// leftover from our own earlier release can be reclaimed immediately without
+// weakening mutual exclusion for genuinely active in-process holders.
+const heldStoreLocks = new Set();
+
 export class Store {
   constructor(home) { this.paths = getPaths(home); }
 
@@ -169,6 +174,12 @@ export class Store {
         // Never reclaim a lock held by a live PID, even when it is old.
         // Doing so would weaken mutual exclusion during long transactions.
         const deadOwner = knownLocalPid && !pidAlive(owner.pid);
+        const staleOwnLeftover = knownLocalPid && owner.pid === process.pid && Boolean(owner.token) && !heldStoreLocks.has(owner.token);
+        if (staleOwnLeftover) {
+          await unlink(this.paths.lock).catch(() => {});
+          await sleep(10);
+          continue;
+        }
         const unknownOldOwner = !knownLocalPid && Date.now() - info.mtimeMs > UNKNOWN_OWNER_STALE_MS;
         if (deadOwner || unknownOldOwner) {
           if (await this.reclaimLock(owner)) { reclaimFailures = 0; continue; }
@@ -188,6 +199,7 @@ export class Store {
       }
     }
 
+    heldStoreLocks.add(token);
     try { return await callback(); }
     finally {
       await handle.close().catch(() => {});
@@ -195,6 +207,7 @@ export class Store {
       if ((await lockOwner(this.paths.lock))?.token === token) {
         await within(unlink(this.paths.lock), RELEASE_GRACE_MS);
       }
+      heldStoreLocks.delete(token);
     }
   }
 

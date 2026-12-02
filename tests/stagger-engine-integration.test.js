@@ -55,12 +55,12 @@ function harness() {
 
 test.beforeEach(() => resetStaggerQueues());
 
-test("engine: named first use, anonymous and invalidated replacement use stagger; restored session bypasses it even with minInterval=0", async () => {
+test("engine: named first use, anonymous, restored session, and invalidated replacement all pass through provider submit stagger (D20)", async () => {
   const { run, sent } = harness();
   for (const id of ["first-use", null, "continuation", "retired"]) {
     assert.equal((await run(id)).status, "completed");
   }
-  assert.deepEqual(sent, [10000, 14000, 14000, 18000]);
+  assert.deepEqual(sent, [10000, 14000, 18000, 22000]);
 });
 
 test("engine: cancellation in stagger wait never records a new send intent or submits", async () => {

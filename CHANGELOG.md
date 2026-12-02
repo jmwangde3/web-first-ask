@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0 - 2026-12-02
+
+- Consolidated `neon` (new `main`) with selected `gpt` (D17 broker shutdown safety-write ownership, D19 `--no-startup-window`, D20 unified submit spacing gate) and `muse` (F4 current-turn download scope, unified controls-first hydration, `waitForEditor` login-wall fast-fail, `store.js` stale own-PID reclaim) improvements; set default broker concurrency to 3 per provider / 6 total.
+
 ## 1.0.0 - Unreleased
 
 First stable release. The native CDP engine (`wfa cdp`) and its front-end queue

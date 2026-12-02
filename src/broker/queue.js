@@ -6,8 +6,8 @@ function invalid(message) {
 
 // 需求6裁决：CDP session 层每 turn 独立（target/session/WebSocket），配合会话级互斥锁，
 // 默认允许每 provider 4 路、全局 8 路并发；与 server.js 显式配置统一，消除 1/1 vs 4/8 分裂。
-export const DEFAULT_MAX_PER_PROVIDER = 4;
-export const DEFAULT_MAX_TOTAL = 8;
+export const DEFAULT_MAX_PER_PROVIDER = 3;
+export const DEFAULT_MAX_TOTAL = 6;
 
 export function createScheduler({ maxPerProvider = DEFAULT_MAX_PER_PROVIDER, maxTotal = DEFAULT_MAX_TOTAL, now = () => Date.now() } = {}) {
   if (!Number.isInteger(maxPerProvider) || maxPerProvider < 1 ||
@@ -66,6 +66,8 @@ export function snapshot(scheduler) {
   return {
     runningByProvider,
     runningTotal: scheduler.running.size,
+    maxPerProvider: scheduler.maxPerProvider,
+    maxTotal: scheduler.maxTotal,
     queued: [...scheduler.queued.values()].map(item => ({ ...item })),
   };
 }

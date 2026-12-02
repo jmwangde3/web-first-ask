@@ -1,3 +1,5 @@
+import { buildSharedDownloadTriggerJs } from "./download-scope.js";
+
 export const id = "chatgpt";
 export const url = "https://chatgpt.com/";
 export const temporaryChatUrl = "https://chatgpt.com/?temporary-chat=true";
@@ -673,52 +675,8 @@ export function buildDeleteConversationJs(targetUrl, {
 })()`;
 }
 
-export function buildDownloadTriggerJs({ match = null } = {}) {
-  const matchNeedle = typeof match === "string" && match.trim() ? match.trim().toLowerCase() : null;
-  return `(() => {
-  const matchNeedle = ${JSON.stringify(matchNeedle)};
-  const isVisible = (el) => {
-    if (!el || !el.isConnected) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const sel = [
-    'button[aria-label="下载文件"]',
-    'button[aria-label="Download file"]',
-    'button[aria-label="Download"]',
-    'button[aria-label*="Download full size" i]',
-    'button[aria-label*="下载原图"]',
-    'button[aria-label*="Download image" i]',
-    'button[aria-label*="下载图片"]',
-    'a[download]',
-  ].join(", ");
-  const matchesFilter = (el) => {
-    if (!matchNeedle) return true;
-    const own = [
-      typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "",
-      typeof el.getAttribute === "function" ? el.getAttribute("download") : "",
-      typeof el.getAttribute === "function" ? el.getAttribute("title") : "",
-      el.innerText || el.textContent || "",
-    ].join(" ").toLowerCase();
-    if (own.includes(matchNeedle)) return true;
-    if (typeof el.closest === "function") {
-      const container = el.closest('[class*="attachment"], [data-testid], article, [data-message-author-role]');
-      if (container && String(container.innerText || container.textContent || "").toLowerCase().includes(matchNeedle)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled && matchesFilter(el));
-  const clicked = [];
-  for (const el of candidates) {
-    try {
-      el.click();
-      clicked.push(String((typeof el.getAttribute === "function" && (el.getAttribute("aria-label") || el.getAttribute("download"))) || el.innerText || "").trim() || "download");
-    } catch (e) {}
-  }
-  return { clickedCount: clicked.length, labels: clicked };
-})()`;
+export const userMessageMarkerSelector = 'div[class~="group/user-message"], div[class*="user-message"]';
+
+export function buildDownloadTriggerJs({ match = null, scope = "all" } = {}) {
+  return buildSharedDownloadTriggerJs({ match, scope, markerSelector: userMessageMarkerSelector });
 }

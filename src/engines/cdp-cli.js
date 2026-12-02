@@ -35,8 +35,8 @@ const DEFAULT_ADAPTERS = {
   claude: claudeAdapter,
 };
 
-import { clearRiskHalt, isRiskControlReason, readRiskHalt, writeRiskHalt } from "../browser/risk-halt.js";
-import { clearGeminiQuarantine, readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
+import { clearRiskHalt, isRiskControlReason, readRiskHaltOrFailClosed, writeRiskHalt } from "../browser/risk-halt.js";
+import { clearGeminiQuarantine, readGeminiQuarantineOrFailClosed } from "../broker/gemini-quarantine-store.js";
 export { isRiskControlReason };
 
 const VALUE_FLAGS = new Set([
@@ -139,8 +139,8 @@ Commands:
                  [--provider <chatgpt|gemini>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir> [--overwrite] [--json]
-  wfa cdp download (--url <conversation-url> | --task-id <id>) --download-dir <dir>
-                 [--provider <chatgpt|gemini|claude>] [--match <substring>] [--timeout <s>]
+  wfa cdp download (--url <conversation-url> | --task-id <id>) [--download-dir <dir>]
+                 [--provider <chatgpt|gemini|claude>] [--match <substring>] [--last-turn] [--timeout <s>]
                  [--mode background|visible|headless] [--json]
   wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible|headless] [--json]
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
@@ -160,6 +160,7 @@ Options:
   --artifact-dir <dir>       Output directory for multi-provider artifacts
   --download-dir <dir>       Directory to capture provider-generated downloads with SHA-256 verification
   --match <substring>        Filter download buttons/cards by filename or label substring (for wfa cdp download)
+  --last-turn                Scope wfa cdp download to the latest conversation turn only (skip earlier turns)
   --cleanup / --no-cleanup   Auto-delete newly created one-shot conversations (default on for one-shot, off for named)
   --temp-chat                Use provider native Temporary Chat for one-shot turns (cannot combine with --conversation-id)
   --expected-model <name>    Expected model label; warns if UI reports a different model
@@ -256,7 +257,7 @@ async function handleOpen(argv, deps = {}) {
 
   const home = deps.home || getHomeDir();
   if (provider === "gemini" || (explicitUrl && /gemini\.google\.com/i.test(explicitUrl))) {
-    const q = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    const q = await readGeminiQuarantineOrFailClosed(home);
     if (q) {
       const halted = {
         status: "halted",
@@ -271,7 +272,7 @@ async function handleOpen(argv, deps = {}) {
     }
   }
   if (provider || explicitUrl) {
-    const activeRiskHalt = await readRiskHalt(home).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+    const activeRiskHalt = await readRiskHaltOrFailClosed(home);
     if (activeRiskHalt) {
       const halted = {
         status: "halted",
@@ -378,7 +379,7 @@ async function handleLogin(argv, deps) {
   }
 
   const loginHome = deps.home || getHomeDir();
-  const activeRiskHalt = await readRiskHalt(loginHome).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+  const activeRiskHalt = await readRiskHaltOrFailClosed(loginHome);
   if (activeRiskHalt) {
     const halted = {
       status: "halted",
@@ -394,7 +395,7 @@ async function handleLogin(argv, deps) {
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "chatgpt";
   if (provider === "gemini") {
-    const q = await readGeminiQuarantine(loginHome).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    const q = await readGeminiQuarantineOrFailClosed(loginHome);
     if (q) {
       const halted = {
         status: "halted",
@@ -1024,6 +1025,13 @@ async function handleAsk(argv, deps) {
     }
   } else {
     requestId = deps.requestId || randomUUID();
+  }
+
+  if (options["max-prompt-bytes"] !== undefined) {
+    const cliVal = Number(options["max-prompt-bytes"]);
+    if (!Number.isInteger(cliVal) || cliVal < 0) {
+      throw new WfaError("INVALID_ARGUMENT", "Option --max-prompt-bytes must be a non-negative integer.");
+    }
   }
 
   const startTime = Date.now();
@@ -1689,7 +1697,7 @@ async function handleCleanup(argv, deps = {}) {
     return { code: 0 };
   }
 
-  const activeRiskHalt = await readRiskHalt(home).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+  const activeRiskHalt = await readRiskHaltOrFailClosed(home);
   if (activeRiskHalt) {
     const halted = {
       status: "halted",
@@ -1784,7 +1792,7 @@ async function handleCleanup(argv, deps = {}) {
     const cleaned = [];
     const actionable = [];
     let bulkAbortedByRisk = null;
-    const activeGeminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    const activeGeminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
     for (const rec of batchSlice) {
       const prov = rec.provider ? String(rec.provider).toLowerCase() : null;
       if (prov === "gemini" && activeGeminiQuarantine) {
@@ -1949,7 +1957,7 @@ async function handleCleanup(argv, deps = {}) {
     throw new WfaError("INVALID_ARGUMENT", "Option --provider must be chatgpt, gemini, or claude.");
   }
   if (provider === "gemini") {
-    const q = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    const q = await readGeminiQuarantineOrFailClosed(home);
     if (q) {
       const halted = {
         status: "halted",
@@ -2066,11 +2074,7 @@ async function handleDownload(argv, deps) {
   }
 
   const home = deps.home || getHomeDir();
-  const riskHalt = await readRiskHalt(home).catch((err) => ({
-    provider: "unknown",
-    reason: err?.code || "risk_halt_state_invalid",
-    corrupted: true,
-  }));
+  const riskHalt = await readRiskHaltOrFailClosed(home);
   if (riskHalt) {
     const halted = {
       status: "halted",
@@ -2093,10 +2097,9 @@ async function handleDownload(argv, deps) {
   }
 
   const rawDir = options["download-dir"] || options["out-dir"];
-  if (typeof rawDir !== "string" || !rawDir.trim()) {
-    throw new WfaError("INVALID_ARGUMENT", "Option --download-dir <dir> is required.");
-  }
-  const downloadDir = path.resolve(rawDir.trim());
+  const downloadDir = typeof rawDir === "string" && rawDir.trim()
+    ? path.resolve(rawDir.trim())
+    : path.join(home, "downloads");
 
   let provider = options.provider ? String(options.provider).trim().toLowerCase() : null;
   let targetUrl = hasUrl ? String(options.url).trim() : null;
@@ -2122,11 +2125,7 @@ async function handleDownload(argv, deps) {
   }
 
   if (provider === "gemini") {
-    const q = await readGeminiQuarantine(home).catch((err) => ({
-      provider: "gemini",
-      reason: err?.code || "gemini_quarantine_state_invalid",
-      corrupted: true,
-    }));
+    const q = await readGeminiQuarantineOrFailClosed(home);
     if (q) {
       const halted = {
         status: "halted",
@@ -2221,12 +2220,14 @@ async function handleDownload(argv, deps) {
       }
     }
 
+    const scope = options["last-turn"] ? "current_turn" : "all";
     const triggerRes = await triggerDl(cdp, tab.sessionId, adapter, {
       downloadDir,
       beforeFiles,
       timeoutMs,
-      buttonWaitMs: skipHydrate ? 0 : Math.min(2500, timeoutMs),
+      buttonWaitMs: 0,
       match,
+      scope,
       sleepFn,
     });
     const downloads = (await collectDl({ downloadDir, beforeFiles })) || [];

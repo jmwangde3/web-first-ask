@@ -94,3 +94,11 @@ export async function clearGeminiQuarantine(home) {
   await retryTransientFs(() => rm(getGeminiQuarantinePath(home), { force: true }));
   return { cleared: true, path: getGeminiQuarantinePath(home) };
 }
+
+export async function readGeminiQuarantineOrFailClosed(home) {
+  return readGeminiQuarantine(home).catch((err) => ({
+    provider: "gemini",
+    reason: err?.code || "gemini_quarantine_state_invalid",
+    corrupted: true,
+  }));
+}

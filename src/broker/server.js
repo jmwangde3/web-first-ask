@@ -7,8 +7,8 @@ import * as defaultJournal from "./journal.js";
 import * as defaultResultStore from "./result-store.js";
 import * as defaultRequestStore from "./request-store.js";
 import * as defaultTurnStore from "./turn-store.js";
-import { clearRiskHalt, isRiskControlReason, readRiskHalt, writeRiskHalt } from "../browser/risk-halt.js";
-import { clearGeminiQuarantine, readGeminiQuarantine, writeGeminiQuarantine } from "./gemini-quarantine-store.js";
+import { clearRiskHalt, isRiskControlReason, readRiskHaltOrFailClosed, writeRiskHalt } from "../browser/risk-halt.js";
+import { clearGeminiQuarantine, readGeminiQuarantineOrFailClosed, writeGeminiQuarantine } from "./gemini-quarantine-store.js";
 
 function coded(code, message = code) {
   const error = new Error(message);
@@ -36,6 +36,7 @@ function computeRequestHash(turn, promptSha256) {
       ...(Array.isArray(turn.files) && turn.files.length > 0 ? [turn.files] : []),
       ...(turn.downloadDir != null ? [{ downloadDir: turn.downloadDir }] : []),
       ...(turn.chromePath != null ? [{ chromePath: turn.chromePath }] : []),
+      ...(turn.tempChat ? [{ tempChat: true }] : []),
     ]))
     .digest("hex");
 }
@@ -147,6 +148,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
   const requests = new Map();
   const controllers = new Map();
   const active = new Map();
+  const writeRiskHaltFn = deps.writeRiskHalt || writeRiskHalt;
+  const clearRiskHaltFn = deps.clearRiskHalt || clearRiskHalt;
+  const writeGeminiQuarantineFn = deps.writeGeminiQuarantine || writeGeminiQuarantine;
+  const clearGeminiQuarantineFn = deps.clearGeminiQuarantine || clearGeminiQuarantine;
   const pendingPersists = new Set();
 
   function trackPersist(promise) {
@@ -155,12 +160,23 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     tracked.finally(() => { pendingPersists.delete(tracked); });
     return tracked;
   }
+
+  // D17 (from gpt): safety-critical latch writes/clears retain broker ownership
+  // across graceful shutdown until settled (never cut short by the 5s turn drain).
+  const pendingSafetyWrites = new Set();
+  function trackSafetyWrite(promise) {
+    const tracked = Promise.resolve(promise);
+    const guard = tracked.catch(() => {});
+    pendingSafetyWrites.add(guard);
+    guard.finally(() => { pendingSafetyWrites.delete(guard); });
+    return tracked;
+  }
   let server;
   let idleTimer;
   let closePromise;
   let closing = false;
-  let riskHalt = await readRiskHalt(home).catch((err) => ({ schema: 1, active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
-  let geminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+  let riskHalt = await readRiskHaltOrFailClosed(home);
+  let geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
   let idleSince = Date.now();
   let idleTriggered = false;
   let boundPort = null;
@@ -298,14 +314,14 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
 
   async function tripRiskHalt(sourceTurn) {
     if (!riskHalt) {
-      riskHalt = await writeRiskHalt(home, {
+      riskHalt = await trackSafetyWrite(writeRiskHaltFn(home, {
         provider: sourceTurn?.provider || null,
         reason: sourceTurn?.reason || "risk_control_detected",
         turnId: sourceTurn?.id || null,
         url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || null,
         title: sourceTurn?.evidence?.title || null,
         message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || null,
-      }).catch(() => ({
+      })).catch(() => ({
         schema: 1,
         active: true,
         trippedAt: new Date().toISOString(),
@@ -317,13 +333,13 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     const srcProv = String(sourceTurn?.provider || riskHalt?.provider || "").toLowerCase();
     const srcReason = String(sourceTurn?.reason || riskHalt?.reason || "").toLowerCase();
     if (srcProv === "gemini" && ["account_restricted", "service_usage_limit", "provider_limits_page", "human_verification_required"].includes(srcReason)) {
-      geminiQuarantine = await writeGeminiQuarantine(home, {
+      geminiQuarantine = await trackSafetyWrite(writeGeminiQuarantineFn(home, {
         triggerTurnId: sourceTurn?.id || riskHalt?.turnId || "unknown",
         reason: srcReason,
         url: sourceTurn?.evidence?.url || sourceTurn?.conversationUrl || riskHalt?.url || null,
         title: sourceTurn?.evidence?.title || riskHalt?.title || null,
         message: sourceTurn?.evidence?.userAlert || sourceTurn?.evidence?.message || riskHalt?.message || null,
-      }).catch(() => geminiQuarantine);
+      })).catch(() => geminiQuarantine);
       log("gemini_quarantine_tripped", { reason: srcReason, turnId: sourceTurn?.id || null });
     }
     log("risk_control_halt_tripped", { provider: riskHalt.provider, reason: riskHalt.reason, turnId: riskHalt.turnId });
@@ -384,10 +400,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     const pathname = url.pathname;
     if (req.method === "GET" && pathname === "/status") {
       if (!riskHalt) {
-        riskHalt = await readRiskHalt(home).catch((err) => ({ schema: 1, active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+        riskHalt = await readRiskHaltOrFailClosed(home);
       }
       if (!geminiQuarantine) {
-        geminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+        geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
       }
       const state = snapshot(scheduler);
       const orphanedTurns = await journal.listOrphans(home).catch(() => []);
@@ -403,15 +419,15 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       return;
     }
     if (req.method === "POST" && pathname === "/risk-halt/clear") {
+      await trackSafetyWrite(clearRiskHaltFn(home));
       riskHalt = null;
-      await clearRiskHalt(home);
       log("risk_control_halt_cleared", { geminiQuarantineStillActive: Boolean(geminiQuarantine) });
       send(res, 200, { cleared: true, geminiQuarantineActive: Boolean(geminiQuarantine) });
       return;
     }
     if (req.method === "POST" && pathname === "/gemini-quarantine/clear") {
+      await trackSafetyWrite(clearGeminiQuarantineFn(home));
       geminiQuarantine = null;
-      await clearGeminiQuarantine(home);
       log("gemini_quarantine_cleared", {});
       send(res, 200, { cleared: true });
       return;
@@ -430,7 +446,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
     }
     if (req.method === "POST" && pathname === "/turns") {
       if (!riskHalt) {
-        riskHalt = await readRiskHalt(home).catch((err) => ({ schema: 1, active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+        riskHalt = await readRiskHaltOrFailClosed(home);
       }
       if (riskHalt) {
         send(res, 423, {
@@ -446,7 +462,7 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
       const body = await parseBody(req);
       if (String(body?.provider || "").toLowerCase() === "gemini") {
         if (!geminiQuarantine) {
-          geminiQuarantine = await readGeminiQuarantine(home).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+          geminiQuarantine = await readGeminiQuarantineOrFailClosed(home);
         }
         if (geminiQuarantine) {
           send(res, 423, {
@@ -628,6 +644,10 @@ export async function startBroker({ home, mode = "off", runner, idleTimeoutMs = 
         // Wait for any in-flight turn/result/journal persistence started during active shutdown.
         while (pendingPersists.size && Date.now() < deadline) {
           await boundedWait(Promise.allSettled([...pendingPersists]), Math.max(1, deadline - Date.now()));
+        }
+        // D17: retain broker.lock & broker.json until all safety-critical latch writes/clears settle.
+        while (pendingSafetyWrites.size) {
+          await Promise.allSettled([...pendingSafetyWrites]);
         }
       } finally {
         try {

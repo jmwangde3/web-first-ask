@@ -367,3 +367,5 @@ export function buildDeleteConversationJs(targetUrl, opts = {}) {
   }
 })()`;
 }
+
+export const userMessageMarkerSelector = '[data-testid="user-message"], .font-user-message';

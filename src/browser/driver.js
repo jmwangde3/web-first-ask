@@ -1,3 +1,4 @@
+import { buildSharedDownloadTriggerJs, DEFAULT_DOWNLOAD_SELECTORS } from "./adapters/download-scope.js";
 
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
@@ -293,13 +294,38 @@ export async function configureDownloadBehavior(cdp, downloadDir, sessionId = un
   }
 }
 
+function isDownloadEntryChanged(name, info, beforeFiles) {
+  if (!beforeFiles) return true;
+  if (beforeFiles instanceof Map) {
+    const prev = beforeFiles.get(name);
+    if (!prev) return true;
+    return Boolean(info && (info.mtimeMs > prev.mtimeMs || info.size !== prev.size));
+  }
+  if (typeof beforeFiles.has === "function") {
+    if (!beforeFiles.has(name)) return true;
+    const prev = beforeFiles._stats instanceof Map ? beforeFiles._stats.get(name) : null;
+    if (prev && info && (info.mtimeMs > prev.mtimeMs || info.size !== prev.size)) return true;
+    return false;
+  }
+  return true;
+}
+
 export async function snapshotDownloadDir(downloadDir) {
-  if (!downloadDir) return new Set();
+  const snap = new Set();
+  snap._stats = new Map();
+  if (!downloadDir) return snap;
   try {
     const entries = await readdir(downloadDir);
-    return new Set(entries);
+    for (const name of entries) {
+      snap.add(name);
+      try {
+        const info = await stat(path.join(downloadDir, name));
+        if (info.isFile()) snap._stats.set(name, { mtimeMs: info.mtimeMs, size: info.size });
+      } catch {}
+    }
+    return snap;
   } catch {
-    return new Set();
+    return snap;
   }
 }
 
@@ -313,12 +339,12 @@ export async function collectDownloads({ downloadDir, beforeFiles = new Set() } 
   }
   const collected = [];
   for (const name of entries.sort()) {
-    if (beforeFiles.has(name)) continue;
     if (name.endsWith(".crdownload") || name.endsWith(".tmp") || name.endsWith(".part")) continue;
     const fullPath = path.join(downloadDir, name);
     try {
       const info = await stat(fullPath);
       if (!info.isFile()) continue;
+      if (!isDownloadEntryChanged(name, info, beforeFiles)) continue;
       const buf = await readFile(fullPath);
       const digest = createHash("sha256").update(buf).digest("hex");
       collected.push({
@@ -332,79 +358,58 @@ export async function collectDownloads({ downloadDir, beforeFiles = new Set() } 
   return collected.length > 0 ? collected : null;
 }
 
-export function buildDefaultDownloadTriggerJs({ match = null } = {}) {
-  const matchNeedle = typeof match === "string" && match.trim() ? match.trim().toLowerCase() : null;
-  return `(() => {
-  const matchNeedle = ${JSON.stringify(matchNeedle)};
-  const isVisible = (el) => {
-    if (!el || !el.isConnected) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const sel = [
-    'button[aria-label="下载文件"]',
-    'button[aria-label="Download file"]',
-    'button[aria-label="Download"]',
-    'button[aria-label*="Download full size" i]',
-    'button[aria-label*="下载原图"]',
-    'button[aria-label*="Download image" i]',
-    'button[aria-label*="下载图片"]',
-    'a[download]',
-  ].join(", ");
-  const matchesFilter = (el) => {
-    if (!matchNeedle) return true;
-    const own = [
-      typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "",
-      typeof el.getAttribute === "function" ? el.getAttribute("download") : "",
-      typeof el.getAttribute === "function" ? el.getAttribute("title") : "",
-      el.innerText || el.textContent || "",
-    ].join(" ").toLowerCase();
-    if (own.includes(matchNeedle)) return true;
-    if (typeof el.closest === "function") {
-      const container = el.closest('[class*="attachment"], [data-testid], article, [data-message-author-role]');
-      if (container && String(container.innerText || container.textContent || "").toLowerCase().includes(matchNeedle)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  const candidates = [...document.querySelectorAll(sel)].filter((el) => isVisible(el) && !el.disabled && matchesFilter(el));
-  const clicked = [];
-  for (const el of candidates) {
-    try {
-      el.click();
-      clicked.push(String((typeof el.getAttribute === "function" && (el.getAttribute("aria-label") || el.getAttribute("download"))) || el.innerText || "").trim() || "download");
-    } catch (e) {}
-  }
-  return { clickedCount: clicked.length, labels: clicked };
-})()`;
+export function buildDefaultDownloadTriggerJs({ match = null, scope = "all", markerSelector = null } = {}) {
+  return buildSharedDownloadTriggerJs({ match, scope, markerSelector });
 }
 
 export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
   timeoutMs = 15000,
   pollMs = 300,
   settleMs = 300,
+  settlePolls = 6,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   if (!cdp || typeof cdp.send !== "function" || !sessionId) {
-    return { ready: true, readyState: "unknown", answerTurns: 0, userTurns: 0, waitedMs: 0 };
+    return { ready: true, readyState: "unknown", answerTurns: 0, userTurns: 0, controlCount: 0, waitedMs: 0 };
   }
   const start = Date.now();
   const deadline = start + Math.max(0, timeoutMs);
+  const selList = DEFAULT_DOWNLOAD_SELECTORS.join(", ");
+  const probeExpr = `(() => {
+    const isVis = (el) => {
+      if (!el || !el.isConnected) return false;
+      const st = typeof window !== "undefined" && typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+      const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      return !r || (r.width > 0 && r.height > 0);
+    };
+    const controls = [...document.querySelectorAll(${JSON.stringify(selList)})].filter((el) => isVis(el) && !el.disabled);
+    const bodyLen = (document.body && (document.body.innerText || document.body.textContent) || "").trim().length;
+    return { readyState: document.readyState || "loading", controlCount: controls.length, bodyLength: bodyLen };
+  })()`;
+
   let lastReadyState = "loading";
   let lastAnswerTurns = 0;
   let lastUserTurns = 0;
+  let lastControlCount = 0;
+  let lastBodyLength = 0;
+  let stableSignature = null;
+  let stableStreak = 0;
+  const requiredStablePolls = settleMs === 0 ? 1 : Math.max(1, Number(settlePolls) || 6);
 
   while (true) {
     try {
       const rsRes = await cdp.send("Runtime.evaluate", {
-        expression: "document.readyState",
+        expression: probeExpr,
         returnByValue: true,
       }, sessionId);
-      if (typeof rsRes?.result?.value === "string") {
-        lastReadyState = rsRes.result.value;
+      const pv = rsRes?.result?.value;
+      if (typeof pv === "string") {
+        lastReadyState = pv;
+      } else if (pv && typeof pv === "object") {
+        if (typeof pv.readyState === "string") lastReadyState = pv.readyState;
+        if (Number.isFinite(pv.controlCount)) lastControlCount = pv.controlCount;
+        if (Number.isFinite(pv.bodyLength)) lastBodyLength = pv.bodyLength;
       }
     } catch {}
 
@@ -424,6 +429,7 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
           readyState: lastReadyState,
           answerTurns: lastAnswerTurns,
           userTurns: lastUserTurns,
+          controlCount: lastControlCount,
           waitedMs: Date.now() - start,
         };
       }
@@ -434,21 +440,43 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
           readyState: lastReadyState,
           answerTurns: lastAnswerTurns,
           userTurns: lastUserTurns,
+          controlCount: lastControlCount,
           waitedMs: Date.now() - start,
         };
       }
     }
 
-    const hydrated = lastReadyState !== "loading" && (lastAnswerTurns > 0 || lastUserTurns > 0);
-    if (hydrated) {
-      if (settleMs > 0) await sleepFn(settleMs);
+    // Muse R85 rule: visible download controls are the primary readiness signal.
+    if (lastControlCount > 0) {
       return {
         ready: true,
         readyState: lastReadyState,
         answerTurns: lastAnswerTurns,
         userTurns: lastUserTurns,
+        controlCount: lastControlCount,
         waitedMs: Date.now() - start,
       };
+    }
+
+    const hasMessages = lastReadyState !== "loading" && (lastAnswerTurns > 0 || lastUserTurns > 0);
+    if (hasMessages) {
+      const sig = `${lastAnswerTurns}:${lastUserTurns}:${lastBodyLength}`;
+      if (sig === stableSignature) stableStreak += 1;
+      else { stableSignature = sig; stableStreak = 1; }
+      if (stableStreak >= requiredStablePolls) {
+        return {
+          ready: true,
+          readyState: lastReadyState,
+          answerTurns: lastAnswerTurns,
+          userTurns: lastUserTurns,
+          controlCount: 0,
+          settledWithoutControls: true,
+          waitedMs: Date.now() - start,
+        };
+      }
+    } else {
+      stableSignature = null;
+      stableStreak = 0;
     }
 
     if (Date.now() >= deadline) {
@@ -458,6 +486,7 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
         readyState: lastReadyState,
         answerTurns: lastAnswerTurns,
         userTurns: lastUserTurns,
+        controlCount: lastControlCount,
         waitedMs: Date.now() - start,
       };
     }
@@ -472,14 +501,15 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
   pollMs = 250,
   buttonWaitMs = 0,
   match = null,
+  scope = "all",
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   if (!cdp || typeof cdp.send !== "function" || !sessionId) {
     return { status: "no_buttons", reason: "download_button_not_found", clickedCount: 0, labels: [], waitedMs: 0, events: [] };
   }
   const expression = typeof adapter?.buildDownloadTriggerJs === "function"
-    ? adapter.buildDownloadTriggerJs({ match })
-    : buildDefaultDownloadTriggerJs({ match });
+    ? adapter.buildDownloadTriggerJs({ match, scope })
+    : buildDefaultDownloadTriggerJs({ match, scope, markerSelector: adapter?.userMessageMarkerSelector || null });
 
   const tracked = new Map();
   let onWsMessage = null;
@@ -526,6 +556,8 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
   try {
     let clickedCount = 0;
     let labels = [];
+    let scoped = false;
+    let excludedMarkers = 0;
     const buttonDeadline = Date.now() + Math.max(0, Number(buttonWaitMs) || 0);
     while (true) {
       try {
@@ -537,6 +569,8 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
         if (val && typeof val === "object") {
           clickedCount = Number(val.clickedCount) || 0;
           labels = Array.isArray(val.labels) ? val.labels : [];
+          scoped = Boolean(val.scoped);
+          excludedMarkers = Number(val.excludedMarkers) || 0;
         }
       } catch {
         return { status: "failed", reason: "download_trigger_eval_failed", clickedCount: 0, labels: [], waitedMs: 0, events: [...tracked.values()] };
@@ -545,10 +579,10 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
       await sleepFn(pollMs);
     }
     if (clickedCount <= 0) {
-      return { status: "no_buttons", reason: "download_button_not_found", clickedCount: 0, labels, waitedMs: 0, events: [...tracked.values()] };
+      return { status: "no_buttons", reason: "download_button_not_found", clickedCount: 0, labels, scoped, excludedMarkers, waitedMs: 0, events: [...tracked.values()] };
     }
     if (!downloadDir) {
-      return { status: "triggered", reason: null, clickedCount, labels, waitedMs: 0, events: [...tracked.values()] };
+      return { status: "triggered", reason: null, clickedCount, labels, scoped, excludedMarkers, waitedMs: 0, events: [...tracked.values()] };
     }
     const start = Date.now();
     const deadline = start + timeoutMs;
@@ -558,7 +592,19 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
       try {
         entries = await readdir(downloadDir);
       } catch {}
-      const added = entries.filter((name) => !beforeFiles.has(name));
+      const added = [];
+      for (const name of entries) {
+        if (!beforeFiles || typeof beforeFiles.has !== "function" || !beforeFiles.has(name)) {
+          added.push(name);
+          continue;
+        }
+        if (beforeFiles._stats instanceof Map && beforeFiles._stats.has(name)) {
+          try {
+            const info = await stat(path.join(downloadDir, name));
+            if (isDownloadEntryChanged(name, info, beforeFiles)) added.push(name);
+          } catch {}
+        }
+      }
       const pending = added.filter((name) => name.endsWith(".crdownload") || name.endsWith(".tmp") || name.endsWith(".part"));
       const finalized = added.filter((name) => !name.endsWith(".crdownload") && !name.endsWith(".tmp") && !name.endsWith(".part"));
       if (added.length > 0) sawAnyNew = true;
@@ -574,6 +620,8 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
             reason: "download_canceled_by_browser",
             clickedCount,
             labels,
+        scoped,
+        excludedMarkers,
             waitedMs: Date.now() - start,
             events: evList,
           };
@@ -584,6 +632,8 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
             reason: "download_canceled_by_browser",
             clickedCount,
             labels,
+        scoped,
+        excludedMarkers,
             waitedMs: Date.now() - start,
             events: evList,
           };
@@ -591,11 +641,11 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
       }
 
       if (finalized.length >= clickedCount && pending.length === 0) {
-        return { status: "completed", reason: null, clickedCount, labels, waitedMs: Date.now() - start, events: evList };
+        return { status: "completed", reason: null, clickedCount, labels, scoped, excludedMarkers, waitedMs: Date.now() - start, events: evList };
       }
       if (sawAnyNew && finalized.length > 0 && pending.length === 0) {
         await sleepFn(pollMs);
-        return { status: "completed", reason: null, clickedCount, labels, waitedMs: Date.now() - start, events: [...tracked.values()] };
+        return { status: "completed", reason: null, clickedCount, labels, scoped, excludedMarkers, waitedMs: Date.now() - start, events: [...tracked.values()] };
       }
       await sleepFn(pollMs);
     }
@@ -606,6 +656,8 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
         reason: "download_canceled_by_browser",
         clickedCount,
         labels,
+        scoped,
+        excludedMarkers,
         waitedMs: Date.now() - start,
         events: finalEvents,
       };
@@ -758,6 +810,7 @@ export async function openTab(cdp, url, { timeoutMs = 60000, targetTimezone = DE
 export async function waitForEditor(cdp, sessionId, adapter, {
   timeoutMs = 60000,
   pollIntervalMs = 200,
+  loginSettleMs = 2000,
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   signal,
@@ -782,9 +835,12 @@ export async function waitForEditor(cdp, sessionId, adapter, {
   let lastBodyLength = 0;
   let lastHasPassword = false;
   let consecutiveChallenged = 0;
+  let consecutiveLoggedOut = 0;
 
   const challengePattern = adapter.turnChallengeTitlePattern || adapter.challengeTitlePattern || /please wait|just a moment|checking your browser|verify you are human|security check|unusual traffic|cloudflare|请稍候|正在确认您是真人|人机验证/i;
   const sorryUrlPattern = /\/sorry(?:\/|$|\?)/i;
+  const loginTitlePattern = adapter.loginTitlePattern || /\b(sign in|log in|login)\b|登录|登入/i;
+  const loginUrlPattern = /accounts\.google\.com|auth0\.com|\/(?:auth\/)?login(?:\/|$|\?)/i;
 
   while (now() - startTime < timeoutMs) {
     if (signal?.aborted) {
@@ -859,9 +915,26 @@ export async function waitForEditor(cdp, sessionId, adapter, {
         } else {
           consecutiveChallenged = 0;
         }
+
+        const isPollLoggedOut = !isPollChallenged && (loginTitlePattern.test(val.title || "") || loginUrlPattern.test(val.url || ""));
+        if (isPollLoggedOut && (now() - startTime) >= loginSettleMs) {
+          consecutiveLoggedOut += 1;
+          if (consecutiveLoggedOut >= 2) {
+            const err = new WfaError(
+              "LOGIN_REQUIRED",
+              `Login required for ${adapter.id} (title: "${lastTitle}", url: "${lastUrl}")`,
+              { details: { title: lastTitle, url: lastUrl, adapter: adapter.id, loggedOut: true } },
+            );
+            err.title = lastTitle;
+            err.url = lastUrl;
+            throw err;
+          }
+        } else if (!isPollLoggedOut) {
+          consecutiveLoggedOut = 0;
+        }
       }
     } catch (err) {
-      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "ACCOUNT_RESTRICTED") throw err;
+      if (err?.code === "CDP_CLOSED" || err?.code === "CANCELLED" || err?.code === "HUMAN_VERIFICATION_REQUIRED" || err?.code === "ACCOUNT_RESTRICTED" || err?.code === "LOGIN_REQUIRED") throw err;
     }
     await sleep(pollIntervalMs);
   }
@@ -2407,6 +2480,7 @@ export function classifyRunError(error) {
   }
 
   if (
+    code === "LOGIN_REQUIRED" ||
     code === "HUMAN_VERIFICATION_REQUIRED" ||
     code === "SEND_BUTTON_MISSING" ||
     code === "SEND_BUTTON_DISABLED" ||

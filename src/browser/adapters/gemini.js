@@ -743,3 +743,5 @@ export function buildDeleteConversationJs(targetUrl, opts = {}) {
   }
 })()`;
 }
+
+export const userMessageMarkerSelector = "user-query";

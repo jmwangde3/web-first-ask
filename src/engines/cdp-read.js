@@ -1,7 +1,7 @@
 import { getHomeDir } from "../paths.js";
 import { WfaError } from "../errors.js";
-import { readRiskHalt } from "../browser/risk-halt.js";
-import { readGeminiQuarantine } from "../broker/gemini-quarantine-store.js";
+import { readRiskHaltOrFailClosed } from "../browser/risk-halt.js";
+import { readGeminiQuarantineOrFailClosed } from "../broker/gemini-quarantine-store.js";
 import { recoverBrowser as defaultRecoverBrowser } from "../browser/recovery.js";
 import { connectCdp as defaultConnectCdp } from "../browser/cdp.js";
 import * as defaultDriver from "../browser/driver.js";
@@ -469,7 +469,7 @@ export async function readConversation({
       }
 
       if (!cdp && (conversationUrl || selectedTargetId)) {
-        const activeHalt = await readRiskHalt(effectiveHome).catch((err) => ({ active: true, reason: err?.code || "risk_halt_state_invalid", corrupted: true }));
+        const activeHalt = await readRiskHaltOrFailClosed(effectiveHome);
   if (activeHalt) {
     throw new WfaError(
       "RISK_CONTROL_HALTED",
@@ -478,7 +478,7 @@ export async function readConversation({
     );
   }
   if (resolvedProvider === "gemini") {
-    const activeQ = await readGeminiQuarantine(effectiveHome).catch((err) => ({ provider: "gemini", reason: err?.code || "gemini_quarantine_state_invalid", corrupted: true }));
+    const activeQ = await readGeminiQuarantineOrFailClosed(effectiveHome);
     if (activeQ) {
       throw new WfaError(
         "GEMINI_QUARANTINED",

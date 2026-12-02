@@ -96,3 +96,13 @@ export async function clearRiskHalt(home) {
   await rm(filePath, { force: true }).catch(() => {});
   return { cleared: true, path: filePath };
 }
+
+export async function readRiskHaltOrFailClosed(home) {
+  return readRiskHalt(home).catch((err) => ({
+    schema: 1,
+    active: true,
+    provider: "unknown",
+    reason: err?.code || "risk_halt_state_invalid",
+    corrupted: true,
+  }));
+}

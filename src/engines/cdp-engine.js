@@ -948,6 +948,7 @@ export async function runCdpTurn({
           downloadDiagnostics = await triggerDl(cdp, sessionId, adapter, {
             downloadDir,
             beforeFiles: downloadBeforeFiles || new Set(),
+            scope: "current_turn",
           }).catch(() => null);
         }
         const collectDl = typeof driver.collectDownloads === "function"

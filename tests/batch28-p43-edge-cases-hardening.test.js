@@ -812,7 +812,7 @@ test("P48-1: waitForDownloadPageReady polls past loading state until conversatio
   let poll = 0;
   const cdpHydrate = {
     send: async (method, params) => {
-      if (method === "Runtime.evaluate" && params?.expression === "document.readyState") {
+      if (method === "Runtime.evaluate" && (params?.expression === "document.readyState" || String(params?.expression || "").includes("controlCount"))) {
         poll += 1;
         return { result: { value: poll < 3 ? "loading" : "interactive" } };
       }

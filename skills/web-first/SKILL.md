@@ -9,7 +9,7 @@ When the user names `wfa` (or delegates to ChatGPT / Gemini / Claude via browser
 - `wfa read --url <conversation-url> --wait <seconds> --json` — read an existing conversation without sending.
 - `wfa cdp ask [--provider <chatgpt|gemini|claude> | --providers chatgpt,gemini] [--gemini-mode task|chat] [--code-task] [--file <path>] [--download-dir <dir>] [--cleanup | --no-cleanup] [--fallback-bundle] [--no-debug] --prompt "<prompt>"` — blocking ask (omitting `--provider` defaults to `chatgpt,gemini`; new Gemini sessions default to `task`).
 - `wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir>` — integrity-checked `FILE:` extraction.
-- `wfa cdp download (--url <url> | --task-id <id>) --download-dir <dir> [--match <substr>]` — download attachments from an existing conversation with CDP cancel/timeout diagnostics and SHA-256.
+- `wfa cdp download (--url <url> | --task-id <id>) [--download-dir <dir>] [--match <substr>] [--last-turn]` — download attachments from an existing conversation with CDP cancel/timeout diagnostics and SHA-256.
 - `wfa cdp cleanup (--task-id <id> | --all | --keep-unfinished [--keep-named])` — delete conversations created by `wfa` (reuses a single tab).
 - `wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>]` — append reproduction steps to `<wfa-home>/debug-issues.md`.
 
