@@ -4,7 +4,8 @@ This is the **wfa-side** list: defects in the native CDP engine (`wfa cdp`), the
 provider adapters. Upstream ask-bridge defects (U1–U19) live in [`known-issues.md`](known-issues.md).
 
 Branch state: **`main` (promoted from `neon`, P49–P58)** (2026-12-03), Node.js >= 22.15, zero runtime dependencies.
-Requirements baseline lives in [`requirements.md`](requirements.md); verified provider sandbox runtimes live in
+Requirements baseline lives in [`requirements.md`](requirements.md); feature implementation overview lives in
+[`implementation-overview.md`](implementation-overview.md); verified provider sandbox runtimes live in
 [`provider-capabilities.md`](provider-capabilities.md).
 
 ## Status summary on `neon` (2026-11-30)
@@ -58,7 +59,7 @@ Accepted future enhancements intentionally deferred out of P49–P58:
 | **Download default scope review** | `muse` | Deferred (kept full-page) | `wfa cdp download` keeps full-page default + `--last-turn` opt-in per user decision; revisit if real usage favors `--last-turn` by default |
 | **>15s Windows AV shutdown stress** | D17-Lite | Deferred | Stress-test >15s Windows AV safety-write shutdown behavior (15 s bounded drain + timeout log retained to avoid permanent lock wedge) |
 | **Live cold-cache download & D19 Windows focus re-check** | Live QA | Deferred (`UNVERIFIED`) | Run real cold-cache `--last-turn` download check on ChatGPT/Claude and Windows foreground-focus sampling (keep Gemini quarantined) |
-| **Structural cleanup & `package.json` sync** | Maintenance | Deferred | Extract `runCdpDownload` out of `cdp-cli.js`, unify `risk-halt` / `gemini-quarantine` JSON store plumbing, align `package.json` description with standalone native CDP |
+| **Structural cleanup** | Maintenance | Deferred | Extract `runCdpDownload` out of `cdp-cli.js` and unify `risk-halt` / `gemini-quarantine` JSON store plumbing |
 
 Everything below was reproduced on a real Chrome with logged-in ChatGPT and Gemini accounts unless marked
 otherwise. Items marked *(unverified)* were reported but not re-confirmed with a controlled experiment.
@@ -489,6 +490,6 @@ enforce a per-provider 5-minute sliding-window burst-density guard (`src/browser
 
 ## Related documents
 
-- [`known-issues.md`](known-issues.md) — upstream ask-bridge defects (U1–U19) with wfa-side workarounds.
-- [`UPSTREAM.md`](UPSTREAM.md) — reviewed ask-bridge commit and interface contract.
+- [`implementation-overview.md`](implementation-overview.md) — requirement-to-implementation mapping, added features, and command cheat sheet.
+- [`known-issues.md`](known-issues.md) — historical archive of legacy ask-bridge defects (U1–U19).
 - [`../CONTRIBUTING.md`](../CONTRIBUTING.md) — scope, test expectations, upstream change procedure.

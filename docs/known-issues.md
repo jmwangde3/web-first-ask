@@ -1,4 +1,6 @@
-# ask-bridge 上游问题清单
+# ask-bridge 上游问题清单（历史归档）
+
+> **归档说明（2026-12-03）**：自 `v1.0.0` / `v1.2.0` 起，`wfa` 默认路径已完全切换为独立原生 CDP 引擎（`wfa cdp` / `wfa broker`），不再依赖 `ask-bridge`。以下 U1–U19 仅作为旧版 `ask-bridge` fallback 路径的历史排查记录保留；当前原生 CDP 架构的功能实现与待做请见 [`implementation-overview.md`](implementation-overview.md) 与 [`backlog.md`](backlog.md)。
 
 > **范围**：只保留必须由 ask-bridge（Rust 二进制）修的问题。wfa 侧能提前拦截、标注或绕过的，已落实的规避方案见文末「wfa 侧已做」，不占本清单。
 > **环境**：Windows 11 24H2 zh-CN / Git Bash / ask-bridge 0.4.0（`7d4731f`）/ wfa 0.2.2→0.2.10 / Chrome stable / providers: ChatGPT + Gemini。

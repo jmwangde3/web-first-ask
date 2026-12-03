@@ -2,7 +2,7 @@
 
 **Codex-first CLI + Skill for delegating thinking and complete code implementation to ChatGPT and Gemini Web, serially by default.**
 
-Current version: **1.2.0** — standalone native CDP engine (`wfa cdp` / `wfa broker`) is the primary browser path; legacy `ask-bridge` remains fallback-only. See [CHANGELOG.md](CHANGELOG.md).
+Current version: **1.2.0** — standalone native CDP engine (`wfa cdp` / `wfa broker`) is the primary browser path; legacy `ask-bridge` remains fallback-only. See [docs/implementation-overview.md](docs/implementation-overview.md) and [CHANGELOG.md](CHANGELOG.md).
 
 `web-first-ask` (`wfa`) is a local Node.js CLI with two browser paths: a **native CDP engine** (`wfa cdp` / `wfa broker`, the default since 1.0.0) that drives Chrome directly, and a **legacy ask-bridge backend** (`wfa ask` / `code` / `compare`) that calls the independently maintained [`ask-bridge`](https://github.com/doggy8088/ask-bridge) executable. The legacy path explicitly selects ask-bridge's `browser` backend because its Batch command does not support SIWC. WFA does not expose an MCP server to Codex.
 
@@ -393,7 +393,7 @@ accumulated product tabs or trigger Google `/sorry` risk control (see D10 in `do
 
 ## Known issues
 
-`docs/known-issues.md` is the upstream-facing list (U1–U19) of defects measured against ask-bridge 0.4.0, with reproduction, expectation and impact per item: attachment verification failing on ordinary filenames, prompts above roughly 44 KiB being truncated without a signal, ChatGPT long answers landing in Canvas instead of `response.md`, `--new-session` still reusing an open tab, Gemini escaping Markdown diffs, unstable concurrent tabs, missing log rotation, the absence of a `submissionState`, and a serial batch closing the previous job's tab. U7 (`exit_type=Crashed`) is fixed in 0.4.0 and kept only as a record. Each item is tagged with WFA's current workaround, never an upstream fix. Read it before sending large context or relying on provider-side isolation.
+`docs/known-issues.md` is a historical archive (U1–U19) of legacy defects measured against ask-bridge 0.4.0 (superseded by the native CDP engine for daily use), with reproduction, expectation and impact per item: attachment verification failing on ordinary filenames, prompts above roughly 44 KiB being truncated without a signal, ChatGPT long answers landing in Canvas instead of `response.md`, `--new-session` still reusing an open tab, Gemini escaping Markdown diffs, unstable concurrent tabs, missing log rotation, the absence of a `submissionState`, and a serial batch closing the previous job's tab. U7 (`exit_type=Crashed`) is fixed in 0.4.0 and kept only as a record. Each item is tagged with WFA's current workaround, never an upstream fix. Read it before sending large context or relying on provider-side isolation.
 
 **Cloudflare profile challenge (measured 2026-11-23).** With the shared ask-bridge profile, `chatgpt.com` served a
 `请稍候…` interstitial with an empty body to *both* backends, while a brand-new Chrome profile loaded the same URL
@@ -445,7 +445,7 @@ The directory contains prompts, task metadata, provider results, batch input and
 
 ## Upstream dependency
 
-The integration is based on ask-bridge's `batch` JSONL interface and per-job `metadata.json` / `response.md` artifacts. The current reviewed upstream source is recorded in [`docs/UPSTREAM.md`](docs/UPSTREAM.md). This project intentionally does not copy or fork ask-bridge source.
+The legacy fallback integration uses ask-bridge's `batch` JSONL interface and per-job `metadata.json` / `response.md` artifacts; the primary browser path is the standalone native CDP engine (`wfa cdp` / `wfa broker`). This project intentionally does not copy or fork ask-bridge source.
 
 Run `wfa upstream update` to invoke the upstream's official updater. Then run `wfa doctor` and smoke tests. Do not update ask-bridge during an active task.
 
