@@ -1,3 +1,8 @@
+---
+name: web-first
+description: Delegate questions, research, and code tasks to ChatGPT, Gemini, or Claude Web via the local wfa CLI (`wfa cdp` / `wfa broker`). Use whenever the user names `wfa` or asks to consult web AI providers.
+---
+
 # Web-First Ask (WFA)
 
 When the user names `wfa` (or delegates to ChatGPT / Gemini / Claude via browser), invoke `wfa` directly without over-thinking: the local agent must not answer the delegated question itself or replace the provider's conclusion.

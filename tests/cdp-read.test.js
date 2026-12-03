@@ -251,6 +251,7 @@ test("driver keeps every pre-existing public export and adds the read helpers", 
 
 test("web-first Skill stays within 120 lines and preserves the required state contract", async () => {
   const content = await readFile(new URL("../skills/web-first/SKILL.md", import.meta.url), "utf8");
+  assert.match(content, /^---\r?\nname:\s*web-first\r?\ndescription:\s*.+\r?\n---\r?\n/);
   assert.ok(content.split(/\r?\n/).length <= 120);
   for (const phrase of [
     "wfa send", "wfa read --task-id", "wfa cdp ask",
