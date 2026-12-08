@@ -59,6 +59,7 @@ const VALUE_FLAGS = new Set([
   "workspace",
   "file",
   "url",
+  "url-file",
   "task-id",
   "wait",
   "out",
@@ -143,6 +144,7 @@ Commands:
                  [--provider <chatgpt|gemini|claude>] [--match <substring>] [--last-turn] [--timeout <s>]
                  [--mode background|visible|headless] [--json]
   wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible|headless] [--json]
+  wfa cdp cleanup --url-file <file> --provider <chatgpt|gemini|claude> [--dry-run] [--json]
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
   wfa cdp reset-risk-halt [--json]
   wfa cdp reset-gemini-quarantine [--json]
@@ -185,6 +187,7 @@ Options:
   --keep-open                Keep the managed Chrome window open after wfa cdp login succeeds (no resident broker required)
   --recover-off-origin       Opt-in for wfa cdp login to navigate back after 45s off-origin (disabled by default)
   --no-debug                 Disable automatic debug issue logging (debug mode is ON by default; or set WFA_DEBUG=0)
+  --url-file <file>          Explicit cleanup targets, one HTTPS conversation URL per line (one tab with batch pacing)
   --limit <N>                Maximum conversations to delete in one bulk cleanup run
   --include-unknown          Allow cleanup of legacy records with unknown createdByWfa (still refuses createdByWfa=false)
   --dry-run                  Preview bulk cleanup candidates without opening Chrome or deleting
@@ -1688,6 +1691,47 @@ export function classifyCleanupCandidate(record, {
   return { eligible: true, reason: "explicit" };
 }
 
+const CLEANUP_CONVERSATION_PATHS = {
+  chatgpt: /^\/(?:g\/[a-zA-Z0-9_-]+\/)?c\/[a-zA-Z0-9_-]+\/?$/,
+  gemini: /^\/(?:u\/\d+\/)?app\/[a-zA-Z0-9_-]+\/?$/,
+  claude: /^\/chat\/[a-zA-Z0-9_-]+\/?$/,
+};
+
+async function readExplicitCleanupCandidates(file, provider, home, deps) {
+  const conversationPath = Object.hasOwn(CLEANUP_CONVERSATION_PATHS, provider)
+    ? CLEANUP_CONVERSATION_PATHS[provider] : null;
+  if (!conversationPath) {
+    throw new WfaError("INVALID_ARGUMENT", "--url-file requires --provider chatgpt, gemini, or claude.");
+  }
+
+  const lines = (await readFile(file, "utf8")).split(/\r?\n/);
+  const targets = new Map();
+  for (const [index, line] of lines.entries()) {
+    const value = line.trim();
+    if (!value) continue;
+    const url = URL.canParse(value) ? new URL(value) : null;
+    if (!url || url.protocol !== "https:" || url.username || url.password || url.port
+        || inferProviderFromConversationUrl(url.href) !== provider || !conversationPath.test(url.pathname)) {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid ${provider} conversation URL on line ${index + 1} of --url-file.`);
+    }
+    const key = normalizeUrlKey(url.href);
+    if (!targets.has(key)) targets.set(key, url.href);
+  }
+  if (targets.size === 0) throw new WfaError("INVALID_ARGUMENT", "--url-file contains no conversation URLs.");
+
+  const known = new Map((await collectCleanupCandidates(home, deps))
+    .map((record) => [normalizeUrlKey(record.conversationUrl), record]));
+  const readLedger = deps.cleanupLedger?.readDeletedLedger || readDeletedLedger;
+  const deleted = await readLedger(home);
+  return Array.from(targets, ([key, conversationUrl]) => ({
+    ...known.get(key),
+    provider,
+    conversationUrl,
+    source: "url-file",
+    alreadyDeleted: Boolean(known.get(key)?.alreadyDeleted || deleted[key]),
+  }));
+}
+
 async function handleCleanup(argv, deps = {}) {
   const stdout = deps.stdout || process.stdout;
   const home = deps.home || getHomeDir();
@@ -1714,8 +1758,15 @@ async function handleCleanup(argv, deps = {}) {
   const bulkAll = Boolean(options.all);
   const bulkKeepUnfinished = Boolean(options["keep-unfinished"]);
   const includeUnknown = Boolean(options["include-unknown"]);
-  if (bulkAll || bulkKeepUnfinished) {
-    const records = await collectCleanupCandidates(home, deps);
+  const explicitBatch = options["url-file"] !== undefined;
+  if (explicitBatch && (bulkAll || bulkKeepUnfinished || options.url !== undefined || options["task-id"] !== undefined)) {
+    throw new WfaError("INVALID_ARGUMENT", "--url-file cannot be combined with --url, --task-id, --all, or --keep-unfinished.");
+  }
+  if (bulkAll || bulkKeepUnfinished || explicitBatch) {
+    const bulkMode = explicitBatch ? "url-file" : bulkAll ? "all" : "keep-unfinished";
+    const records = explicitBatch
+      ? await readExplicitCleanupCandidates(options["url-file"], String(options.provider || "").trim().toLowerCase(), home, deps)
+      : await collectCleanupCandidates(home, deps);
     const keepNamed = Boolean(options["keep-named"]);
     const force = Boolean(options.force);
     const dryRun = Boolean(options["dry-run"]);
@@ -1755,7 +1806,7 @@ async function handleCleanup(argv, deps = {}) {
         keepUnfinished: bulkKeepUnfinished,
         keepNamed,
         force,
-        includeUnknown,
+        includeUnknown: includeUnknown || explicitBatch,
       });
       if (decision.eligible) selected.push(rec);
       else skipped.push({ turnId: rec?.turnId || rec?.id || null, url: rec?.conversationUrl || null, source: rec?.source || null, reason: decision.reason });
@@ -1770,7 +1821,7 @@ async function handleCleanup(argv, deps = {}) {
 
     if (dryRun) {
       const preview = {
-        mode: bulkAll ? "all" : "keep-unfinished",
+        mode: bulkMode,
         dryRun: true,
         totalCandidates: records.length,
         eligibleCount: batchSlice.length,
@@ -1917,7 +1968,7 @@ async function handleCleanup(argv, deps = {}) {
     const failedCount = cleaned.filter((c) => c.status === "failed").length;
     const attemptedCount = cleaned.filter((c) => c.status === "attempted").length;
     const summary = {
-      mode: bulkAll ? "all" : "keep-unfinished",
+      mode: bulkMode,
       ...(bulkAbortedByRisk ? { riskControlDetected: true, stopImmediately: true, abortedReason: "risk_control_detected", riskControl: bulkAbortedByRisk } : {}),
       totalCandidates: records.length,
       cleanedCount: deletedCount,
@@ -1936,7 +1987,7 @@ async function handleCleanup(argv, deps = {}) {
   const hasTaskId = typeof options["task-id"] === "string" && options["task-id"].trim().length > 0;
   const hasUrl = typeof options.url === "string" && options.url.trim().length > 0;
   if (hasTaskId === hasUrl) {
-    throw new WfaError("INVALID_ARGUMENT", "Specify --task-id <id>, --url <url>, --all, or --keep-unfinished.");
+    throw new WfaError("INVALID_ARGUMENT", "Specify --task-id <id>, --url <url>, --url-file <file>, --all, or --keep-unfinished.");
   }
 
   let provider = options.provider ? String(options.provider).trim().toLowerCase() : null;

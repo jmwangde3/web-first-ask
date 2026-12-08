@@ -236,3 +236,110 @@ test("3.6: debug-issues.md rotates to debug-issues.md.1 when exceeding maxBytes"
   assert.ok(currentContent.includes("E2"));
   assert.ok(!currentContent.includes("E1"));
 });
+
+test("explicit cleanup uses one tab and existing pacing, including for URLs absent from local records", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-cleanup-urls-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const file = path.join(home, "urls.txt");
+  const url = (id) => "https://gemini.google.com/app/" + id;
+  await writeFile(file, "\ufeff" + [
+    url("one"),
+    "https://gemini.google.com/u/0/app/one/?x=1",
+    "",
+    url("preexisting"),
+    url("deleted"),
+    url("active"),
+    url("two"),
+    url("three"),
+  ].join("\r\n"), "utf8");
+  const args = ["cleanup", "--url-file", file, "--provider", "gemini", "--batch-size", "2", "--json"];
+  const events = [];
+  const ledger = { [url("deleted")]: {} };
+  const deps = {
+    home,
+    stdout: createMockStream(),
+    stderr: createMockStream(),
+    resultStore: { readResults: async () => [
+      { conversationUrl: url("preexisting"), createdByWfa: false },
+      { conversationUrl: url("active"), createdByWfa: true, state: "running" },
+      { conversationUrl: url("unrequested"), createdByWfa: true, state: "completed" },
+    ] },
+    cleanupLedger: {
+      readDeletedLedger: async () => ledger,
+      recordDeletedUrl: async (_, target) => { ledger[target] = {}; },
+    },
+    recoverBrowser: async () => { events.push("recover"); return { chrome: { port: 9222 } }; },
+    pace: async (kind) => { events.push(kind); },
+    waitForNavigationReady: async (_, session, target) => {
+      assert.equal(session, "session");
+      events.push("ready " + target);
+      return { ready: true };
+    },
+    connectCdp: async () => ({
+      async send(method, params, session) {
+        if (method === "Page.navigate") {
+          assert.equal(session, "session");
+          events.push("navigate " + params.url);
+        }
+        if (method === "Target.getTargets") return { targetInfos: [] };
+        return {};
+      },
+    }),
+    driver: {
+      async openTab(_, target) {
+        events.push("open " + target);
+        return { targetId: "tab", sessionId: "session" };
+      },
+      async executeDeleteConversation(_, session, __, target) {
+        assert.equal(session, "session");
+        events.push("delete " + target);
+        return { result: { value: { success: true, verified: "route_changed" } } };
+      },
+      async closeTab(_, target) { events.push("close " + target); },
+    },
+  };
+
+  const preview = await runCdpCommand([...args, "--dry-run"], deps);
+  assert.equal(preview.result.mode, "url-file");
+  assert.deepEqual(preview.result.eligible.map((item) => item.url), ["one", "two", "three"].map(url));
+  assert.deepEqual(preview.result.skipped.map((item) => item.reason), [
+    "preexisting_conversation", "already_deleted", "active_turn",
+  ]);
+  assert.deepEqual(events, []);
+
+  const result = await runCdpCommand(args, deps);
+  assert.equal(result.code, 0);
+  assert.equal(result.result.deletedCount, 3);
+  assert.deepEqual(events, [
+    "recover", "open " + url("one"), "delete " + url("one"),
+    "batch", "navigate " + url("two"), "ready " + url("two"), "delete " + url("two"),
+    "batch_pause", "navigate " + url("three"), "ready " + url("three"), "delete " + url("three"),
+    "close tab",
+  ]);
+  const repeat = await runCdpCommand([...args, "--dry-run"], deps);
+  assert.equal(repeat.result.eligibleCount, 0);
+});
+
+test("explicit cleanup rejects invalid or conflicting input before touching the browser", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wfa-cleanup-invalid-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const file = path.join(home, "urls.txt");
+  const args = ["cleanup", "--url-file", file, "--provider", "gemini"];
+  const stderr = createMockStream();
+  const deps = { home, stderr, stdout: createMockStream(), recoverBrowser: t.mock.fn() };
+  for (const invalid of [
+    "https://chatgpt.com/c/xyz",
+    "http://gemini.google.com/app/xyz",
+    "https://gemini.google.com/app",
+    "https://gemini.google.com.evil.test/app/xyz",
+    "https://user@gemini.google.com/app/xyz",
+  ]) {
+    await writeFile(file, "https://gemini.google.com/app/valid\n" + invalid, "utf8");
+    assert.notEqual((await runCdpCommand(args, deps)).code, 0);
+  }
+  await writeFile(file, "https://gemini.google.com/app/valid", "utf8");
+  assert.notEqual((await runCdpCommand([...args, "--all"], deps)).code, 0);
+  assert.equal(deps.recoverBrowser.mock.callCount(), 0);
+  assert.match(stderr.output, /line 2/);
+  assert.match(stderr.output, /cannot be combined/);
+});
