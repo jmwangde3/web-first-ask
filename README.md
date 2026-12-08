@@ -138,7 +138,14 @@ wfa cdp cleanup --task-id <taskId>
 wfa cdp cleanup --all --dry-run
 ```
 
-Strictly deletes only conversations recorded with `createdByWfa === true` (never touches user-created chats), reuses a single tab with batch pacing, and tracks deleted URLs in `cleanup-deleted.json`.
+Record-based cleanup requires `createdByWfa === true` by default. To clean up a reviewed list of specific conversations, put one HTTPS conversation URL per line in a UTF-8 text file. Use one provider per file. Blank lines and duplicate URLs are ignored.
+
+```bash
+wfa cdp cleanup --url-file reviewed-urls.txt --provider gemini --dry-run --json
+wfa cdp cleanup --url-file reviewed-urls.txt --provider gemini --json
+```
+
+Review the preview first. Explicit URL lists can include conversations missing from local WFA records, so list only conversations you intend to delete. Cleanup skips URLs already marked deleted and conversations recorded as preexisting. The batch reuses one working tab, with randomized 4–6 second gaps and a randomized 60–180 second pause after every 15 items by default. Verified results are recorded in `cleanup-deleted.json`.
 
 ### 6. Safety Recovery & Debug Logging
 

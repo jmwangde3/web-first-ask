@@ -16,6 +16,7 @@ When the user names `wfa` (or delegates to ChatGPT / Gemini / Claude via browser
 - `wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir>` — integrity-checked `FILE:` extraction.
 - `wfa cdp download (--url <url> | --task-id <id>) [--download-dir <dir>] [--match <substr>] [--last-turn]` — download attachments from an existing conversation with CDP cancel/timeout diagnostics and SHA-256.
 - `wfa cdp cleanup (--task-id <id> | --all | --keep-unfinished [--keep-named])` — delete conversations created by `wfa` (reuses a single tab).
+- `wfa cdp cleanup --url-file <file> --provider <chatgpt|gemini|claude> [--dry-run] [--json]` — one reviewed HTTPS conversation URL per line in a UTF-8 file. Preview with `--dry-run` first. Explicit URLs may be absent from local records. Use one batch call to reuse a single working tab and retain WFA’s random 4–6 second pacing and default 60–180 second pause every 15 items.
 - `wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>]` — append reproduction steps to `<wfa-home>/debug-issues.md`.
 
 ## States
