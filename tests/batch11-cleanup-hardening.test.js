@@ -282,6 +282,10 @@ test("explicit cleanup uses one tab and existing pacing, including for URLs abse
           events.push("navigate " + params.url);
         }
         if (method === "Target.getTargets") return { targetInfos: [] };
+        if (method === "Target.closeTarget") {
+          assert.equal(session, undefined);
+          events.push("close " + params.targetId);
+        }
         return {};
       },
     }),
@@ -295,7 +299,6 @@ test("explicit cleanup uses one tab and existing pacing, including for URLs abse
         events.push("delete " + target);
         return { result: { value: { success: true, verified: "route_changed" } } };
       },
-      async closeTab(_, target) { events.push("close " + target); },
     },
   };
 

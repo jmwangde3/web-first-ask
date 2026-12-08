@@ -1407,6 +1407,11 @@ function normalizeUrlKey(rawUrl) {
   return normalizeCleanupUrlKey(rawUrl);
 }
 
+async function closeCleanupTab(cdp, targetId, driver) {
+  if (typeof driver.closeTab === "function") await driver.closeTab(cdp, targetId);
+  else await cdp.send("Target.closeTarget", { targetId });
+}
+
 async function closeLeftoverTabsForUrl(cdp, targetUrl, { excludeTargetId = null, driver = defaultDriver } = {}) {
   const key = normalizeCleanupUrlKey(targetUrl);
   if (!key || !cdp || typeof cdp.send !== "function") return 0;
@@ -1418,8 +1423,7 @@ async function closeLeftoverTabsForUrl(cdp, targetUrl, { excludeTargetId = null,
       if (info?.type !== "page" || !info.targetId || info.targetId === excludeTargetId) continue;
       if (normalizeCleanupUrlKey(info.url) === key) {
         try {
-          if (typeof driver.closeTab === "function") await driver.closeTab(cdp, info.targetId);
-          else await cdp.send("Target.closeTarget", { targetId: info.targetId });
+          await closeCleanupTab(cdp, info.targetId, driver);
           closed += 1;
         } catch {}
       }
@@ -1955,8 +1959,8 @@ async function handleCleanup(argv, deps = {}) {
           }
         }
       } finally {
-        if (cdp && tab?.targetId && typeof driver.closeTab === "function") {
-          try { await driver.closeTab(cdp, tab.targetId); } catch {}
+        if (cdp && tab?.targetId) {
+          try { await closeCleanupTab(cdp, tab.targetId, driver); } catch {}
         }
         if (cdp && typeof cdp.close === "function") {
           try { cdp.close(); } catch {}
