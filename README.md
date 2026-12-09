@@ -7,7 +7,7 @@ Current version: **1.2.0** — standalone native CDP engine (`wfa cdp` / `wfa br
 ## Overview
 
 - **Zero external orchestration dependency**: drives a single managed local Chrome/Chromium profile directly over the Chrome DevTools Protocol (`src/browser/*`) through a resident loopback broker (`src/broker/*`).
-- **Multi-provider delegation**: supports **ChatGPT Web**, **Gemini Web** (new sessions default to `task` mode), and **Claude Web**. Omitting `--provider` on `wfa cdp ask` defaults to `chatgpt,gemini` in parallel.
+- **Multi-provider delegation**: supports **ChatGPT Web**, **Gemini Web** (new sessions default to `task` mode), and **Claude Web**. Use `--provider` for one provider or `--providers gemini,chatgpt` to run both in parallel.
 - **Heavy CLI, slim Skill**: `skills/web-first/SKILL.md` stays concise (<40 lines, with YAML frontmatter for Codex / skills-manager) so local agents invoke `wfa` directly without burning context tokens.
 - **Default-ON debug logging**: failed commands are automatically logged to `<wfa-home>/debug-issues.md` (512 KB rotation; opt out via `--no-debug` or `WFA_DEBUG=0`), and agents can append repro steps via `wfa cdp log-issue --repro "<steps>"`.
 

@@ -131,7 +131,7 @@ function printCdpHelp(stdout = process.stdout) {
   stdout.write(`web-first-ask (wfa) — CDP Browser Kernel Engine
 
 Commands:
-  wfa cdp ask    [--provider <chatgpt|gemini|claude> | --providers chatgpt,gemini] (--prompt <text> | --prompt-file <path> | stdin)
+  wfa cdp ask    (--provider <chatgpt|gemini|claude> | --providers <list>) (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode background|visible|headless] [--gemini-mode task|chat] [--conversation-id <id>] [--request-id <id>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
                  [--code-task] [--file <path|glob|dir>] [--download-dir <dir>] [--cleanup | --no-cleanup] [--temp-chat] [--fallback-bundle]
@@ -158,7 +158,7 @@ Options:
   --prompt <text>            Prompt string
   --prompt-file <path>       Path to prompt file
   --code-task                Auto-attach repo git bundle (or zip fallback) and append git apply --check + npm test directive
-  --providers <list>         Comma-separated providers to run concurrently (default: chatgpt,gemini when --provider omitted)
+  --providers <list>         Comma-separated providers to run concurrently (e.g. gemini,chatgpt)
   --artifact-dir <dir>       Output directory for multi-provider artifacts
   --download-dir <dir>       Directory to capture provider-generated downloads with SHA-256 verification
   --match <substring>        Filter download buttons/cards by filename or label substring (for wfa cdp download)
