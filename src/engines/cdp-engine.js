@@ -194,14 +194,14 @@ export async function runCdpTurn({
   const startTime = Date.now();
 
   if (!provider || typeof provider !== "string") {
-    throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt or gemini.");
+    throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt, gemini, or claude.");
   }
 
   const normalizedProvider = provider.toLowerCase();
   const adapters = deps.adapters || DEFAULT_ADAPTERS;
   const adapter = adapters[normalizedProvider];
   if (!adapter) {
-    throw new WfaError("INVALID_ARGUMENT", `Unsupported provider "${provider}". Must be chatgpt or gemini.`);
+    throw new WfaError("INVALID_ARGUMENT", `Unsupported provider "${provider}". Must be chatgpt, gemini, or claude.`);
   }
 
   if (typeof prompt !== "string" || !prompt.trim()) {

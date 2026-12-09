@@ -69,7 +69,7 @@ Commands:
   wfa broker clear-orphan <turnId> [--json]
   wfa broker stop [--json]
   wfa broker wait <id> [--timeout <s>] [--json]
-  wfa broker ask --provider <chatgpt|gemini> (--prompt <text> | --prompt-file <path> | stdin)
+  wfa broker ask --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
                  [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
 
 Options:
@@ -78,7 +78,7 @@ Options:
   --json                  Output machine-readable JSON
   --state <state>         Filter turns by state
   --timeout <s>           Timeout in seconds (default: 600 for wait/ask)
-  --provider <provider>   Provider: chatgpt or gemini
+  --provider <provider>   Provider: chatgpt, gemini, or claude
   --prompt <text>         Prompt text to submit
   --prompt-file <path>    Path to prompt file
   --request-id <id>       Optional idempotency key (auto-generated UUID if omitted)
@@ -558,7 +558,7 @@ async function handleBrokerAsk(argv, deps) {
 
   const provider = options.provider ? String(options.provider).toLowerCase() : "";
   if (!provider || !["chatgpt", "gemini", "claude"].includes(provider)) {
-    stderr.write("wfa: INVALID_ARGUMENT: Provider must be chatgpt or gemini\n");
+    stderr.write("wfa: INVALID_ARGUMENT: Provider must be chatgpt, gemini, or claude\n");
     return { code: 2 };
   }
 

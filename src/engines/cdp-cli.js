@@ -137,7 +137,7 @@ Commands:
                  [--code-task] [--file <path|glob|dir>] [--download-dir <dir>] [--cleanup | --no-cleanup] [--temp-chat] [--fallback-bundle]
                  [--expected-model <name>] [--strict-model] [--max-prompt-bytes <N>] [--no-stage] [--no-wait] [--workspace <dir>]
   wfa cdp read   (--url <conversation-url> | --task-id <id>)
-                 [--provider <chatgpt|gemini>] [--mode background|visible|headless]
+                 [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir> [--overwrite] [--json]
   wfa cdp download (--url <conversation-url> | --task-id <id>) [--download-dir <dir>]
@@ -154,7 +154,7 @@ Commands:
                  [--keep-open] [--timeout <seconds>] [--json]
 
 Options:
-  --provider <name>          chatgpt or gemini
+  --provider <name>          chatgpt, gemini, or claude
   --prompt <text>            Prompt string
   --prompt-file <path>       Path to prompt file
   --code-task                Auto-attach repo git bundle (or zip fallback) and append git apply --check + npm test directive
@@ -413,7 +413,7 @@ async function handleLogin(argv, deps) {
     }
   }
   if (!["chatgpt", "gemini", "claude"].includes(provider)) {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
 
   let mode = "visible";
@@ -689,7 +689,7 @@ async function handleRead(argv, deps) {
 
   const provider = options.provider === undefined ? undefined : String(options.provider).toLowerCase();
   if (provider !== undefined && !["chatgpt", "gemini", "claude"].includes(provider)) {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
 
   const mode = options.mode === undefined ? "background" : String(options.mode).toLowerCase();
@@ -887,11 +887,11 @@ async function handleAsk(argv, deps) {
   }
 
   if (!options.provider) {
-    throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt or gemini.");
+    throw new WfaError("INVALID_ARGUMENT", "Option --provider is required. Must be chatgpt, gemini, or claude (or use --providers).");
   }
   const provider = String(options.provider).toLowerCase();
   if (!["chatgpt", "gemini", "claude"].includes(provider)) {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt or gemini.`);
+    throw new WfaError("INVALID_ARGUMENT", `Invalid provider "${options.provider}". Must be chatgpt, gemini, or claude.`);
   }
 
   let prompt = "";

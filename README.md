@@ -77,8 +77,8 @@ Subsequent commands automatically `ADOPT` the running managed Chrome instance wh
 ### 1. Blocking Ask (`wfa cdp ask`)
 
 ```bash
-# Default multi-provider ask (ChatGPT + Gemini)
-wfa cdp ask --prompt "Compare approaches A and B"
+# Concurrent multi-provider ask (ChatGPT + Gemini)
+wfa cdp ask --providers chatgpt,gemini --prompt "Compare approaches A and B"
 
 # Single provider with explicit code-task repository bundle
 wfa cdp ask --provider chatgpt --code-task --prompt "Fix bug X and return a git diff"
