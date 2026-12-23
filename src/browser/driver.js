@@ -164,36 +164,40 @@ export async function evaluateInWorld(cdp, sessionId, expression, {
   awaitPromise = false,
   returnByValue = true,
   isolated = true,
+  timeoutMs,
+  now = Date.now,
+  deadline = timeoutMs == null ? null : now() + timeoutMs,
 } = {}) {
+  function remainingOptions() {
+    if (deadline == null) return undefined;
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new WfaError("CDP_TIMEOUT", "Evaluation deadline exceeded");
+    return { timeoutMs: remaining };
+  }
+  let contextId = null;
   if (isolated) {
     try {
-      const tree = await cdp.send("Page.getFrameTree", {}, sessionId);
+      const tree = await cdp.send("Page.getFrameTree", {}, sessionId, remainingOptions());
       const frameId = tree?.frameTree?.frame?.id;
       if (frameId) {
-        const world = await cdp.send("Page.createIsolatedWorld", {
+        const worldParams = {
           frameId,
           worldName: "",
           grantUniveralAccess: true,
-        }, sessionId);
-        const contextId = world?.executionContextId;
-        if (contextId != null) {
-          return await cdp.send("Runtime.evaluate", {
-            expression,
-            contextId,
-            awaitPromise,
-            returnByValue,
-          }, sessionId);
+        };
+        const world = await cdp.send("Page.createIsolatedWorld", worldParams, sessionId, remainingOptions());
+        if (world?.executionContextId != null) {
+          contextId = world.executionContextId;
         }
       }
     } catch {
       // Fallback cleanly to default Runtime.evaluate when isolated world is unavailable.
     }
   }
-  return await cdp.send("Runtime.evaluate", {
-    expression,
-    awaitPromise,
-    returnByValue,
-  }, sessionId);
+  const evalParams = contextId != null
+    ? { expression, contextId, awaitPromise, returnByValue }
+    : { expression, awaitPromise, returnByValue };
+  return cdp.send("Runtime.evaluate", evalParams, sessionId, remainingOptions());
 }
 
 export async function attachTab(cdp, targetId, {
@@ -413,10 +417,9 @@ export async function waitForDownloadPageReady(cdp, sessionId, adapter, {
 
   while (true) {
     try {
-      const rsRes = await cdp.send("Runtime.evaluate", {
-        expression: probeExpr,
+      const rsRes = await evaluateInWorld(cdp, sessionId, probeExpr, {
         returnByValue: true,
-      }, sessionId);
+      });
       const pv = rsRes?.result?.value;
       if (typeof pv === "string") {
         lastReadyState = pv;
@@ -576,10 +579,9 @@ export async function triggerAndWaitForDownloads(cdp, sessionId, adapter, {
     const buttonDeadline = Date.now() + Math.max(0, Number(buttonWaitMs) || 0);
     while (true) {
       try {
-        const res = await cdp.send("Runtime.evaluate", {
-          expression,
+        const res = await evaluateInWorld(cdp, sessionId, expression, {
           returnByValue: true,
-        }, sessionId);
+        });
         const val = res?.result?.value;
         if (val && typeof val === "object") {
           clickedCount = Number(val.clickedCount) || 0;
@@ -708,10 +710,9 @@ export async function enableTempChat(cdp, sessionId, adapter, {
   }
   if (typeof adapter?.buildLocateTempChatButtonJs === "function") {
     try {
-      const locRes = await cdp.send("Runtime.evaluate", {
-        expression: adapter.buildLocateTempChatButtonJs(),
+      const locRes = await evaluateInWorld(cdp, sessionId, adapter.buildLocateTempChatButtonJs(), {
         returnByValue: true,
-      }, sessionId);
+      });
       const loc = locRes?.result?.value;
       if (loc?.found && loc?.active) {
         return { applied: true, clickPath: "already_active" };
@@ -725,10 +726,9 @@ export async function enableTempChat(cdp, sessionId, adapter, {
   }
   if (typeof adapter?.buildEnableTempChatJs === "function") {
     try {
-      const res = await cdp.send("Runtime.evaluate", {
-        expression: adapter.buildEnableTempChatJs(),
+      const res = await evaluateInWorld(cdp, sessionId, adapter.buildEnableTempChatJs(), {
         returnByValue: true,
-      }, sessionId);
+      });
       const val = res?.result?.value;
       if (val?.applied) {
         return { applied: true, clickPath: val.alreadyActive ? "already_active" : "fallback_dom_click" };
@@ -763,10 +763,9 @@ export async function ensureProviderMode(cdp, sessionId, adapter, targetMode, {
     }
     if (locateExpression && !trustedAttempted) {
       try {
-        const locRes = await cdp.send("Runtime.evaluate", {
-          expression: locateExpression,
+        const locRes = await evaluateInWorld(cdp, sessionId, locateExpression, {
           returnByValue: true,
-        }, sessionId);
+        });
         const loc = locRes?.result?.value || null;
         if (loc?.found && loc?.active) {
           return { ok: true, active: true, switched: false, mode: loc.mode, placeholder: loc.placeholder || "", reason: "mode_active", clickPath: "already_active" };
@@ -775,10 +774,9 @@ export async function ensureProviderMode(cdp, sessionId, adapter, targetMode, {
           trustedAttempted = true;
           await humanClickAt(cdp, sessionId, loc.x, loc.y, { sleep, curved: true });
           await sleep(Math.min(180, Math.max(0, deadline - now())));
-          const verifyRes = await cdp.send("Runtime.evaluate", {
-            expression: locateExpression,
+          const verifyRes = await evaluateInWorld(cdp, sessionId, locateExpression, {
             returnByValue: true,
-          }, sessionId);
+          });
           const verified = verifyRes?.result?.value || null;
           if (verified?.found && verified?.active) {
             return { ok: true, active: true, switched: true, mode: verified.mode, placeholder: verified.placeholder || "", reason: "mode_active", clickPath: "trusted" };
@@ -786,10 +784,9 @@ export async function ensureProviderMode(cdp, sessionId, adapter, targetMode, {
         }
       } catch {}
     }
-    const res = await cdp.send("Runtime.evaluate", {
-      expression,
+    const res = await evaluateInWorld(cdp, sessionId, expression, {
       returnByValue: true,
-    }, sessionId);
+    });
     const val = res?.result?.value || null;
     last = val;
     if (val?.ok && val?.active) {
@@ -870,10 +867,9 @@ export async function waitForEditor(cdp, sessionId, adapter, {
       throw err;
     }
     try {
-      const res = await cdp.send("Runtime.evaluate", {
-        expression,
+      const res = await evaluateInWorld(cdp, sessionId, expression, {
         returnByValue: true,
-      }, sessionId);
+      });
 
       const val = res?.result?.value;
       if (val) {
@@ -1082,11 +1078,11 @@ export async function waitForComposerReady(cdp, sessionId, adapter, {
       throw err;
     }
     try {
-      const remainingBefore = timeoutMs - (now() - startTime);
-      const res = await cdp.send("Runtime.evaluate", {
-        expression,
+      const res = await evaluateInWorld(cdp, sessionId, expression, {
         returnByValue: true,
-      }, sessionId, { timeoutMs: Math.max(1, remainingBefore) });
+        now,
+        deadline: startTime + timeoutMs,
+      });
       const value = res?.result?.value;
       if (value && typeof value === "object") {
         lastState = value;
@@ -1181,10 +1177,9 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
     return { kind, replacedChars };
   })()`;
 
-  const focusRes = await cdp.send("Runtime.evaluate", {
-    expression: focusExpr,
+  const focusRes = await evaluateInWorld(cdp, sessionId, focusExpr, {
     returnByValue: true,
-  }, sessionId);
+  });
 
   const val = focusRes?.result?.value;
   let kind = "none";
@@ -1211,19 +1206,17 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
       return el.innerText || el.textContent || "";
     })()`;
 
-    let readRes = await cdp.send("Runtime.evaluate", {
-      expression: readBackExpr,
+    let readRes = await evaluateInWorld(cdp, sessionId, readBackExpr, {
       returnByValue: true,
-    }, sessionId);
+    });
 
     let observedText = readRes?.result?.value;
     if (!isPromptTextMatch(text, observedText)) {
       // Single read-only settle re-check in case ProseMirror has not finished flushing a large paste.
       await new Promise((r) => setTimeout(r, 80));
-      readRes = await cdp.send("Runtime.evaluate", {
-        expression: readBackExpr,
+      readRes = await evaluateInWorld(cdp, sessionId, readBackExpr, {
         returnByValue: true,
-      }, sessionId);
+      });
       observedText = readRes?.result?.value;
     }
 
@@ -1251,7 +1244,7 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
         return true;
       })()`;
       try {
-        await cdp.send("Runtime.evaluate", { expression: clearExpr, returnByValue: true }, sessionId);
+        await evaluateInWorld(cdp, sessionId, clearExpr, { returnByValue: true });
       } catch {}
       const err = new WfaError(
         "PROMPT_NOT_TYPED",
@@ -1283,10 +1276,9 @@ export async function typePrompt(cdp, sessionId, adapter, text) {
       return el.value === ${JSON.stringify(text)};
     })()`;
 
-    const valRes = await cdp.send("Runtime.evaluate", {
-      expression: valueExpr,
+    const valRes = await evaluateInWorld(cdp, sessionId, valueExpr, {
       returnByValue: true,
-    }, sessionId);
+    });
 
     if (!valRes?.result?.value) {
       throw new WfaError("PROMPT_NOT_TYPED", `Failed to set value on editor for ${adapter.id}`);
@@ -1412,8 +1404,7 @@ export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, file
     if (typeof triggerSelector !== "string" || !triggerSelector) {
       throw new WfaError("ATTACH_UPLOAD_FAILED", "ChatGPT photo upload trigger selector is missing");
     }
-    const trigRes = await cdp.send("Runtime.evaluate", {
-      expression: `(() => {
+    const trigRes = await evaluateInWorld(cdp, sessionId, `(() => {
         const els = [...document.querySelectorAll(${JSON.stringify(triggerSelector)})].filter((el) => {
           if (!el || !el.isConnected) return false;
           const r = el.getBoundingClientRect();
@@ -1422,9 +1413,9 @@ export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, file
         if (els.length !== 1) return { count: els.length, x: null, y: null };
         const r = els[0].getBoundingClientRect();
         return { count: 1, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-      })()`,
+      })()`, {
       returnByValue: true,
-    }, sessionId);
+    });
     if (targetId) {
       // Activate the tab inside the (sunk) Chrome window first so Radix trigger
       // clicks work on background-created tabs without stealing OS foreground focus.
@@ -1439,10 +1430,9 @@ export async function prepareChatgptImageFileInput(cdp, sessionId, adapter, file
     const pollPhotoMenu = async () => {
       const maxPolls = Math.max(1, Math.ceil(menuWaitMs / Math.max(1, menuPollIntervalMs)));
       for (let i = 0; i < maxPolls; i += 1) {
-        const mRes = await cdp.send("Runtime.evaluate", {
-          expression: buildChatgptPhotoMenuProbeJs(),
+        const mRes = await evaluateInWorld(cdp, sessionId, buildChatgptPhotoMenuProbeJs(), {
           returnByValue: true,
-        }, sessionId);
+        });
         diagnostics.menu = mRes?.result?.value || null;
         if ((diagnostics.menu?.matchCount || 0) > 0) break;
         if (i + 1 < maxPolls) await sleep(menuPollIntervalMs);
@@ -1556,14 +1546,13 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
 
   const sampleTabState = async () => {
     try {
-      const res = await cdp.send("Runtime.evaluate", {
-        expression: `(() => ({
+      const res = await evaluateInWorld(cdp, sessionId, `(() => ({
           url: String(location.href || ""),
           readyState: String(document.readyState || ""),
           chipCount: ${JSON.stringify(chipSelector)} ? document.querySelectorAll(${JSON.stringify(chipSelector)}).length : null,
-        }))()`,
+        }))()`, {
         returnByValue: true,
-      }, sessionId);
+      });
       return res?.result?.value || null;
     } catch {
       return null;
@@ -1631,43 +1620,40 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     trace.uploadClickPath = null;
     if (adapter.uploadTriggerSelector) {
       try {
-        const probeRes = await cdp.send("Runtime.evaluate", {
-          expression: `(() => {
+        const probeRes = await evaluateInWorld(cdp, sessionId, `(() => {
             if (document.querySelector(${JSON.stringify(selector)})) return { inputReady: true };
             const el = document.querySelector(${JSON.stringify(adapter.uploadTriggerSelector)});
             if (!el) return { found: false };
             const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
             if (!r || r.width <= 0 || r.height <= 0) return { found: false };
             return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-          })()`,
+          })()`, {
           returnByValue: true,
-        }, sessionId);
+        });
         const pv = probeRes?.result?.value;
         if (pv?.found && Number.isFinite(pv.x) && Number.isFinite(pv.y)) {
           await humanClickAt(cdp, sessionId, pv.x, pv.y, { sleep, curved: true });
           await sleep(180);
           if (adapter.uploadMenuItemSelector) {
-            const menuProbe = await cdp.send("Runtime.evaluate", {
-              expression: `(() => {
+            const menuProbe = await evaluateInWorld(cdp, sessionId, `(() => {
                 if (document.querySelector(${JSON.stringify(selector)})) return { inputReady: true };
                 const el = document.querySelector(${JSON.stringify(adapter.uploadMenuItemSelector)});
                 if (!el) return { found: false };
                 const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
                 if (!r || r.width <= 0 || r.height <= 0) return { found: false };
                 return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-              })()`,
+              })()`, {
               returnByValue: true,
-            }, sessionId);
+            });
             const mv = menuProbe?.result?.value;
             if (mv?.found && Number.isFinite(mv.x) && Number.isFinite(mv.y)) {
               await humanClickAt(cdp, sessionId, mv.x, mv.y, { sleep, curved: true });
               await sleep(180);
             }
           }
-          const readyCheck = await cdp.send("Runtime.evaluate", {
-            expression: `Boolean(document.querySelector(${JSON.stringify(selector)}))`,
+          const readyCheck = await evaluateInWorld(cdp, sessionId, `Boolean(document.querySelector(${JSON.stringify(selector)}))`, {
             returnByValue: true,
-          }, sessionId);
+          });
           if (readyCheck?.result?.value === true) {
             trace.uploadClickPath = "trusted";
           }
@@ -1678,11 +1664,10 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
       trace.uploadClickPath = "fallback_dom_click";
       const uploadJs = adapter.buildUploadJs();
       if (uploadJs) {
-        const evalRes = await cdp.send("Runtime.evaluate", {
-          expression: uploadJs,
+        const evalRes = await evaluateInWorld(cdp, sessionId, uploadJs, {
           returnByValue: true,
           awaitPromise: true,
-        }, sessionId);
+        });
 
         if (signal?.aborted) {
           const err = new Error("Operation cancelled");
@@ -1719,9 +1704,9 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     } catch {}
 
     if (!fileNodeId) {
-      const evalNode = await cdp.send("Runtime.evaluate", {
-        expression: `document.querySelector(${JSON.stringify(selector)})`,
-      }, sessionId);
+      const evalNode = await evaluateInWorld(cdp, sessionId, `document.querySelector(${JSON.stringify(selector)})`, {
+        returnByValue: false,
+      });
       const objectId = evalNode?.result?.objectId;
       if (objectId) {
         try {
@@ -1764,8 +1749,7 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
     // Best-effort: if CDP setFileInputFiles populated input.files without triggering
     // framework onChange, dispatch bubbling input/change events and capture inputDesc.
     try {
-      const postRes = await cdp.send("Runtime.evaluate", {
-        expression: `(() => {
+      const postRes = await evaluateInWorld(cdp, sessionId, `(() => {
           const input = document.querySelector(${JSON.stringify(selector)});
           if (!input) return { found: false, url: String(location.href || "") };
           const count = input.files ? input.files.length : 0;
@@ -1791,9 +1775,9 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
               inForm: Boolean(typeof input.closest === "function" && input.closest("form")),
             },
           };
-        })()`,
+        })()`, {
         returnByValue: true,
-      }, sessionId);
+      });
       const val = postRes?.result?.value || null;
       trace.afterUrl = val?.url ?? null;
       trace.afterChipCount = val?.chipCount ?? null;
@@ -1829,10 +1813,9 @@ export async function attachFiles(cdp, sessionId, adapter, filePaths, {
           throw err;
         }
         verifyPolls += 1;
-        const res = await cdp.send("Runtime.evaluate", {
-          expression: verifyJs,
+        const res = await evaluateInWorld(cdp, sessionId, verifyJs, {
           returnByValue: true,
-        }, sessionId);
+        });
         diag = res?.result?.value || null;
         if (diag?.present) return true;
         await sleep(attachmentVerifyIntervalMs);
@@ -2077,10 +2060,9 @@ export async function submitTurn(cdp, sessionId, adapter, {
 
 export async function readTurnState(cdp, sessionId, adapter) {
   const expression = adapter.buildReadStateJs();
-  const res = await cdp.send("Runtime.evaluate", {
-    expression,
+  const res = await evaluateInWorld(cdp, sessionId, expression, {
     returnByValue: true,
-  }, sessionId);
+  });
 
   const raw = res?.result?.value;
   if (!raw) {
@@ -2455,11 +2437,10 @@ export async function executeDeleteConversation(cdp, sessionId, adapter, targetU
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   const expr = adapter.buildDeleteConversationJs(targetUrl);
-  const evalRes = await cdp.send("Runtime.evaluate", {
-    expression: expr,
+  const evalRes = await evaluateInWorld(cdp, sessionId, expr, {
     awaitPromise: true,
     returnByValue: true,
-  }, sessionId);
+  });
   const val = evalRes?.result?.value;
   if (val && (val.success === true || val.deleted === true)) {
     return evalRes;
@@ -2484,11 +2465,10 @@ export async function executeDeleteConversation(cdp, sessionId, adapter, targetU
     await sleep(250);
   }
   const retryExpr = adapter.buildDeleteConversationJs(targetUrl);
-  return cdp.send("Runtime.evaluate", {
-    expression: retryExpr,
+  return evaluateInWorld(cdp, sessionId, retryExpr, {
     awaitPromise: true,
     returnByValue: true,
-  }, sessionId);
+  });
 }
 
 export function classifyRunError(error) {

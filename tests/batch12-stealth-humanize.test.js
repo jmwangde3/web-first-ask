@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildChromeArgs } from "../src/browser/launch.js";
+import { readFileSync } from "node:fs";
+import { buildChromeArgs, launchChrome } from "../src/browser/launch.js";
+import { recoverBrowser } from "../src/browser/recovery.js";
 import { PACE_CONFIG, resolvePaceRange } from "../src/browser/pacer.js";
 import {
   DEFAULT_TARGET_TIMEZONE,
@@ -8,6 +10,7 @@ import {
   pickHumanPoint,
   humanClickAt,
   evaluateInWorld,
+  readTurnState,
   submitTurn,
 } from "../src/browser/driver.js";
 import { runCdpCommand } from "../src/engines/cdp-cli.js";
@@ -59,9 +62,57 @@ test("launch args subtraction: omits noisy automation flags while preserving bac
   const [px, py] = posArg.replace("--window-position=", "").split(",").map(Number);
   assert.ok(px >= 0 && py >= 0, "background mode uses non-negative on-screen coordinates");
   assert.ok(!args.includes("--disable-blink-features=AutomationControlled"), "background mode omits anti-detection switch");
-  const headlessArgs = buildChromeArgs({ userDataDir: "/tmp/p", mode: "headless" });
-  assert.ok(headlessArgs.includes("--disable-blink-features=AutomationControlled"), "headless mode keeps switch");
+  assert.ok(!args.some((a) => a.startsWith("--headless")), "must never emit --headless flags");
+  const defaultArgs = buildChromeArgs({ userDataDir: "/tmp/p" });
+  assert.ok(defaultArgs.some((a) => a.startsWith("--window-position=")), "default mode is background (headed)");
+  assert.ok(!defaultArgs.includes("--disable-blink-features=AutomationControlled"));
   assert.ok(args.includes("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+});
+
+test("headless mode is rejected by launchChrome and recoverBrowser", async () => {
+  await assert.rejects(
+    () => launchChrome({ profileDir: "/tmp/wfa-no-headless", mode: "headless" }),
+    /INVALID_BROWSER_MODE/,
+  );
+  await assert.rejects(
+    () => recoverBrowser({ home: "/tmp/wfa-no-headless", mode: "headless" }),
+    /Invalid browser recovery arguments/,
+  );
+});
+
+test("driver.js routes all Runtime.evaluate calls through evaluateInWorld", async () => {
+  const src = readFileSync(new URL("../src/browser/driver.js", import.meta.url), "utf8");
+  const directMatches = src.match(/cdp\.send\(\s*["']Runtime\.evaluate["']/g) || [];
+  assert.equal(directMatches.length, 1, "only evaluateInWorld should call cdp.send('Runtime.evaluate')");
+
+  const calls = [];
+  const mockCdp = {
+    async send(method, params, sessionId) {
+      calls.push({ method, params, sessionId });
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame-1" } } };
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 99 };
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: {
+              userTurns: 1,
+              answerTurns: 1,
+              answerText: "hello",
+              streaming: false,
+            },
+          },
+        };
+      }
+      return {};
+    },
+  };
+  const state = await readTurnState(mockCdp, "sess-rt", {
+    id: "chatgpt",
+    buildReadStateJs: () => "({ userTurns: 1, answerTurns: 1, answerText: 'hello', streaming: false })",
+  });
+  assert.equal(state.answerText, "hello");
+  const evalCall = calls.find((c) => c.method === "Runtime.evaluate");
+  assert.equal(evalCall?.params?.contextId, 99, "readTurnState must execute in isolated world contextId");
 });
 
 test("evaluateInWorld uses Page.createIsolatedWorld and passes contextId without Runtime.enable", async () => {

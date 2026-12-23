@@ -132,18 +132,18 @@ function printCdpHelp(stdout = process.stdout) {
 
 Commands:
   wfa cdp ask    (--provider <chatgpt|gemini|claude> | --providers <list>) (--prompt <text> | --prompt-file <path> | stdin)
-                 [--mode background|visible|headless] [--gemini-mode task|chat] [--conversation-id <id>] [--request-id <id>] [--json]
+                 [--mode background|visible] [--gemini-mode task|chat] [--conversation-id <id>] [--request-id <id>] [--json]
                  [--timeout <s>] [--settle <ms>] [--min-interval <ms>]
                  [--code-task] [--file <path|glob|dir>] [--download-dir <dir>] [--cleanup | --no-cleanup] [--temp-chat] [--fallback-bundle]
                  [--expected-model <name>] [--strict-model] [--max-prompt-bytes <N>] [--no-stage] [--no-wait] [--workspace <dir>]
   wfa cdp read   (--url <conversation-url> | --task-id <id>)
-                 [--provider <chatgpt|gemini|claude>] [--mode background|visible|headless]
+                 [--provider <chatgpt|gemini|claude>] [--mode background|visible]
                  [--timeout <s>] [--wait <s>] [--no-reopen] [--json] [--out <path>]
   wfa cdp extract (--input <file> | --task-id <id>) --out-dir <dir> [--overwrite] [--json]
   wfa cdp download (--url <conversation-url> | --task-id <id>) [--download-dir <dir>]
                  [--provider <chatgpt|gemini|claude>] [--match <substring>] [--last-turn] [--timeout <s>]
-                 [--mode background|visible|headless] [--json]
-  wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible|headless] [--json]
+                 [--mode background|visible] [--json]
+  wfa cdp cleanup (--task-id <id> | --url <url> --provider <chatgpt|gemini|claude> | --all | --keep-unfinished [--keep-named]) [--mode background|visible] [--json]
   wfa cdp cleanup --url-file <file> --provider <chatgpt|gemini|claude> [--dry-run] [--json]
   wfa cdp log-issue --repro "<steps>" [--command "<cmd>"] [--provider <p>] [--task-id <id>] [--json]
   wfa cdp reset-risk-halt [--json]
@@ -170,7 +170,7 @@ Options:
   --max-prompt-bytes <N>     Auto-convert prompts exceeding N UTF-8 bytes to .txt attachment (default: 120000; 0 disables)
   --fallback-bundle          Auto-bundle repo and resubmit once if provider returns terminal REPO_UNREADABLE
   --file <path|glob|dir>     Repeatable attachment; native CDP uploads via DOM.setFileInputFiles
-  --mode <mode>              background (default for ask, visible for login), visible, or headless
+  --mode <mode>              background (default for ask, visible for login) or visible
   --gemini-mode <chat|task>  Optional Gemini web UI mode (chat or task)
   --conversation-id <id>     Optional conversation ID to serialize same-session turns
   --request-id <id>          Optional idempotency key (auto-generated UUID if omitted)
@@ -247,7 +247,7 @@ async function handleOpen(argv, deps = {}) {
   let mode = "visible";
   if (options.mode) {
     mode = String(options.mode).toLowerCase();
-    if (!["visible", "background", "headless"].includes(mode)) {
+    if (!["visible", "background"].includes(mode)) {
       throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be visible or background.`);
     }
   }
@@ -419,7 +419,7 @@ async function handleLogin(argv, deps) {
   let mode = "visible";
   if (options.mode) {
     mode = String(options.mode).toLowerCase();
-    if (!["visible", "background", "headless"].includes(mode)) {
+    if (!["visible", "background"].includes(mode)) {
       throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be visible or background.`);
     }
   }
@@ -476,7 +476,7 @@ async function handleLogin(argv, deps) {
     targetId = tab.targetId;
     sessionId = tab.sessionId;
 
-    if (mode !== "headless") {
+    if (mode === "visible" || mode === "background") {
       try {
         const info = await cdp.send("Browser.getWindowForTarget", { targetId }).catch(() => null);
         if (info && typeof info.windowId !== "undefined") {
@@ -567,11 +567,9 @@ async function handleLogin(argv, deps) {
 
     while (nowFn() < deadline) {
       try {
-        const evalRes = await cdp.send("Runtime.evaluate", {
-          expression: checkExpr,
-          awaitPromise: true,
-          returnByValue: true,
-        }, sessionId);
+        const evalRes = typeof driver.evaluateInWorld === "function"
+          ? await driver.evaluateInWorld(cdp, sessionId, checkExpr, { awaitPromise: true, returnByValue: true })
+          : await defaultDriver.evaluateInWorld(cdp, sessionId, checkExpr, { awaitPromise: true, returnByValue: true });
 
         const val = evalRes?.result?.value;
         if (val) {
@@ -693,8 +691,8 @@ async function handleRead(argv, deps) {
   }
 
   const mode = options.mode === undefined ? "background" : String(options.mode).toLowerCase();
-  if (!["background", "visible", "headless"].includes(mode)) {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background, visible, or headless.`);
+  if (!["background", "visible"].includes(mode)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background or visible.`);
   }
 
   const timeoutSeconds = options.timeout === undefined ? 15 : Number(options.timeout);
@@ -956,8 +954,8 @@ async function handleAsk(argv, deps) {
   let mode = "background";
   if (options.mode) {
     mode = String(options.mode).toLowerCase();
-    if (!["background", "visible", "headless"].includes(mode)) {
-      throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background, visible, or headless.`);
+    if (!["background", "visible"].includes(mode)) {
+      throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${options.mode}. Must be background or visible.`);
     }
   }
 

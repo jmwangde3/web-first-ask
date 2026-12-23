@@ -227,9 +227,9 @@ export async function recoverBrowser(options = {}) {
     throw invalidArgument("Browser recovery options must be an object");
   }
   const {
-    home = getHomeDir(), hasUncollectedWork, mode = "headless", chromePath, probes = {},
+    home = getHomeDir(), hasUncollectedWork, mode = "background", chromePath, probes = {},
   } = options;
-  if (typeof home !== "string" || !home || !["headless", "headful", "background", "visible"].includes(mode) ||
+  if (typeof home !== "string" || !home || !["headful", "background", "visible"].includes(mode) ||
       (chromePath != null && typeof chromePath !== "string") ||
       !probes || typeof probes !== "object" || Array.isArray(probes)) {
     throw invalidArgument("Invalid browser recovery arguments");

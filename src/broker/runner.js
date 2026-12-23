@@ -18,8 +18,8 @@ export function createCdpRunner({
   hardTimeoutMs = 900000,
   deps = {},
 } = {}) {
-  if (!["background", "visible", "headless"].includes(mode)) {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid runner mode: ${mode}. Must be background, visible, or headless.`);
+  if (!["background", "visible"].includes(mode)) {
+    throw new WfaError("INVALID_ARGUMENT", `Invalid runner mode: ${mode}. Must be background or visible.`);
   }
 
   const runnerMode = mode;
@@ -132,7 +132,7 @@ export function createCdpRunner({
       }
     }
 
-    const effectiveMode = ["background", "visible", "headless"].includes(turn?.mode)
+    const effectiveMode = ["background", "visible"].includes(turn?.mode)
       ? turn.mode
       : runnerMode;
     const effectiveChromePath = turn?.chromePath ?? chromePath;

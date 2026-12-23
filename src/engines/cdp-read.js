@@ -239,7 +239,7 @@ export async function readConversation({
   if (hasUrl === hasTaskId) {
     throw coded("INVALID_ARGUMENT", "Specify exactly one of url or taskId");
   }
-  if (!["background", "visible", "headless"].includes(mode)) {
+  if (!["background", "visible"].includes(mode)) {
     throw coded("INVALID_ARGUMENT", `Invalid mode: ${mode}`);
   }
   if (provider !== undefined && !ADAPTERS[String(provider).toLowerCase()]) {

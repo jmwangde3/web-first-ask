@@ -44,10 +44,9 @@ function isConversationInvalidated(classifier, reason, message) {
 async function readCurrentUrl(cdp, sessionId) {
   if (!cdp || !sessionId) return "";
   try {
-    const result = await cdp.send("Runtime.evaluate", {
-      expression: "window.location.href",
+    const result = await defaultDriver.evaluateInWorld(cdp, sessionId, "window.location.href", {
       returnByValue: true,
-    }, sessionId);
+    });
     return typeof result?.result?.value === "string" ? result.result.value : "";
   } catch {
     return "";
@@ -271,12 +270,11 @@ export async function runCdpTurn({
   }
 
   let recoveryMode;
-  if (mode === "background" || mode === "visible" || mode === "headless") {
-    // launchChrome now understands all three modes, so pass them through
-    // instead of collapsing background and visible into the same window state.
+  if (mode === "background" || mode === "visible") {
+    // Pass background and visible through without collapsing window state.
     recoveryMode = mode;
   } else {
-    throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${mode}. Must be background, visible, or headless.`);
+    throw new WfaError("INVALID_ARGUMENT", `Invalid mode: ${mode}. Must be background or visible.`);
   }
 
   const recover = deps.recoverBrowser || recoverBrowser;

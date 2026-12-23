@@ -413,6 +413,31 @@ test("G1 R2 completion still requires actions and still tolerates a persistent s
   assert.equal(withSignal.text, "Final answer");
 });
 
+test("composer shares one deadline across frame lookup, isolated world and evaluation", async () => {
+  for (const [delay, expectedBudgets] of [[10, [50, 40, 30]], [45, [50, 5]]]) {
+    let clock = 0;
+    const budgets = [];
+    const cdp = {
+      async send(method, params, sessionId, { timeoutMs }) {
+        budgets.push(timeoutMs);
+        clock += Math.min(delay, timeoutMs);
+        if (delay >= timeoutMs) throw Object.assign(new Error("timeout"), { code: "CDP_TIMEOUT" });
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+        return { result: { value: { ready: true } } };
+      },
+    };
+    const result = await waitForComposerReady(cdp, "s", chatgptAdapter, {
+      timeoutMs: 50,
+      now: () => clock,
+      sleep: async ms => { clock += ms; },
+    });
+    assert.deepEqual(budgets, expectedBudgets);
+    assert.equal(result.ok, delay === 10);
+    assert.equal(result.elapsedMs, delay === 10 ? 30 : 50);
+  }
+});
+
 test("G1 R2 composer pre-gate rejects ready:true when cdp.send exceeds timeoutMs deadline", async () => {
   let virtualTime = 0;
   let capturedSendOpts = null;

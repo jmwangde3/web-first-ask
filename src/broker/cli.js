@@ -63,17 +63,17 @@ function printBrokerHelp(stdout = process.stdout) {
   stdout.write(`web-first-ask (wfa) — Broker Engine
 
 Commands:
-  wfa broker start [--mode background|visible|headless] [--detach] [--json]
+  wfa broker start [--mode background|visible] [--detach] [--json]
   wfa broker status [--json]
   wfa broker turns [--state <state>] [--json]
   wfa broker clear-orphan <turnId> [--json]
   wfa broker stop [--json]
   wfa broker wait <id> [--timeout <s>] [--json]
   wfa broker ask --provider <chatgpt|gemini|claude> (--prompt <text> | --prompt-file <path> | stdin)
-                 [--mode <background|visible|headless>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
+                 [--mode <background|visible>] [--request-id <id>] [--wait] [--timeout <s>] [--json]
 
 Options:
-  --mode <mode>           Runner browser mode: background (default), visible, or headless
+  --mode <mode>           Runner browser mode: background (default) or visible
   --detach                Run broker in the background
   --json                  Output machine-readable JSON
   --state <state>         Filter turns by state
@@ -156,7 +156,7 @@ async function handleStart(argv, deps) {
   let runnerMode = "background";
   if (options.mode) {
     runnerMode = String(options.mode).toLowerCase();
-    if (!["background", "visible", "headless"].includes(runnerMode)) {
+    if (!["background", "visible"].includes(runnerMode)) {
       stderr.write(`wfa: INVALID_ARGUMENT: Invalid mode: ${options.mode}\n`);
       return { code: 1 };
     }
@@ -565,7 +565,7 @@ async function handleBrokerAsk(argv, deps) {
   let mode;
   if (options.mode) {
     mode = String(options.mode).toLowerCase();
-    if (!["background", "visible", "headless"].includes(mode)) {
+    if (!["background", "visible"].includes(mode)) {
       stderr.write(`wfa: INVALID_ARGUMENT: Invalid mode: ${options.mode}\n`);
       return { code: 2 };
     }

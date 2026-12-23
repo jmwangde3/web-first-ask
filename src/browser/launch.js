@@ -79,7 +79,7 @@ export function pickOnScreenWindowPosition() {
   return { ...DEFAULT_BACKGROUND_WINDOW_POSITION };
 }
 
-export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = 0, windowPosition = null, random = Math.random } = {}) {
+export function buildChromeArgs({ userDataDir, mode = "background", debugPort = 0, windowPosition = null, random = Math.random } = {}) {
   const effectivePort = Number.isInteger(debugPort) && debugPort > 0 && debugPort <= 65535 ? debugPort : 0;
   const args = [
     `--user-data-dir=${userDataDir}`,
@@ -102,10 +102,9 @@ export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = 0,
     // WebRTC must not leak the real/local IP via non-proxied UDP candidates.
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
-  // Headful/background/visible modes omit --enable-automation, so navigator.webdriver
-  // is already false natively without passing the anti-detection flag. Only headless
-  // needs it to prevent --headless=new from flipping navigator.webdriver to true.
-  if (mode === "headless") args.push("--headless=new", "--disable-blink-features=AutomationControlled");
+  // Headed modes (background/visible/headful) omit --enable-automation, so
+  // navigator.webdriver is already false natively without any anti-detection switch.
+  // Headless mode has been removed to avoid --headless=new and AutomationControlled tells.
   if (mode === "background" || mode === "headful") {
     const pos = windowPosition && Number.isFinite(windowPosition.x) && Number.isFinite(windowPosition.y)
       ? { x: Math.max(0, Math.round(windowPosition.x)), y: Math.max(0, Math.round(windowPosition.y)) }
@@ -116,9 +115,9 @@ export function buildChromeArgs({ userDataDir, mode = "headless", debugPort = 0,
   return args;
 }
 
-export async function launchChrome({ profileDir, mode = "headless", chromePath, timeoutMs = 20000, deps = {} } = {}) {
+export async function launchChrome({ profileDir, mode = "background", chromePath, timeoutMs = 20000, deps = {} } = {}) {
   if (!profileDir) throw new Error("PROFILE_DIR_REQUIRED");
-  if (!["headless", "headful", "background", "visible"].includes(mode)) throw new Error("INVALID_BROWSER_MODE");
+  if (!["headful", "background", "visible"].includes(mode)) throw new Error("INVALID_BROWSER_MODE");
   const resolveExecutable = deps.resolveChromeExecutable || resolveChromeExecutable;
   const queryProcessFn = deps.queryProcess || queryProcess;
   const readActivePortFn = deps.readDevToolsActivePort || readDevToolsActivePort;
@@ -137,7 +136,7 @@ export async function launchChrome({ profileDir, mode = "headless", chromePath, 
   let pid = null;
   const spawnFn = deps.spawn || spawn;
   try {
-    child = spawnFn(executable, args, { detached: true, stdio: "ignore", windowsHide: mode === "headless" });
+    child = spawnFn(executable, args, { detached: true, stdio: "ignore" });
     await new Promise((resolve, reject) => {
       child.once("spawn", resolve);
       child.once("error", reject);

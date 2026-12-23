@@ -1075,7 +1075,7 @@ test("launch.js: the argument list contains the shared switches for all browser 
   const { buildChromeArgs, launchChrome } = await import("../src/browser/launch.js");
   const { EventEmitter } = await import("node:events");
 
-  for (const mode of ["background", "visible", "headless", "headful"]) {
+  for (const mode of ["background", "visible", "headful"]) {
     // 1. Direct argument builder check
     const args = buildChromeArgs({ userDataDir: "/tmp/profile", mode });
     assert.ok(!args.includes("--restore-last-session"), `args for ${mode} must NOT include --restore-last-session (D10)`);

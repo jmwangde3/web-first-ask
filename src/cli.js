@@ -198,7 +198,7 @@ Common options (cdp ask):
   --download-dir <dir>     Capture provider-generated downloads with SHA-256
   --workspace <dir>        Staging root for code replies
   --no-stage               Keep full reply instead of slim receipt
-  --mode background|visible|headless
+  --mode background|visible
   --json                   Machine-readable output
 
 Legacy commands (ask/code/compare/collect/apply/resolve/result/list/wait/
